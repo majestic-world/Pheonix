@@ -4,6 +4,7 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::{
     Icon,
     input::{Enter, Escape, IndentInline, InlineToken, InlineTokenContext, InlineTokenSpan, InputToken, MoveDown, MoveUp, Rope},
+    tooltip::Tooltip,
 };
 use std::{collections::HashSet, ops::Range};
 
@@ -348,8 +349,12 @@ impl ChatView {
         Some(div().id(("composer-match", ix)).role(Role::Button).aria_label(row.title.clone()).aria_selected(selected)
             .h(px(ROW_HEIGHT)).w_full().min_w_0().flex().items_center().gap(px(8.)).px(px(7.)).rounded(px(5.))
             .cursor_pointer().when(selected, |d| d.bg(rgb(SELECTED))).hover(|d| d.bg(rgb(SELECTED)))
-            .child(div().min_w_0().truncate().text_size(px(13.)).text_color(rgb(if selected { ACCENT } else { TEXT })).child(row.title.clone()))
-            .when(!row.detail.is_empty(), |d| d.child(div().min_w_0().truncate().text_size(px(12.)).text_color(rgb(MUTED)).child(row.detail.clone())))
+            .child(div().flex_shrink_0().max_w_full().truncate().text_size(px(13.)).text_color(rgb(if selected { ACCENT } else { TEXT })).child(row.title.clone()))
+            .when(!row.detail.is_empty(), |d| d.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(MUTED)).child(row.detail.clone())))
+            .tooltip({
+                let title = row.title.clone();
+                move |w, cx| Tooltip::new(title.clone()).build(w, cx)
+            })
             .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
             .on_click(cx.listener(move |v, _, w, cx| v.accept_completion(ix, revision, w, cx))))
     }

@@ -154,8 +154,9 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
       await click('Fechar opções');
       await field.click(); await win.type('/skills'); await win.press('tab'); await win.press('enter');
       await get('/skill:revisar');
-      assert.ok(await win.expect('A command menu is visible above the chat input and offers /skill:revisar.'));
-      await win.press('escape'); await win.press('ctrl+a');
+      await get('/skill:thermo-nuclear-code-quality-review');
+      assert.ok(await win.expect('In the slash suggestions, the name /skill:thermo-nuclear-code-quality-review is fully readable through the final word review, with no ellipsis in the name, next to its longer description.'));
+      await win.press('escape'); await win.press('backspace'); // Remove the slash left by /skills.
       await win.type('olá, use a skill /'); await get('/skill:revisar');
       assert.equal(await find('/config'),undefined,'a session setting is not an inline skill');
       await click('/skill:revisar'); await win.type('confira @guia');

@@ -40,6 +40,7 @@ for await (const line of createInterface({input:process.stdin})) {
       reply({sessionId, configOptions:configSnapshot()});
       update({sessionUpdate:'available_commands_update', availableCommands:[
         {name:'skill:revisar',description:'Revisar alterações do projeto'},
+        {name:'skill:thermo-nuclear-code-quality-review',description:'Run an extremely strict maintainability review for abstraction quality, giant modules, deeply nested control flow and duplicated code across the entire project before reporting findings.'},
       ]});
       break;
     case 'session/set_config_option': {
