@@ -15,11 +15,14 @@ fn inline_image_reaches_user_message_in_order() {
     let (mut d, mut io, _events) = driver();
     d.ready = true;
     d.action(Action::Send(mixed_fixture()), &mut io);
-    assert_eq!(io.test_frames()[0]["message"]["content"], json!([
-        {"type":"text","text":"before"},
-        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"+/8="}},
-        {"type":"text","text":"after"}
-    ]));
+    assert_eq!(
+        io.test_frames()[0]["message"]["content"],
+        json!([
+            {"type":"text","text":"before"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"+/8="}},
+            {"type":"text","text":"after"}
+        ])
+    );
 }
 
 #[test]
@@ -151,6 +154,77 @@ fn permission_is_scoped_to_the_displayed_request_and_cannot_be_replayed() {
         &mut io,
     );
     assert!(io.test_frames().is_empty());
+}
+
+#[test]
+fn write_permission_shows_literal_file_and_approves_only_the_original_input() {
+    let (mut d, mut io, events) = driver();
+    let path = r"C:\site\index.html";
+    let html = "<article class=\"featured\">\n  Olá!\n</article>\n".repeat(1024);
+    let input = json!({"file_path":path,"content":html,"extra":{"overwrite":false}});
+    d.frame(
+        json!({"type":"control_request","request_id":"write-7","request":{
+            "subtype":"can_use_tool","tool_name":"Write","input":input,
+            "description":"Update homepage","blocked_path":"private","decision_reason":"Outside workspace"
+        }}),
+        &mut io,
+    );
+    let (id, title) = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::Ask { id, title, .. } => Some((id, title)),
+            _ => None,
+        })
+        .unwrap();
+    let (summary, details) = title.split_once('\n').unwrap();
+    assert_eq!(summary, format!("Gravar {path}?"));
+    assert!(details.contains(&format!("Arquivo: {path}")));
+    assert!(details.contains(&format!("Conteúdo:\n{html}")));
+    for field in [
+        "extra:",
+        "\"overwrite\": false",
+        "Update homepage",
+        "private",
+        "Outside workspace",
+    ] {
+        assert!(details.contains(field), "{field}");
+    }
+    d.action(
+        Action::Reply {
+            id,
+            choice: "allow".into(),
+        },
+        &mut io,
+    );
+    assert_eq!(
+        io.test_frames(),
+        vec![success(
+            &json!("write-7"),
+            json!({"behavior":"allow","updatedInput":input})
+        )]
+    );
+}
+
+#[test]
+fn bash_permission_shows_the_full_command_not_just_its_description() {
+    let (mut d, mut io, events) = driver();
+    let command = "pwd\nprintf '%s\\n' \"$HOME\"";
+    d.frame(
+        json!({"type":"control_request","request_id":"shell","request":{
+            "subtype":"can_use_tool","tool_name":"Bash",
+            "input":{"command":command,"description":"Show directory","run_in_background":true}
+        }}),
+        &mut io,
+    );
+    let title = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|event| match event {
+            Event::Ask { title, .. } => Some(title),
+            _ => None,
+        })
+        .unwrap();
+    let (summary, details) = title.split_once('\n').unwrap();
+    assert_eq!(summary, "Executar pwd…?");
+    assert!(details.contains(&format!("Comando:\n{command}")));
+    assert!(details.contains("run_in_background: true"));
 }
 
 #[test]

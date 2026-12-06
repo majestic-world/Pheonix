@@ -1,6 +1,7 @@
 //! A native, per-tab conversation. Only a chat tab owns a receiver, editor and virtual list.
 mod attachments;
 mod controls;
+mod question;
 mod timeline;
 mod transcript;
 
@@ -20,6 +21,7 @@ use gpui_kit::component::{
     input::{InputEvent, InputState, Textarea, TextareaState},
     scroll::Scrollbar,
 };
+use question::RequestText;
 use std::{
     collections::VecDeque,
     time::{Duration, Instant},
@@ -31,7 +33,7 @@ pub struct ChatClosed;
 struct Question {
     serial: u64,
     id: String,
-    title: SharedString,
+    text: RequestText,
     choices: Vec<Choice>,
     input: Option<Entity<InputState>>,
 }
@@ -239,7 +241,7 @@ impl ChatView {
                     let question = Question {
                         serial: self.ask_serial,
                         id,
-                        title: title.into(),
+                        text: RequestText::new(title),
                         choices,
                         input,
                     };

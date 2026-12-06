@@ -2,7 +2,7 @@ use super::{ChatView, Question};
 use crate::{
     chat::{Action, Kind, Setting},
     chrome::agent_logo,
-    theme::{ACCENT, GIT_MODIFIED, LINE, MUTED, RAISED, TEXT},
+    theme::{GIT_MODIFIED, LINE, MUTED, RAISED, TEXT},
     workspace::action,
 };
 use gpui::{prelude::*, *};
@@ -445,7 +445,7 @@ impl ChatView {
             self.timeline.text(
                 Kind::Info,
                 String::new(),
-                &format!("{}\nResposta: {shown}", q.title),
+                &format!("{}\nResposta: {shown}", q.text.full()),
                 false,
             );
             cx.notify();
@@ -455,7 +455,7 @@ impl ChatView {
     pub(super) fn question(&self, cx: &Context<Self>) -> Option<Div> {
         let Question {
             serial,
-            title,
+            text,
             choices,
             input,
             ..
@@ -489,10 +489,12 @@ impl ChatView {
         }
         let mut heading = div().flex().items_center().gap(px(10.)).child(
             div()
-                .text_size(px(12.))
+                .min_w_0()
+                .truncate()
+                .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(GIT_MODIFIED))
-                .child("O agente solicita uma resposta"),
+                .text_color(rgb(TEXT))
+                .child(text.summary.clone()),
         );
         if self.questions.len() > 1 {
             heading = heading.child(
@@ -514,8 +516,7 @@ impl ChatView {
                         .id(("chat-question", serial as usize))
                         .role(Role::Group)
                         .aria_label("Solicitação do agente")
-                        .max_h(px(200.))
-                        .overflow_y_scroll()
+                        .min_w_0()
                         .flex()
                         .justify_center()
                         .px(px(16.))
@@ -524,21 +525,25 @@ impl ChatView {
                             div()
                                 .w_full()
                                 .max_w(px(830.))
+                                .min_w_0()
                                 .flex()
                                 .flex_col()
                                 .gap(px(8.))
                                 .border_l_2()
-                                .border_color(rgb(ACCENT))
+                                .border_color(rgb(GIT_MODIFIED))
                                 .pl(px(12.))
                                 .child(heading)
+                                .when_some(text.details_view(), |panel, details| {
+                                    panel.child(details)
+                                })
                                 .child(
                                     div()
-                                        .text_size(px(13.))
-                                        .line_height(px(19.))
-                                        .text_color(rgb(TEXT))
-                                        .child(title.clone()),
-                                )
-                                .child(actions),
+                                        .id(("chat-question-actions", serial as usize))
+                                        .w_full()
+                                        .max_h(px(90.))
+                                        .overflow_y_scroll()
+                                        .child(actions),
+                                ),
                         ),
                 ),
         )

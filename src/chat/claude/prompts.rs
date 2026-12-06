@@ -24,6 +24,104 @@ enum Prompt {
     },
 }
 
+// Keep the pinned line small; the details always contain the complete value.
+fn summary_text(out: &mut String, text: &str, keep_end: bool) {
+    let line = text.lines().next().unwrap_or_default();
+    let tail = keep_end.then(|| line.char_indices().nth_back(80)).flatten();
+    if let Some((start, ch)) = tail {
+        out.push('…');
+        out.push_str(&line[start + ch.len_utf8()..]);
+    } else if let Some((end, _)) = line.char_indices().nth(80) {
+        out.push_str(&line[..end]);
+        out.push('…');
+        return;
+    } else {
+        out.push_str(line);
+    }
+    if line.len() < text.len() {
+        out.push('…');
+    }
+}
+
+fn detail(out: &mut String, key: &str, value: &Value) {
+    let label = match key {
+        "file_path" => "Arquivo",
+        "content" => "Conteúdo",
+        "old_string" => "Texto original",
+        "new_string" => "Novo texto",
+        "command" => "Comando",
+        "description" => "Descrição",
+        "title" => "Título",
+        "blocked_path" => "Caminho bloqueado",
+        "decision_reason" => "Motivo",
+        other => other,
+    };
+    let _ = write!(out, "\n{label}:");
+    if let Some(text) = value.as_str() {
+        out.push(
+            if matches!(key, "content" | "old_string" | "new_string" | "command")
+                || text.contains('\n')
+            {
+                '\n'
+            } else {
+                ' '
+            },
+        );
+        out.push_str(text);
+    } else {
+        let _ = write!(out, " {value:#}");
+    }
+}
+
+fn permission_title(request: &Value, input: &Value) -> String {
+    let tool = string(request, "tool_name");
+    let (action, primary) = match tool {
+        "Write" => ("Gravar", "file_path"),
+        "Edit" => ("Editar", "file_path"),
+        "Read" => ("Ler", "file_path"),
+        "Bash" => ("Executar", "command"),
+        "Glob" | "Grep" => ("Buscar", "pattern"),
+        "WebFetch" => ("Acessar", "url"),
+        "WebSearch" => ("Pesquisar", "query"),
+        "NotebookEdit" => ("Editar", "notebook_path"),
+        _ => ("", "file_path"),
+    };
+    let mut title = String::new();
+    if action.is_empty() {
+        title.push_str("Permitir ");
+        summary_text(&mut title, tool, false);
+    } else {
+        title.push_str(action);
+    }
+    if let Some(target) = input[primary].as_str().filter(|s| !s.is_empty()) {
+        title.push(' ');
+        summary_text(
+            &mut title,
+            target,
+            matches!(primary, "file_path" | "notebook_path"),
+        );
+    }
+    title.push('?');
+    detail(&mut title, "Ferramenta", &request["tool_name"]);
+    if let Some(value) = input.get(primary) {
+        detail(&mut title, primary, value);
+    }
+    for (key, value) in input.as_object().expect("validated object") {
+        if key != primary {
+            detail(&mut title, key, value);
+        }
+    }
+    for key in ["title", "description", "blocked_path", "decision_reason"] {
+        if let Some(value) = request
+            .get(key)
+            .filter(|v| !v.is_null() && v.as_str() != Some(""))
+        {
+            detail(&mut title, key, value);
+        }
+    }
+    title
+}
+
 impl Prompts {
     pub(super) fn request(&mut self, mut frame: Value, io: &mut Wire) {
         let request = &mut frame["request"];
@@ -61,13 +159,7 @@ impl Prompts {
                 string(request, "tool_name")
             ))
         } else {
-            let mut title = format!("Permitir {} uma vez?", string(request, "tool_name"));
-            for field in ["title", "description", "blocked_path", "decision_reason"] {
-                if let Some(text) = request[field].as_str().filter(|s| !s.is_empty()) {
-                    let _ = write!(title, "\n{text}");
-                }
-            }
-            let _ = write!(title, "\n{input}");
+            let title = permission_title(request, &input);
             Ok(Prompt::Permission { input, title })
         };
         let Some(id) = frame["request_id"].as_str().filter(|s| !s.is_empty()) else {
