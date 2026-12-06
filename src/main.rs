@@ -6,6 +6,7 @@ mod chrome;
 mod explorer;
 mod files;
 mod input;
+mod paste;
 mod patch_view;
 mod modal;
 mod keys;
@@ -174,9 +175,32 @@ impl Phoenix {
             return;
         }
         let paste = (m.control && !m.alt && k.key == "v") || (m.shift && k.key == "insert");
-        let text = paste
-            .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
-            .flatten();
+        let clipboard = paste.then(|| cx.read_from_clipboard()).flatten();
+        let text = clipboard.as_ref().and_then(ClipboardItem::text);
+        if text.is_none()
+            && let Some(image) = clipboard.into_iter().flat_map(ClipboardItem::into_entries)
+                .find_map(|entry| match entry {
+                    ClipboardEntry::Image(image) => Some(image),
+                    _ => None,
+                })
+        {
+            match s.paste_image(image) {
+                Ok(errors) => cx.spawn(async move |this, cx| {
+                    if let Ok(error) = errors.recv().await {
+                        let _ = this.update(cx, |v, cx| {
+                            v.notice = format!("Não foi possível colar a imagem: {error}");
+                            cx.notify();
+                        });
+                    }
+                }).detach(),
+                Err(error) => {
+                    self.notice = format!("Não foi possível colar a imagem: {error}");
+                    cx.notify();
+                }
+            }
+            cx.stop_propagation();
+            return;
+        }
         let bytes = match text {
             Some(text) => {
                 let text = text.replace("\r\n", "\n");
@@ -187,7 +211,7 @@ impl Phoenix {
                     text.replace('\n', "\r").into_bytes()
                 }
             }
-            // Without text on the clipboard Ctrl+V goes to the program, which may paste an image.
+            // Unhandled clipboard formats leave the shortcut to the foreground program.
             None => match keys::encode(k) {
                 Some(bytes) => bytes,
                 None => return,

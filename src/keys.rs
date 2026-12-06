@@ -111,7 +111,7 @@ mod tests {
 
     #[test]
     fn modified_keys_carry_their_virtual_key_character_and_modifiers() {
-        // Ctrl+V reaches the program as the key, so it can read an image from the clipboard.
+        // An unhandled clipboard format forwards the original shortcut.
         assert_eq!(keys("ctrl-v"), "\x1b[86;47;22;1;8;1_\x1b[86;47;22;0;8;1_");
         assert_eq!(keys("alt-v"), "\x1b[86;47;118;1;2;1_\x1b[86;47;118;0;2;1_");
         assert_eq!(keys("shift-enter"), "\x1b[13;28;13;1;16;1_\x1b[13;28;13;0;16;1_");

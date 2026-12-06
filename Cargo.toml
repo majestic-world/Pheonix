@@ -23,6 +23,7 @@ rfd = "0.15"
 same-file = "1"
 notify = "9"
 tempfile = "3"
+image = { version = "0.25", default-features = false, features = ["bmp", "png"] }
 
 [target.'cfg(windows)'.dependencies]
 raw-window-handle = "0.6"

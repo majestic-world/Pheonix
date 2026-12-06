@@ -1,3 +1,6 @@
+use crate::paste::ImagePaste;
+use gpui::Image;
+use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::{Arc, Mutex, mpsc};
@@ -10,6 +13,7 @@ use alacritty_terminal::term::Config;
 use alacritty_terminal::vte::ansi::Processor;
 use anyhow::{Context, Result};
 use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use tempfile::TempPath;
 
 #[derive(Clone, Copy)]
 pub struct Size(pub usize, pub usize);
@@ -35,12 +39,17 @@ impl Size {
     }
 }
 
+enum Input {
+    Bytes(Vec<u8>),
+    Image(ImagePaste),
+}
+
 #[derive(Clone)]
-pub struct Replies(mpsc::Sender<Vec<u8>>);
+pub struct Replies(mpsc::Sender<Input>);
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
         if let Event::PtyWrite(data) = event {
-            let _ = self.0.send(data.into_bytes());
+            let _ = self.0.send(Input::Bytes(data.into_bytes()));
         }
     }
 }
@@ -49,7 +58,8 @@ pub struct Session {
     pub grid: Arc<Mutex<Term<Replies>>>,
     pub exit: Arc<Mutex<Option<String>>>,
     pub updates: async_channel::Receiver<()>,
-    input: mpsc::Sender<Vec<u8>>,
+    input: mpsc::Sender<Input>,
+    images: RefCell<Vec<TempPath>>,
     master: Box<dyn MasterPty + Send>,
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
@@ -74,7 +84,7 @@ impl Session {
         let mut child = pair.slave.spawn_command(cmd)?;
         drop(pair.slave);
         let killer = child.clone_killer();
-        let (input, rx) = mpsc::channel::<Vec<u8>>();
+        let (input, rx) = mpsc::channel();
         let grid = Arc::new(Mutex::new(Term::new(
             Config::default(),
             &size,
@@ -96,7 +106,14 @@ impl Session {
             }
         });
         thread::spawn(move || {
-            for bytes in rx {
+            for input in rx {
+                let bytes = match input {
+                    Input::Bytes(bytes) => bytes,
+                    Input::Image(image) => match image.finish() {
+                        Some(bytes) => bytes,
+                        None => continue,
+                    },
+                };
                 if write.write_all(&bytes).and_then(|_| write.flush()).is_err() {
                     break;
                 }
@@ -115,12 +132,19 @@ impl Session {
             exit,
             updates,
             input,
+            images: RefCell::default(),
             master: pair.master,
             killer,
         })
     }
     pub fn send(&self, bytes: Vec<u8>) {
-        let _ = self.input.send(bytes);
+        let _ = self.input.send(Input::Bytes(bytes));
+    }
+    pub fn paste_image(&self, image: Image) -> Result<async_channel::Receiver<String>> {
+        let (paste, path, errors) = ImagePaste::prepare(image)?;
+        self.input.send(Input::Image(paste)).map_err(|_| anyhow::anyhow!("Terminal encerrado"))?;
+        self.images.borrow_mut().push(path);
+        Ok(errors)
     }
     pub fn resize(&self, size: Size) -> Result<()> {
         self.master.resize(size.pty())?;
