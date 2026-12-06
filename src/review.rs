@@ -19,8 +19,9 @@ use crate::{
 use anyhow::Result;
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    Disableable, Icon, IconName, Sizable,
-    button::{Button, ButtonVariants, DropdownButton},
+    Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    menu::DropdownMenu,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
     tooltip::Tooltip,
@@ -684,6 +685,7 @@ impl Review {
                         .items_center()
                         .justify_center()
                         .rounded(px(5.))
+                        .cursor_pointer()
                         .hover(|s| s.bg(rgb(LINE)))
                         .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                         .on_click(cx.listener(move |v, _, _, cx| {
@@ -738,6 +740,7 @@ impl Review {
                 .rounded(px(5.))
                 .opacity(if selected { 1. } else { 0. })
                 .group_hover(group.clone(), |s| s.opacity(1.))
+                .cursor_pointer()
                 .hover(|s| s.bg(rgb(LINE)))
                 .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                 .on_click(cx.listener(move |v, _, _, cx| {
@@ -948,6 +951,7 @@ impl Review {
                             .xsmall()
                             .icon(IconName::RefreshCw)
                             .tooltip("Atualizar")
+                            .cursor_pointer()
                             .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
                     ),
             )
@@ -1038,18 +1042,37 @@ impl Review {
         };
         let idle = tracked && repo.ahead == 0 && repo.behind == 0;
         let pulls = tracked && repo.ahead == 0 && repo.behind > 0;
-        let tip: SharedString = description.clone().into();
-        let main = Button::new("push")
-            .icon(Icon::empty().path(glyph))
-            .label(label)
-            .accessibility_label(label)
+        let enabled = !idle && !self.busy;
+        let text = if self.busy { "Sincronizando…" } else { label };
+        let main = div()
+            .id("push")
+            .role(Role::Button)
+            .aria_label(label)
+            .aria_description(description.clone())
             .flex_1()
-            .disabled(idle)
-            .loading(self.busy)
-            .tooltip(tip)
-            .on_click(cx.listener(move |v, _, _, cx| {
-                if pulls { v.pull(cx) } else { v.push(cx) }
-            }));
+            .h_full()
+            .flex()
+            .items_center()
+            .justify_center()
+            .gap(px(7.))
+            .text_size(px(13.))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(rgb(if enabled { TEXT } else { FAINT }))
+            .when(enabled, |d| {
+                d.cursor_pointer()
+                    .hover(|s| s.bg(rgb(SELECTED)))
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        if pulls { v.pull(cx) } else { v.push(cx) }
+                    }))
+            })
+            .tooltip(move |w, cx| Tooltip::new(description.clone()).build(w, cx))
+            .child(
+                svg()
+                    .path(glyph)
+                    .size(px(14.))
+                    .text_color(rgb(if enabled { MUTED } else { FAINT })),
+            )
+            .child(text);
         let this = cx.weak_entity();
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             let item = |label: &'static str,
@@ -1082,12 +1105,30 @@ impl Review {
             .pb(px(10.))
             .child(Input::new(&self.message))
             .child(
-                DropdownButton::new("sync")
-                    .button(main)
-                    .outline()
-                    .w_full()
-                    .menu_accessibility_label("Mais ações de sincronização")
-                    .dropdown_menu_with_anchor(Anchor::TopRight, menu),
+                // One bordered control as tall as the Commit button: the action and its menu.
+                div()
+                    .h(px(28.))
+                    .flex()
+                    .rounded(px(7.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .bg(rgb(RAISED))
+                    .overflow_hidden()
+                    .child(main)
+                    .child(
+                        Button::new("sync-menu")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronDown)
+                            .accessibility_label("Mais ações de sincronização")
+                            .cursor_pointer()
+                            .h_full()
+                            .w(px(30.))
+                            .border_l_1()
+                            .border_color(rgb(LINE))
+                            .rounded_none()
+                            .dropdown_menu_with_anchor(Anchor::TopRight, menu),
+                    ),
             )
     }
 }

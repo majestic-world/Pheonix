@@ -805,6 +805,7 @@ impl Render for Explorer {
                     .small()
                     .icon(Icon::empty().path("icons/file-plus.svg"))
                     .tooltip("Novo arquivo")
+                    .cursor_pointer()
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.begin(EditKind::File, view.root.clone(), None, window, cx)
                     })),
@@ -815,6 +816,7 @@ impl Render for Explorer {
                     .small()
                     .icon(Icon::empty().path("icons/folder-plus.svg"))
                     .tooltip("Nova pasta")
+                    .cursor_pointer()
                     .on_click(cx.listener(|view, _, window, cx| {
                         view.begin(EditKind::Folder, view.root.clone(), None, window, cx)
                     })),
@@ -825,6 +827,7 @@ impl Render for Explorer {
                     .small()
                     .icon(IconName::RefreshCw)
                     .tooltip("Atualizar árvore")
+                    .cursor_pointer()
                     .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
             );
         let list = uniform_list(
