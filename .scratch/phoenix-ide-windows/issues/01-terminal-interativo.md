@@ -12,6 +12,10 @@ Validar ConPTY, entrada ABNT2, colagem, seleção, rolagem, resize e interrupç�
 
 Evidências e commits: [registro de execução](../execution.md).
 
+## Answer
+
+Execução: resolved. Terminal aceito na janela Windows, incluindo menus, acentos, colagem de duas linhas e redimensionamento nos três agentes reais.
+
 ## Comments
 
 `be72915` — Operados os menus das três CLIs reais em ConPTY. Entrada acentuada, status de saída, seleção/cópia, rolagem, interrupção e colagem multilinha observados. PowerShell 7 e Windows PowerShell 5.1 verificaram o diretório inicial pelo sistema de arquivos. A correção integrada de Shift+Tab foi conferida com `Console.ReadKey`: `Tab:Shift`.
