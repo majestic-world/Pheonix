@@ -1,6 +1,7 @@
 //! ACP v1 over JSON-RPC/stdio. Both agents own their filesystem and terminal;
 //! never advertise host execution, filesystem access, or non-interactive consent.
 mod content;
+mod edits;
 mod options;
 #[cfg(test)]
 mod tests;
@@ -49,6 +50,7 @@ pub(super) struct Driver {
     active: bool,
     cancelling: bool,
     chunk_kind: Option<Kind>,
+    chunk_id: Option<String>,
     chunk_group: u64,
     tools: HashMap<String, Tool>,
     permissions: HashMap<String, Permission>,
@@ -71,6 +73,7 @@ impl Driver {
             active: false,
             cancelling: false,
             chunk_kind: None,
+            chunk_id: None,
             chunk_group: 0,
             tools: HashMap::new(),
             permissions: HashMap::new(),
@@ -169,26 +172,40 @@ impl Driver {
             Self::cancel_permission(rpc_id, io);
             return;
         }
+        // Responses carry only optionId, not kind. Ambiguous IDs could turn a
+        // one-time choice into a remembered one (even for an unknown kind).
+        let mut ids = std::collections::HashSet::new();
+        if params["options"].as_array().is_some_and(|options| options.iter().any(|opt| {
+            opt["optionId"].as_str().is_some_and(|id| !ids.insert(id))
+        })) {
+            Self::cancel_permission(rpc_id, io);
+            self.note(Kind::Error, "Permissão cancelada: opções com o mesmo identificador.", io);
+            return;
+        }
+        let mut remembered = false;
         let choices: Vec<_> = params["options"]
             .as_array()
             .into_iter()
             .flatten()
             .filter_map(|opt| {
                 let name = opt["name"].as_str()?;
-                let scope = match opt["kind"].as_str()? {
+                let kind = opt["kind"].as_str()?;
+                let scope = match kind {
                     "allow_once" => "Permitir uma vez",
-                    "allow_always" => "Permitir sempre",
+                    "allow_always" => "Permitir e memorizar",
                     "reject_once" => "Negar uma vez",
-                    "reject_always" => "Negar sempre",
+                    "reject_always" => "Negar e memorizar",
                     _ => return None,
                 };
+                let id = opt["optionId"].as_str()?;
+                remembered |= matches!(kind, "allow_always" | "reject_always");
                 let label = if name.eq_ignore_ascii_case(scope) {
                     name.into()
                 } else {
                     format!("{scope}: {name}")
                 };
                 Some(Choice {
-                    id: opt["optionId"].as_str()?.to_owned(),
+                    id: id.to_owned(),
                     label,
                 })
             })
@@ -217,7 +234,10 @@ impl Driver {
             );
             return;
         }
-        let title = format!("Permissão solicitada: {}", tool.render(&tool_id));
+        let mut title = format!("Permissão solicitada: {}", tool.render(&tool_id));
+        if remembered {
+            title.push_str("\nO ACP não garante que uma opção memorizada expire no fim desta sessão.");
+        }
         let handle = format!("acp:ask:{}", self.serial());
         self.permissions.insert(
             handle.clone(),
@@ -226,6 +246,7 @@ impl Driver {
                 choices: choices.iter().map(|c| c.id.clone()).collect(),
             },
         );
+        self.end_chunk(io);
         io.emit(Event::Ask {
             id: handle,
             title,
@@ -244,11 +265,23 @@ impl Driver {
         }
     }
 
+    // ACP v1 has thought chunks but no end-of-thought notification. File
+    // operations and actual message/turn boundaries delimit contiguous phases.
+    fn end_chunk(&mut self, io: &mut Wire) {
+        if self.chunk_kind.take() == Some(Kind::Thought) {
+            io.emit(Event::EndThought(format!("acp:{}:stream:{}", self.turn, self.chunk_group)));
+        }
+        self.chunk_id = None;
+    }
+
     fn finish_turn(&mut self, io: &mut Wire) {
         self.cancel_permissions(io);
         self.active = false;
         self.cancelling = false;
-        self.chunk_kind = None;
+        self.end_chunk(io);
+        for (id, tool) in &mut self.tools {
+            tool.close_code(self.turn, id, io);
+        }
         self.tools.clear();
         io.emit(Event::Busy(false));
     }
@@ -414,14 +447,16 @@ impl Driver {
                 else {
                     return;
                 };
-                let key = if let Some(message) = v["messageId"].as_str() {
-                    self.chunk_kind = None;
+                let message = v["messageId"].as_str();
+                if self.chunk_kind != Some(kind) || self.chunk_id.as_deref() != message {
+                    self.end_chunk(io);
+                    self.chunk_group += 1;
+                    self.chunk_kind = Some(kind);
+                    self.chunk_id = message.map(str::to_owned);
+                }
+                let key = if let (Kind::Assistant, Some(message)) = (kind, message) {
                     format!("acp:{}:{kind:?}:id:{message}", self.turn)
                 } else {
-                    if self.chunk_kind != Some(kind) {
-                        self.chunk_group += 1;
-                        self.chunk_kind = Some(kind);
-                    }
                     format!("acp:{}:stream:{}", self.turn, self.chunk_group)
                 };
                 io.emit(Event::Text {
@@ -435,15 +470,10 @@ impl Driver {
                 let Some(id) = v["toolCallId"].as_str().map(str::to_owned) else {
                     return;
                 };
-                self.chunk_kind = None;
+                self.end_chunk(io);
                 let tool = self.tools.entry(id.clone()).or_default();
                 tool.patch(v);
-                io.emit(Event::Text {
-                    kind: Kind::Tool,
-                    key: format!("acp:{}:tool:{id}", self.turn),
-                    text: tool.render(&id),
-                    append: false,
-                });
+                tool.publish(self.turn, &id, io);
             }
             Some("plan") => {
                 let Some(entries) = v["entries"].as_array() else {
@@ -456,7 +486,7 @@ impl Driver {
                         let _ = write!(text, "\n[{state}] {task}");
                     }
                 }
-                self.chunk_kind = None;
+                self.end_chunk(io);
                 io.emit(Event::Text {
                     kind: Kind::Info,
                     key: format!("acp:{}:plan", self.turn),
@@ -594,14 +624,10 @@ impl Protocol for Driver {
                     self.cancelling = true;
                     io.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":session}}));
                     self.cancel_permissions(io);
+                    self.end_chunk(io);
                     for (id, tool) in &mut self.tools {
                         if tool.cancel() {
-                            io.emit(Event::Text {
-                                kind: Kind::Tool,
-                                key: format!("acp:{}:tool:{id}", self.turn),
-                                text: tool.render(id),
-                                append: false,
-                            });
+                            tool.publish(self.turn, id, io);
                         }
                     }
                 }

@@ -1,3 +1,4 @@
+use super::{Event, Kind, Wire, edits};
 use serde_json::Value;
 use std::fmt::Write;
 
@@ -73,7 +74,7 @@ pub(super) fn raw(v: &mut Value) -> String {
     v.to_string()
 }
 
-fn tool_content(parts: &mut [Value]) -> String {
+fn tool_content(parts: &mut [Value], diffs: &mut Vec<edits::Part>) -> String {
     let mut text = String::new();
     for part in parts {
         let start = text.len();
@@ -87,22 +88,10 @@ fn tool_content(parts: &mut [Value]) -> String {
                 }
             }
             Some("diff") => {
-                let path = field(part, "path").unwrap_or("arquivo");
-                let _ = write!(
-                    text,
-                    "--- {}\n+++ {path}",
-                    if part["oldText"].is_null() {
-                        "/dev/null"
-                    } else {
-                        path
-                    }
-                );
-                for (field_name, prefix) in [("oldText", '-'), ("newText", '+')] {
-                    if let Some(content) = field(part, field_name) {
-                        for line in content.lines() {
-                            let _ = write!(text, "\n{prefix}{line}");
-                        }
-                    }
+                if let Some(diff) = edits::diff(part) {
+                    diffs.push(diff);
+                } else {
+                    text.push_str(&raw(part));
                 }
             }
             Some("terminal") => {
@@ -130,9 +119,18 @@ pub(super) struct Tool {
     kind: String,
     status: String,
     locations: String,
+    single_path_len: Option<usize>,
     input: String,
     output: String,
     content: String,
+    input_code: Vec<edits::Part>,
+    permission_input: Value,
+    has_content_diff: bool,
+    result_code: Vec<edits::Part>,
+    code_changed: bool,
+    published: usize,
+    code_live: bool,
+    name: String,
 }
 
 // OMP reports MCP content blocks both in rawOutput.content and in ACP's structured
@@ -168,6 +166,7 @@ impl Tool {
     pub(super) fn patch(&mut self, v: &mut Value) {
         for (field, dest) in [
             ("title", &mut self.title),
+            ("name", &mut self.name),
             ("kind", &mut self.kind),
             ("status", &mut self.status),
         ] {
@@ -176,6 +175,15 @@ impl Tool {
             }
         }
         if let Some(locations) = v["locations"].as_array() {
+            let path = match locations.as_slice() {
+                [loc] => field(loc, "path"),
+                _ => None,
+            };
+            if path.is_some() && path != self.single_path_len.map(|len| &self.locations[..len])
+                && self.input_code.iter().chain(&self.result_code).any(|p| p.path.is_none()) {
+                self.code_changed = true;
+            }
+            self.single_path_len = path.map(str::len);
             self.locations.clear();
             for loc in locations {
                 if let Some(path) = field(loc, "path") {
@@ -190,13 +198,46 @@ impl Tool {
             }
         }
         if let Some(input) = v.get_mut("rawInput").filter(|v| !v.is_null()) {
-            self.input = raw(input);
+            let is_edit = self.kind == "edit" || matches!(self.name.as_str(), "write" | "edit" | "apply_patch" | "patch")
+                || (self.kind.is_empty() && ["path", "filePath", "file_path"].iter().any(|key| input.get(key).is_some()));
+            if let Some((parts, mut rest)) = is_edit.then(|| edits::input(input)).flatten() {
+                self.code_changed |= self.input_code != parts;
+                self.input_code = parts;
+                self.input = if rest.as_object().is_some_and(|o| o.is_empty()) { String::new() } else { raw(&mut rest) };
+                omit_binary(input);
+                self.permission_input = input.take();
+            } else {
+                self.input_code.clear();
+                self.permission_input = Value::Null;
+                self.input = raw(input);
+            }
         }
+        let mut diffs = Vec::new();
+        let edit_result = self.kind == "edit" || !self.input_code.is_empty() || v["content"].as_array()
+            .is_some_and(|parts| parts.iter().any(|part| part["type"] == "diff"));
         if let Some(output) = v.get_mut("rawOutput").filter(|v| !v.is_null()) {
+            if edit_result { diffs = edits::output(output); }
             self.output = result_text(output);
         }
         if let Some(parts) = v.get_mut("content").and_then(Value::as_array_mut) {
-            self.content = tool_content(parts);
+            let mut structured = Vec::new();
+            self.content = tool_content(parts, &mut structured);
+            self.has_content_diff = !structured.is_empty();
+            if self.has_content_diff {
+                // Dedupe mirrored blocks, not entire paths: two genuinely
+                // different reported edits of the same file must both survive.
+                if !diffs.is_empty() {
+                    let seen: std::collections::HashSet<_> = structured.iter()
+                        .map(|part| (&part.path, &part.body)).collect();
+                    diffs.retain(|part| !seen.contains(&(&part.path, &part.body)));
+                }
+                structured.extend(diffs);
+                diffs = structured;
+            }
+        }
+        if !diffs.is_empty() {
+            self.code_changed |= self.result_code != diffs;
+            self.result_code = diffs;
         }
     }
 
@@ -205,9 +246,20 @@ impl Tool {
             || !self.input.is_empty()
             || !self.locations.is_empty()
             || !self.content.is_empty()
+            || !self.permission_input.is_null()
+            || self.has_content_diff
     }
 
     pub(super) fn render(&self, id: &str) -> String {
+        let mut text = self.status_text(id, true);
+        for part in &self.result_code {
+            if let Some(path) = &part.path { let _ = write!(text, "\n{path}"); }
+            let _ = write!(text, "\n{}", part.body);
+        }
+        text
+    }
+
+    fn status_text(&self, id: &str, permission: bool) -> String {
         let title = if self.title.is_empty() {
             id
         } else {
@@ -223,7 +275,12 @@ impl Tool {
         if !self.locations.is_empty() {
             let _ = write!(text, "\n{}", self.locations);
         }
-        if !self.input.is_empty() {
+        if permission && !self.permission_input.is_null() {
+            match &self.permission_input {
+                Value::String(s) => { let _ = write!(text, "\nEntrada: {s}"); }
+                input => { let _ = write!(text, "\nEntrada: {input}"); }
+            }
+        } else if !self.input.is_empty() {
             let _ = write!(text, "\nEntrada: {}", self.input);
         }
         if !self.content.is_empty() && !self.output.starts_with(&self.content) {
@@ -233,6 +290,46 @@ impl Tool {
             let _ = write!(text, "\nSaída: {}", self.output);
         }
         text
+    }
+
+    pub(super) fn publish(&mut self, turn: u64, id: &str, io: &mut Wire) {
+        let key = format!("acp:{turn}:tool:{id}");
+        io.emit(Event::Text {
+            kind: Kind::Tool, key: key.clone(), text: self.status_text(id, false), append: false,
+        });
+        let done = matches!(self.status.as_str(), "completed" | "failed" | "cancelled");
+        let parts = if self.result_code.is_empty() { &self.input_code } else { &self.result_code };
+        if self.code_changed && !parts.is_empty() {
+            for (i, part) in parts.iter().enumerate() {
+                io.emit(Event::Code {
+                    key: format!("{key}:code:{i}"),
+                    path: part.path.clone().or_else(|| self.single_path_len.map(|n| self.locations[..n].into())),
+                    text: part.body.clone(), append: false, done,
+                });
+            }
+            for i in parts.len()..self.published {
+                io.emit(Event::Code {
+                    key: format!("{key}:code:{i}"), path: None,
+                    text: String::new(), append: false, done: true,
+                });
+            }
+            self.published = parts.len();
+            self.code_live = !done;
+        } else if done {
+            self.close_code(turn, id, io);
+        }
+        self.code_changed = false;
+    }
+
+    pub(super) fn close_code(&mut self, turn: u64, id: &str, io: &mut Wire) {
+        if std::mem::take(&mut self.code_live) {
+            for i in 0..self.published {
+                io.emit(Event::Code {
+                    key: format!("acp:{turn}:tool:{id}:code:{i}"), path: None,
+                    text: String::new(), append: true, done: true,
+                });
+            }
+        }
     }
 
     pub(super) fn cancel(&mut self) -> bool {

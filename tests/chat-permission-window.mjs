@@ -21,7 +21,7 @@ export async function verifyChatPermission(computer, executable, inspect) {
     await writeFile(shim, `@echo off\r\nnode.exe "${resolve('tests/fixtures/chat-claude.mjs')}" %*\r\n`);
     await writeFile(trace,'');
     await writeFile(join(profile,'Phoenix IDE','projects.json'), JSON.stringify({folders:[project],current:project,agent_chat:true,programs:[null,null,shim,null,null]}));
-    app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace},stdio:'ignore'});
+    app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_LIVE_TEST:'1'},stdio:'ignore'});
     closed = new Promise(done => app.once('close',done));
     await new Promise((ok,fail) => { app.once('spawn',ok); app.once('error',fail); });
     win = await until(async () => {
@@ -36,7 +36,30 @@ export async function verifyChatPermission(computer, executable, inspect) {
     await until(async () => (await frames()).some(f=>f.request?.subtype === 'get_settings'),'Claude handshake');
     await (await get('Mensagem ao agente')).click();
     await win.type('Crie o catálogo product.html'); await win.press('enter');
+    for (let i=0; i<4; i++) {
+      const label = `Conferindo a seção ${i+1} do catálogo.`;
+      await until(async () => {
+        const buttons = (await win.find({role:'button',limit:128})).map(e=>e.title ?? '');
+        return buttons.filter(s=>s.startsWith('Recolher Raciocínio:')).length === 1
+          && buttons.some(s=>s.startsWith('Recolher Raciocínio:') && s.includes(label))
+          && buttons.filter(s=>s.startsWith('Expandir Raciocínio:')).length === i;
+      },`only thought ${i+1} open`);
+      await writeFile(`${trace}.thought-${i}`,'');
+    }
+    await get('Recolher alteração: product.html');
+    assert.ok(await win.expect('The visible code preview shows <p>Antigo</p> on a minus row and the partial text <p>Novo on a plus row, not tool argument JSON.'), 'live edit shown before its final fragment');
+    if (inspect) await inspect(win,'edit');
+    await writeFile(`${trace}.edit-start`,'');
+    assert.ok(await until(()=>win.expect('The live edit preview shows a separate added line containing <p>Disponível</p>.'),'decoded multiline edit before completion'));
+    await writeFile(`${trace}.edit-end`,'');
+    await get('Expandir alteração: product.html');
+    await get('Recolher alteração: catalog.js');
+    assert.ok(await win.expect('A live addition row shows the incomplete source line “const catalog = [” for catalog.js; no JSON wrapper around the source.'));
+    await writeFile(`${trace}.write-start`,'');
+    assert.ok(await until(()=>win.expect('The open catalog.js diff contains a separate new line with the quoted literal \"café\", rendered as source code.'),'write advances before close'));
+    await writeFile(`${trace}.write-end`,'');
     await get('Negar'); await get('Permitir uma vez');
+    await until(async () => (await win.find({role:'button',limit:128})).some(e=>e.title?.startsWith('Permitir nesta sessão')), 'explicit session choice');
     // AX may expose clipped descendants. Verify the actual unscrolled window, not just their names.
     assert.ok(await win.expect('The currently visible permission card shows the heading “Gravar product.html?” and both action buttons “Negar” and “Permitir uma vez” fully visible simultaneously, without scrolling.', {threshold:0.9}), 'Write target and both actions must be visible before scrolling');
     if (inspect) await inspect(win,'permission');
@@ -50,7 +73,10 @@ export async function verifyChatPermission(computer, executable, inspect) {
     assert.deepEqual(Object.keys(response).sort(), ['behavior','message']);
     assert.equal(response.behavior,'deny'); assert.ok(response.message.trim());
     assert.deepEqual(await readdir(project), [], 'denied write leaves the disposable workspace unchanged');
-    return {target:'product.html',bothActionsVisible:true,permission:'denied'};
+    return {thoughtPhases:4,streamedTools:['Edit','Write'],sessionChoiceVisible:true,permission:'denied'};
+  } catch (error) {
+    if (win) error.message += `\n${await win.ax().catch(()=> 'Janela indisponível')}`;
+    throw error;
   } finally {
     try { if (app?.pid && app.exitCode === null) app.kill(); if (closed) await closed; }
     finally { await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150}); }

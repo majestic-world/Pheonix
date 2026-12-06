@@ -199,6 +199,48 @@ fn legacy_mode_and_model_use_native_methods_and_failed_change_does_not_spend_on_
 }
 
 #[test]
+fn remembered_options_are_not_session_grants_and_only_offered_ids_are_sent() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.prompt();
+    for selected in ["session", "agent-remembers"] {
+        peer.frame(json!({"id":13,"method":"session/request_permission","params":{
+            "sessionId":"s","toolCall":{"toolCallId":"read","title":"Read","rawInput":{"path":"doc"}},
+            "options":[{"optionId":"once","name":"Allow once","kind":"allow_once"},
+                {"optionId":"agent-remembers","name":"Remember","kind":"allow_always"},
+                {"optionId":"session","name":"Allow session","kind":"allow_session"}]
+        }}));
+        let (id, title, choices) = peer.drain().into_iter().find_map(|e| match e {
+            Event::Ask { id, title, choices } => Some((id, title, choices)),
+            _ => None,
+        }).unwrap();
+        assert!(title.contains("não garante"));
+        assert!(choices.iter().any(|c| c.id == "agent-remembers" && c.label.contains("memorizar")));
+        assert!(!choices.iter().any(|c| c.id == "session" || c.label.contains("nesta sessão")));
+        peer.action(Action::Reply { id, choice: selected.into() });
+        let response = peer.call();
+        let expected = if selected == "agent-remembers" {
+            json!({"outcome":"selected","optionId":selected})
+        } else {
+            json!({"outcome":"cancelled"})
+        };
+        assert_eq!(response["result"]["outcome"], expected);
+    }
+}
+
+#[test]
+fn duplicate_option_id_cannot_turn_once_into_a_remembered_decision() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.prompt();
+    peer.frame(json!({"id":21,"method":"session/request_permission","params":{
+        "sessionId":"s","toolCall":{"toolCallId":"read","title":"Read","rawInput":{"path":"doc"}},
+        "options":[{"optionId":"ok","name":"Once","kind":"allow_once"},
+            {"optionId":"ok","name":"Remember","kind":"allow_always"}]
+    }}));
+    assert_eq!(peer.call()["result"]["outcome"], json!({"outcome":"cancelled"}));
+    assert!(!peer.drain().iter().any(|e| matches!(e, Event::Ask { .. })));
+}
+
+#[test]
 fn withdrawn_permission_cannot_be_approved_by_a_stale_click_after_id_reuse() {
     let mut peer = Peer::open(json!({"sessionId":"s"}));
     peer.prompt();
@@ -284,8 +326,10 @@ fn tool_patches_keep_inputs_replace_outputs_and_break_anonymous_text_groups() {
         },
         Event::Text {
             kind: Kind::Thought,
+            key: thought,
             ..
         },
+        Event::EndThought(closed),
         Event::Text {
             kind: Kind::Tool,
             key: tool,
@@ -297,6 +341,7 @@ fn tool_patches_keep_inputs_replace_outputs_and_break_anonymous_text_groups() {
             append: false,
             ..
         },
+        Event::Code { path: Some(path), text: diff, append: false, done: true, .. },
         Event::Text { key: last, .. },
     ] = events.as_slice()
     else {
@@ -305,13 +350,78 @@ fn tool_patches_keep_inputs_replace_outputs_and_break_anonymous_text_groups() {
     assert_eq!(first, more);
     assert_ne!(first, last);
     assert_eq!(tool, patched);
+    assert_eq!(closed, thought);
+    assert_eq!(path, "a.rs");
+    assert_eq!(diff, "-before\n+after");
     assert!(
         text.contains("Patch")
             && text.contains("a.rs")
-            && text.contains("-before\n+after")
+            && !text.contains("before")
             && text.contains("saved")
     );
     assert!(!text.contains("old output"));
+}
+
+#[test]
+fn named_thoughts_reusing_a_message_id_do_not_reopen_an_earlier_phase() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    let prompt = peer.prompt();
+    peer.drain();
+    for (tag, value) in [("agent_thought_chunk", "one"), ("agent_thought_chunk", "!"),
+        ("agent_message_chunk", "answer"), ("agent_thought_chunk", "two")] {
+        peer.update("s", json!({"sessionUpdate":tag,"messageId":"same","content":{"type":"text","text":value}}));
+    }
+    peer.answer(&prompt, json!({"stopReason":"end_turn"}));
+    let events = peer.drain();
+    let [Event::Text { key: first, .. }, Event::Text { key: continuation, .. }, Event::EndThought(end_first),
+        Event::Text { kind: Kind::Assistant, .. }, Event::Text { key: second, .. }, Event::EndThought(end_second),
+        Event::Busy(false)] = events.as_slice() else { panic!("unexpected phases: {events:?}"); };
+    assert_eq!(first, continuation);
+    assert_eq!(first, end_first);
+    assert_ne!(first, second);
+    assert_eq!(second, end_second);
+}
+
+#[test]
+fn edit_input_and_final_diff_share_a_row_and_keep_non_code_results() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.prompt();
+    peer.drain();
+    peer.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"call","kind":"edit",
+        "rawInput":{"filePath":"a","oldString":"before","newString":"draft","replaceAll":true}}));
+    peer.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"call","status":"completed",
+        "rawOutput":{"details":{"path":"a","oldText":"same\nbefore","newText":"same\nafter","count":1},
+        "content":[{"type":"text","text":"saved"}]},
+        "content":[{"type":"diff","path":"a","oldText":"same\nbefore","newText":"same\nafter"}]}));
+    let events = peer.drain();
+    let [Event::Text { text: preview, .. }, Event::Code { key: k1, text: d1, done: false, .. },
+        Event::Text { text: result, .. }, Event::Code { key: k2, text: d2, done: true, .. }] = events.as_slice()
+        else { panic!("unexpected revisions: {events:?}"); };
+    assert_eq!(k1, k2);
+    assert_eq!(d1, "-before\n+draft");
+    assert_eq!(d2, " same\n-before\n+after");
+    assert!(preview.contains("replaceAll") && !preview.contains("draft"));
+    assert!(result.contains("saved") && result.contains("count") && !result.contains("after"));
+}
+
+#[test]
+fn hashline_edits_show_only_supplied_file_bytes_and_close_on_status_only_failure() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.prompt();
+    peer.drain();
+    peer.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"edit","kind":"edit","rawInput":{
+        "input":"*** Begin Patch\n[lib.rs#AB12]\nCUT 3.=4\nPUT >4:\n+let x = 1;\n++literal\n*** End Patch"}}));
+    peer.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"failed",
+        "rawOutput":"snapshot changed"}));
+    let events = peer.drain();
+    let [Event::Text { text: input, .. }, Event::Code { key: a, path: Some(path), text: body, done: false, .. },
+        Event::Text { text: result, .. }, Event::Code { key: b, text: end, append: true, done: true, .. }]
+        = events.as_slice() else { panic!("unexpected edit: {events:?}"); };
+    assert_eq!(a, b);
+    assert_eq!(path, "lib.rs");
+    assert_eq!(body, "+let x = 1;\n++literal");
+    assert!(input.contains("CUT 3.=4") && !input.contains("let x"));
+    assert!(result.contains("snapshot changed") && end.is_empty());
 }
 
 #[test]

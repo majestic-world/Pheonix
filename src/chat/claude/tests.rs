@@ -156,6 +156,62 @@ fn permission_is_scoped_to_the_displayed_request_and_cannot_be_replayed() {
     assert!(io.test_frames().is_empty());
 }
 
+fn session_question(suggestions: &Value) -> Value {
+    json!({"type":"control_request","request_id":"check","request":{
+        "subtype":"can_use_tool","tool_name":"Bash","input":{"command":"git status"},
+        "permission_suggestions":suggestions
+    }})
+}
+
+#[test]
+fn session_grant_returns_only_displayed_native_rules_and_never_answers_another_prompt() {
+    let (mut d, mut io, events) = driver();
+    let updates = json!([{"type":"addRules","destination":"session","behavior":"allow",
+        "rules":[{"toolName":"Bash","ruleContent":"git status:*"},{"toolName":"Bash","ruleContent":"git diff:*"}]}]);
+    d.frame(session_question(&updates), &mut io);
+    let Event::Ask { id, title, choices } = events.try_recv().unwrap() else { panic!() };
+    assert!(title.contains("git status:*") && title.contains("git diff:*"));
+    assert!(choices.iter().any(|c| c.id == "session" && c.label == "Permitir nesta sessão"));
+    d.action(Action::Reply { id: id.clone(), choice: "session".into() }, &mut io);
+    assert_eq!(io.test_frames(), [success(&json!("check"), json!({
+        "behavior":"allow","updatedInput":{"command":"git status"},"updatedPermissions":updates
+    }))]);
+
+    d.frame(session_question(&updates), &mut io);
+    let Event::Ask { id: next, .. } = events.try_recv().unwrap() else { panic!() };
+    d.action(Action::Reply { id, choice: "session".into() }, &mut io);
+    assert!(io.test_frames().is_empty());
+    d.action(Action::Reply { id: next, choice: "allow".into() }, &mut io);
+    assert_eq!(io.test_frames(), [success(&json!("check"), json!({
+        "behavior":"allow","updatedInput":{"command":"git status"}
+    }))]);
+}
+
+#[test]
+fn persistent_mixed_and_malformed_updates_cannot_be_granted_even_by_a_forged_session_click() {
+    let (mut d, mut io, events) = driver();
+    let valid = json!({"type":"addRules","destination":"session","behavior":"allow","rules":[{"toolName":"Bash"}]});
+    for (key, bad) in [
+        ("destination", json!("localSettings")), ("destination", json!("userSettings")),
+        ("destination", json!("projectSettings")), ("destination", Value::Null),
+        ("behavior", json!("ask")), ("behavior", json!("deny")), ("type", json!("replaceRules")),
+        ("type", json!("setMode")), ("rules", json!([])), ("rules", json!([{"toolName":"Edit"}])),
+        ("rules", json!([{"toolName":"Bash","ruleContent":null}])),
+        ("rules", json!([{"toolName":"Bash","unknown":"constraint"}])),
+    ] {
+        let mut other = valid.clone();
+        other[key] = bad;
+        d.frame(session_question(&json!([valid, other])), &mut io);
+        let Event::Ask { id, choices, .. } = events.try_recv().unwrap() else { panic!() };
+        assert!(!choices.iter().any(|c| c.id == "session"));
+        d.action(Action::Reply { id, choice: "session".into() }, &mut io);
+        let frame = io.test_frames().remove(0);
+        let response = &frame["response"]["response"];
+        assert_eq!(response["behavior"], "deny");
+        assert!(response.get("updatedPermissions").is_none());
+    }
+}
+
 #[test]
 fn write_permission_shows_literal_file_and_approves_only_the_original_input() {
     let (mut d, mut io, events) = driver();

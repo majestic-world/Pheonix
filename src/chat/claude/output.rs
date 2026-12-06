@@ -1,7 +1,12 @@
+mod code;
+#[cfg(test)]
+mod tests;
+
 use std::{collections::HashMap, fmt::Write};
 
 use serde_json::Value;
 
+use self::code::{CodeInput, CodeTool};
 use super::super::usage;
 use super::{Event, Kind, Wire, note, string};
 
@@ -17,7 +22,13 @@ pub(super) struct Output {
 
 struct Stream {
     message: String,
-    keys: HashMap<u64, String>,
+    blocks: HashMap<u64, Block>,
+}
+
+struct Block {
+    key: String,
+    thought: bool,
+    code: Option<CodeInput>,
 }
 
 impl Output {
@@ -61,10 +72,16 @@ impl Output {
         } else {
             0
         };
-        for (i, block) in blocks.into_iter().enumerate() {
+        for (i, mut block) in blocks.into_iter().enumerate() {
             if !assistant && !is_result(string(&block, "type")) {
                 continue;
             } // User echo belongs to the composer.
+            let index = (offset + i) as u64;
+            if let Some(tool) = CodeTool::from_block(&block) {
+                let key = code::key(&block, &id, index);
+                tool.snapshot(key, block["input"].take(), true, io);
+                continue;
+            }
             let Some((mut kind, text)) = render(block, true) else {
                 continue;
             };
@@ -74,7 +91,13 @@ impl Output {
             if error && kind == Kind::Assistant {
                 kind = Kind::Error;
             }
-            note(io, kind, block_key(&id, (offset + i) as u64), text);
+            let key = block_key(&id, index);
+            if kind == Kind::Thought {
+                note(io, kind, key.clone(), text);
+                io.emit(Event::EndThought(key));
+            } else {
+                note(io, kind, key, text);
+            }
         }
     }
 
@@ -86,7 +109,7 @@ impl Output {
                         parent.to_owned(),
                         Stream {
                             message: message.to_owned(),
-                            keys: HashMap::new(),
+                            blocks: HashMap::new(),
                         },
                     );
                 }
@@ -99,23 +122,49 @@ impl Output {
                 else {
                     return;
                 };
-                let key = block_key(&s.message, i);
-                if let Some((kind, text)) = render(event["content_block"].take(), false) {
+                let mut content = event["content_block"].take();
+                let thought = matches!(string(&content, "type"), "thinking" | "redacted_thinking");
+                let tool = CodeTool::from_block(&content);
+                let key = if tool.is_some() {
+                    code::key(&content, &s.message, i)
+                } else {
+                    block_key(&s.message, i)
+                };
+                let code = tool.map(|tool| {
+                    let had_text = tool.snapshot(key.clone(), content["input"].take(), false, io);
+                    CodeInput::new(tool, had_text)
+                });
+                if code.is_none()
+                    && let Some((kind, text)) = render(content, false)
+                {
                     if parent.is_empty() && kind == Kind::Assistant {
                         self.assistant_text = true;
                     }
-                    note(io, kind, key.clone(), text);
+                    io.emit(Event::Text {
+                        kind,
+                        key: key.clone(),
+                        text,
+                        append: thought,
+                    });
                 }
-                s.keys.insert(i, key);
+                s.blocks.insert(i, Block { key, thought, code });
             }
             "content_block_delta" => {
-                let Some(key) = event["index"]
+                let Some(block) = event["index"]
                     .as_u64()
-                    .and_then(|i| self.streams.get(parent)?.keys.get(&i))
+                    .and_then(|i| self.streams.get_mut(parent)?.blocks.get_mut(&i))
                 else {
                     return;
                 };
                 let delta = &mut event["delta"];
+                if let Some(code) = &mut block.code {
+                    if string(delta, "type") == "input_json_delta"
+                        && let Some(fragment) = delta["partial_json"].as_str()
+                    {
+                        code.fragment(&block.key, fragment, io);
+                    }
+                    return;
+                }
                 let (kind, field) = match string(delta, "type") {
                     "text_delta" => (Kind::Assistant, "text"),
                     "thinking_delta" => (Kind::Thought, "thinking"),
@@ -130,10 +179,29 @@ impl Output {
                     }
                     io.emit(Event::Text {
                         kind,
-                        key: key.clone(),
+                        key: block.key.clone(),
                         text,
                         append: true,
                     });
+                }
+            }
+            "content_block_stop" => {
+                let Some(block) = event["index"]
+                    .as_u64()
+                    .and_then(|i| self.streams.get_mut(parent)?.blocks.remove(&i))
+                else {
+                    return;
+                };
+                if block.code.is_some() {
+                    io.emit(Event::Code {
+                        key: block.key,
+                        path: None,
+                        text: String::new(),
+                        append: true,
+                        done: true,
+                    });
+                } else if block.thought {
+                    io.emit(Event::EndThought(block.key));
                 }
             }
             _ => {}

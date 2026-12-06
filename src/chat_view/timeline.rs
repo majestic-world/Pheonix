@@ -170,6 +170,9 @@ impl Markdown {
 struct Block {
     visible: SharedString,
     newline: bool,
+    // If a byte cut (rather than a newline) ends this diff block, the next block
+    // continues a logical line of this kind. No look-back through earlier rows.
+    next_sign: Option<char>,
     start: Markdown,
     passages: Option<Box<[Passage]>>,
 }
@@ -219,12 +222,14 @@ struct Body {
     snapshot: Option<Block>,
     // Tool output stays literal; answers and reasoning carry Markdown state across blocks.
     markdown: Option<Markdown>,
+    diff: bool,
 }
 
 impl Body {
     fn new(kind: Kind) -> Self {
         Self {
             markdown: matches!(kind, Kind::Assistant | Kind::Thought).then(Markdown::default),
+            diff: kind == Kind::Code,
             ..Self::default()
         }
     }
@@ -245,12 +250,30 @@ impl Body {
                     if let Some(state) = &mut self.markdown {
                         *state = start.scan(&tail, false, |_, _| {});
                     }
+                    let next_sign = if self.diff && !newline {
+                        let sign = |line: &str| match line.as_bytes().first() {
+                            Some(b'+') => '+',
+                            Some(b'-') => '-',
+                            _ => ' ',
+                        };
+                        Some(match tail.rsplit_once('\n') {
+                            Some((_, last)) => sign(last),
+                            None => self
+                                .blocks
+                                .last()
+                                .and_then(|b| b.next_sign)
+                                .unwrap_or_else(|| sign(&tail)),
+                        })
+                    } else {
+                        None
+                    };
                     if newline {
                         tail.pop();
                     }
                     self.blocks.push(Block {
                         visible: tail.into(),
                         newline,
+                        next_sign,
                         start,
                         passages: None,
                     });
@@ -271,6 +294,7 @@ impl Body {
         self.snapshot.get_or_insert_with(|| Block {
             visible: SharedString::from(self.tail.as_str()),
             newline: false,
+            next_sign: None,
             start: self.markdown.unwrap_or_default(),
             passages: None,
         })
@@ -295,11 +319,20 @@ impl Body {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Disclosure {
+    Settled,
+    LiveAuto,
+    LiveManual,
+}
+
 pub(super) struct Message {
     pub kind: Kind,
     first: usize,
     body: Body,
     pub expanded: bool,
+    disclosure: Disclosure,
+    pub(super) code_path: Option<SharedString>,
     hidden: bool,
     pub has_activity: bool,
     pub images: Box<[(usize, Arc<Image>)]>,
@@ -307,7 +340,16 @@ pub(super) struct Message {
 
 impl Message {
     pub fn foldable(&self) -> bool {
-        matches!(self.kind, Kind::Tool | Kind::Thought)
+        matches!(self.kind, Kind::Tool | Kind::Thought | Kind::Code)
+    }
+
+    pub fn is_live(&self) -> bool {
+        self.disclosure != Disclosure::Settled
+    }
+
+    pub fn code_continuation(&self, part: usize) -> Option<char> {
+        part.checked_sub(1)
+            .and_then(|n| self.body.blocks[n].next_sign)
     }
 
     fn rows(&self) -> usize {
@@ -385,6 +427,9 @@ pub(super) struct Timeline {
     // A provider may reuse keys across turns or use the same key for a thought and its answer.
     keys: HashMap<Kind, HashMap<String, usize>>,
     work: Option<usize>,
+    thought: Option<usize>,
+    writing: Vec<usize>,
+    turn_finished: bool,
 }
 
 impl Timeline {
@@ -396,10 +441,15 @@ impl Timeline {
             messages: Vec::new(),
             keys: HashMap::new(),
             work: None,
+            thought: None,
+            writing: Vec::new(),
+            turn_finished: false,
         }
     }
 
     pub fn new_turn(&mut self) {
+        self.finish_activity();
+        self.turn_finished = false;
         self.keys.clear();
         self.work = None;
         self.list.set_follow_mode(FollowMode::Tail);
@@ -426,6 +476,9 @@ impl Timeline {
     }
 
     pub fn update_work(&mut self, seconds: u64, finished: bool) {
+        if finished {
+            self.finish_activity();
+        }
         let Some(i) = self.work else { return };
         let label = if finished {
             "Trabalhou por"
@@ -492,6 +545,9 @@ impl Timeline {
         let msg = &mut self.messages[i];
         let old = msg.rows();
         msg.expanded = !msg.expanded;
+        if msg.is_live() {
+            msg.disclosure = Disclosure::LiveManual;
+        }
         self.resize(i, old, 0);
     }
 
@@ -520,67 +576,291 @@ impl Timeline {
         self.list.remeasure_items(msg.first..msg.first + 1);
     }
 
-    pub fn text(&mut self, kind: Kind, key: String, text: &str, append: bool) {
-        let found = if key.is_empty() {
-            None
-        } else {
-            self.keys
-                .get(&kind)
-                .and_then(|keys| keys.get(&key))
-                .copied()
-        };
-        if let Some(i) = found {
-            let msg = &mut self.messages[i];
-            let old = msg.rows();
-            let dirty = if append {
-                old.saturating_sub(1)
-            } else {
-                msg.body = Body::new(kind);
-                0
-            };
-            msg.body.push(text);
-            if !msg.hidden {
-                self.resize(i, old, dirty);
+    fn keyed(&self, kind: Kind, key: &str) -> Option<usize> {
+        self.keys.get(&kind)?.get(key).copied()
+    }
+
+    pub fn end_thought(&mut self, key: &str) {
+        if self.thought.is_some() && self.thought == self.keyed(Kind::Thought, key) {
+            self.finish_thought();
+        }
+    }
+
+    pub fn finish_thought(&mut self) {
+        if let Some(i) = self.thought.take() {
+            self.settle(i);
+        }
+    }
+
+    // A cancel or turn boundary ends disclosure, not the ability to receive a
+    // final snapshot. Late data remains inspectable without restarting the UI.
+    pub fn finish_activity(&mut self) {
+        self.turn_finished = true;
+        self.finish_thought();
+        while let Some(i) = self.writing.pop() {
+            self.settle(i);
+        }
+    }
+
+    fn settle(&mut self, i: usize) {
+        let msg = &mut self.messages[i];
+        let old = msg.rows();
+        if msg.disclosure == Disclosure::LiveAuto {
+            msg.expanded = false;
+        }
+        msg.disclosure = Disclosure::Settled;
+        if old != msg.rows() {
+            self.resize(i, old, 0);
+        } else if !msg.hidden {
+            self.list.remeasure_items(msg.first..msg.first + 1);
+        }
+    }
+
+    pub fn code(
+        &mut self,
+        key: String,
+        path: Option<String>,
+        text: &str,
+        append: bool,
+        done: bool,
+    ) {
+        if let Some(i) = self.keyed(Kind::Code, &key) {
+            if done && self.messages[i].is_live() {
+                self.writing.retain(|&w| w != i);
+                self.settle(i);
             }
-        } else {
-            let i = self.messages.len();
-            if !key.is_empty() {
-                self.keys.entry(kind).or_default().insert(key, i);
-            }
-            let mut body = Body::new(kind);
-            body.push(text);
-            let first = self.list.item_count();
-            let mut hidden = false;
-            if matches!(kind, Kind::Tool | Kind::Thought)
-                && let Some(header) = self.work
-            {
-                let work = &mut self.messages[header];
-                hidden = !work.expanded;
-                if !work.has_activity {
-                    work.has_activity = true;
-                    self.list.remeasure_items(work.first..work.first + 1);
+            if let Some(path) = path {
+                let msg = &mut self.messages[i];
+                if msg.code_path.as_ref().map(|s| s.as_str()) != Some(path.as_str()) {
+                    msg.code_path = Some(path.into());
+                    if !msg.hidden {
+                        self.list.remeasure_items(msg.first..msg.first + 1);
+                    }
                 }
             }
-            let msg = Message {
-                kind,
-                first,
-                body,
-                expanded: kind == Kind::Work,
-                has_activity: false,
-                hidden,
-                images: Box::default(),
-            };
-            if !hidden {
-                self.list.splice(first..first, msg.rows());
+            self.update_body(i, text, append);
+        } else {
+            self.finish_thought();
+            let live = !done && !self.turn_finished;
+            let i = self.insert(Kind::Code, key, text, path, live);
+            if live {
+                self.writing.push(i);
             }
-            self.messages.push(msg);
         }
+    }
+
+    pub fn text(&mut self, kind: Kind, key: String, text: &str, append: bool) {
+        let found = self.keyed(kind, &key);
+        // Only a new stream is a new thought. Final/replayed snapshots and late
+        // deltas for older keys update their original rows without taking focus.
+        let live = kind == Kind::Thought && found.is_none() && append && !self.turn_finished;
+        if live
+            || (matches!(
+                kind,
+                Kind::User | Kind::Assistant | Kind::Tool | Kind::Info | Kind::Error
+            ) && (found.is_none() || append))
+        {
+            self.finish_thought();
+        }
+        if let Some(i) = found {
+            self.update_body(i, text, append);
+        } else {
+            let i = self.insert(kind, key, text, None, live);
+            if live {
+                self.thought = Some(i);
+            }
+        }
+    }
+
+    fn update_body(&mut self, i: usize, text: &str, append: bool) {
+        if append && text.is_empty() {
+            return;
+        }
+        let msg = &mut self.messages[i];
+        let old = msg.rows();
+        let dirty = if append {
+            old.saturating_sub(1)
+        } else {
+            msg.body = Body::new(msg.kind);
+            0
+        };
+        msg.body.push(text);
+        // A closed diff shows only its path and live state, never a text preview.
+        if !msg.hidden && (msg.kind != Kind::Code || msg.expanded) {
+            self.resize(i, old, dirty);
+        }
+    }
+
+    fn insert(
+        &mut self,
+        kind: Kind,
+        key: String,
+        text: &str,
+        path: Option<String>,
+        live: bool,
+    ) -> usize {
+        let i = self.messages.len();
+        if !key.is_empty() || kind == Kind::Code {
+            self.keys.entry(kind).or_default().insert(key, i);
+        }
+        let mut body = Body::new(kind);
+        body.push(text);
+        let mut msg = Message {
+            kind,
+            first: self.list.item_count(),
+            body,
+            expanded: live || kind == Kind::Work,
+            disclosure: if live {
+                Disclosure::LiveAuto
+            } else {
+                Disclosure::Settled
+            },
+            code_path: path.map(Into::into),
+            has_activity: false,
+            hidden: false,
+            images: Box::default(),
+        };
+        if msg.foldable() && let Some(header) = self.work {
+            let work = &mut self.messages[header];
+            msg.hidden = !work.expanded;
+            if !work.has_activity {
+                work.has_activity = true;
+                self.list.remeasure_items(work.first..work.first + 1);
+            }
+        }
+        if !msg.hidden {
+            self.list.splice(msg.first..msg.first, msg.rows());
+        }
+        self.messages.push(msg);
+        i
     }
 }
 
 #[cfg(test)]
 mod work_tests {
     use super::*;
+
+    fn state(t: &mut Timeline, row: usize) -> (bool, bool) {
+        let message = t.row(row).2;
+        (message.expanded, message.is_live())
+    }
+
+    #[test]
+    fn four_reasoning_phases_disclose_only_current_work_and_respect_history_inspection() {
+        let mut t = Timeline::new();
+        t.text(Kind::Thought, "one".into(), "First", true);
+        assert_eq!(state(&mut t, 0), (true, true));
+        t.text(Kind::Thought, "two".into(), "Second", true);
+        assert_eq!(state(&mut t, 0), (false, false));
+        assert_eq!(state(&mut t, 1), (true, true));
+
+        // Inspect an older thought as its final snapshot arrives out of order.
+        t.toggle(0);
+        t.text(Kind::Thought, "one".into(), "Final first", false);
+        t.end_thought("one");
+        t.text(Kind::Thought, "one".into(), "!", true);
+        assert_eq!(t.row(0).2.part(0).as_str(), "Final first!");
+        assert_eq!(state(&mut t, 0), (true, false));
+        assert_eq!(state(&mut t, 1), (true, true));
+
+        t.text(Kind::Tool, "tool".into(), "Reading", false);
+        assert_eq!(state(&mut t, 1), (false, false));
+        t.text(Kind::Thought, "three".into(), "Third", true);
+        assert_eq!(state(&mut t, 3), (true, true));
+        t.text(Kind::Assistant, "answer".into(), "Found it", true);
+        assert_eq!(state(&mut t, 3), (false, false));
+        t.text(Kind::Thought, "four".into(), "Fourth", true);
+
+        // A final-only snapshot is inspectable but never a fifth live phase.
+        t.text(Kind::Thought, "historical".into(), "Earlier", false);
+        t.end_thought("historical");
+        assert_eq!(state(&mut t, 5), (true, true));
+        assert_eq!(state(&mut t, 6), (false, false));
+        t.end_thought("four");
+        assert_eq!(state(&mut t, 5), (false, false));
+        assert_eq!(state(&mut t, 0), (true, false));
+    }
+
+    #[test]
+    fn permission_boundary_and_turn_completion_settle_live_rows_but_keep_contents() {
+        let mut t = Timeline::new();
+        t.start_work();
+        t.text(Kind::Thought, "reason".into(), "Ask before writing", true);
+        t.finish_thought();
+        assert_eq!(state(&mut t, 1), (false, false));
+        t.code("write".into(), Some("src/a.rs".into()), "+new", false, false);
+        t.text(Kind::Thought, "more".into(), "Next", true);
+        t.update_work(12, true);
+        assert_eq!(t.list.item_count(), 1);
+        t.toggle(0);
+        assert_eq!(state(&mut t, 2), (false, false));
+        assert_eq!(state(&mut t, 3), (false, false));
+        t.toggle(2);
+        assert_eq!(t.row(2).2.part(0).as_str(), "+new");
+        assert_eq!(t.row(0).2.part(0).as_str(), "Trabalhou por 12s");
+    }
+
+    #[test]
+    fn parallel_writes_complete_independently_and_late_snapshots_do_not_reopen_them() {
+        let mut t = Timeline::new();
+        t.text(Kind::Thought, "plan".into(), "Writing", true);
+        t.code("a".into(), Some("a.rs".into()), "-old\n+", false, false);
+        t.code("b".into(), None, "+second", false, false);
+        assert_eq!(state(&mut t, 0), (false, false));
+        assert_eq!(state(&mut t, 1), (true, true));
+        assert_eq!(state(&mut t, 2), (true, true));
+        t.code("a".into(), None, "café", true, false);
+        t.code("a".into(), None, "", true, true);
+        assert_eq!(t.row(1).2.code_path.as_ref().unwrap().as_str(), "a.rs");
+        assert_eq!(t.row(1).2.part(0).as_str(), "-old\n+café");
+        assert_eq!(state(&mut t, 1), (false, false));
+        assert_eq!(state(&mut t, 2), (true, true));
+        t.code("a".into(), Some("new.rs".into()), "+final", false, false);
+        assert_eq!(state(&mut t, 1), (false, false));
+        t.toggle(1);
+        assert_eq!(t.row(1).2.code_path.as_ref().unwrap().as_str(), "new.rs");
+        assert_eq!(t.row(1).2.part(0).as_str(), "+final");
+        t.code("b".into(), None, " line", true, true);
+        assert_eq!(t.row(2).2.part(0).as_str(), "+second line");
+        assert_eq!(state(&mut t, 2), (false, false));
+    }
+
+    #[test]
+    fn cancelling_freezes_disclosure_until_the_next_turn_without_dropping_final_bytes() {
+        let mut t = Timeline::new();
+        t.code("a".into(), None, "+one", true, false);
+        t.code("b".into(), None, "-two", true, false);
+        t.text(Kind::Thought, "reason".into(), "Thinking", true);
+        t.finish_activity();
+        t.code("a".into(), None, "\n", true, false);
+        t.text(Kind::Thought, "late".into(), "Before cancellation", true);
+        t.code("late".into(), None, "+last", true, false);
+        for row in 0..5 {
+            assert_eq!(state(&mut t, row), (false, false));
+        }
+        assert_eq!(t.row(0).2.part(0).as_str(), "+one\n");
+        t.new_turn();
+        t.code("a".into(), None, "+independent", false, false);
+        assert_eq!(state(&mut t, 5), (true, true));
+        assert_eq!(t.row(5).2.part(0).as_str(), "+independent");
+    }
+
+    #[test]
+    fn byte_cut_diff_rows_inherit_the_original_sign_and_keep_literal_text() {
+        let mut t = Timeline::new();
+        let patch = format!(
+            "@@ -1 +1 @@\n-old\n+{}\n{}",
+            "é".repeat(BLOCK_BYTES),
+            " same\n".repeat(30)
+        );
+        t.code("a".into(), None, &patch, false, false);
+        assert_eq!(t.copy(0), patch);
+        for (row, sign) in [None, Some('+'), Some('+'), None].into_iter().enumerate() {
+            let (_, part, msg) = t.row(row);
+            assert_eq!(msg.code_continuation(part), sign);
+            assert!(msg.part(part).len() <= BLOCK_BYTES);
+        }
+    }
 
     #[test]
     fn folding_one_turn_keeps_interleaved_answers_and_other_turns_visible() {

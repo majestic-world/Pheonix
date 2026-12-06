@@ -16,6 +16,7 @@ enum Prompt {
     Permission {
         input: Value,
         title: String,
+        session_updates: Option<Value>,
     },
     Questions {
         input: Value,
@@ -73,7 +74,31 @@ fn detail(out: &mut String, key: &str, value: &Value) {
     }
 }
 
-fn permission_title(request: &Value, input: &Value) -> String {
+// Permission updates are a batch: dropping an unknown/restrictive member
+// could change the meaning. Never rewrite a destination or synthesize a rule.
+fn session_updates(request: &mut Value) -> Option<Value> {
+    let tool = string(request, "tool_name");
+    let updates = request["permission_suggestions"].as_array()?;
+    let valid = !tool.contains('*') && !updates.is_empty() && updates.iter().all(|update| {
+        update.as_object().is_some_and(|o| o.len() == 4)
+            && update["type"] == "addRules"
+            && update["destination"] == "session"
+            && update["behavior"] == "allow"
+            && update["rules"].as_array().is_some_and(|rules| {
+                !rules.is_empty() && rules.iter().all(|rule| {
+                    rule["toolName"] == tool
+                        && rule.as_object().is_some_and(|o| match o.get("ruleContent") {
+                            Some(content) => o.len() == 2
+                                && content.as_str().is_some_and(|s| !s.trim().is_empty()),
+                            None => o.len() == 1,
+                        })
+                })
+            })
+    });
+    valid.then(|| request["permission_suggestions"].take())
+}
+
+fn permission_title(request: &Value, input: &Value, updates: Option<&Value>) -> String {
     let tool = string(request, "tool_name");
     let (action, primary) = match tool {
         "Write" => ("Gravar", "file_path"),
@@ -103,6 +128,19 @@ fn permission_title(request: &Value, input: &Value) -> String {
     }
     title.push('?');
     detail(&mut title, "Ferramenta", &request["tool_name"]);
+    if let Some(updates) = updates {
+        title.push_str("\nEscopo de “Permitir nesta sessão”:");
+        for update in updates.as_array().expect("validated updates") {
+            for rule in update["rules"].as_array().expect("validated rules") {
+                let _ = write!(title, "\n• {}: ", rule["toolName"]);
+                if let Some(content) = rule.get("ruleContent") {
+                    let _ = write!(title, "regra {content}");
+                } else {
+                    title.push_str("todas as chamadas da ferramenta");
+                }
+            }
+        }
+    }
     if let Some(value) = input.get(primary) {
         detail(&mut title, primary, value);
     }
@@ -159,8 +197,9 @@ impl Prompts {
                 string(request, "tool_name")
             ))
         } else {
-            let title = permission_title(request, &input);
-            Ok(Prompt::Permission { input, title })
+            let session_updates = session_updates(request);
+            let title = permission_title(request, &input, session_updates.as_ref());
+            Ok(Prompt::Permission { input, title, session_updates })
         };
         let Some(id) = frame["request_id"].as_str().filter(|s| !s.is_empty()) else {
             return;
@@ -179,10 +218,13 @@ impl Prompts {
 
     fn show(&mut self, id: String, mut prompt: Prompt, io: &mut Wire) {
         let (title, choices) = match &mut prompt {
-            Prompt::Permission { title, .. } => (
-                std::mem::take(title),
-                vec![choice("deny", "Negar"), choice("allow", "Permitir uma vez")],
-            ),
+            Prompt::Permission { title, session_updates, .. } => {
+                let mut choices = vec![choice("deny", "Negar"), choice("allow", "Permitir uma vez")];
+                if session_updates.is_some() {
+                    choices.push(choice("session", "Permitir nesta sessão"));
+                }
+                (std::mem::take(title), choices)
+            }
             Prompt::Questions {
                 input,
                 index,
@@ -259,7 +301,11 @@ impl Prompts {
         };
         let (_, prompt) = self.pending.remove(&id).expect("selected pending request");
         let grant = match prompt {
-            Prompt::Permission { input, .. } => (answer == "allow").then_some(input),
+            Prompt::Permission { input, session_updates, .. } => match answer {
+                "allow" => Some((input, None)),
+                "session" => session_updates.map(|updates| (input, Some(updates))),
+                _ => None,
+            },
             Prompt::Questions {
                 mut input,
                 index,
@@ -311,7 +357,7 @@ impl Prompts {
                             io,
                         );
                     }
-                    Some(input)
+                    Some((input, None))
                 } else {
                     None
                 }
@@ -324,7 +370,10 @@ impl Prompts {
         } else {
             json!({"behavior":"deny","message":"O usuário não autorizou esta solicitação."})
         };
-        if let Some(input) = grant {
+        if let Some((input, updates)) = grant {
+            if let Some(updates) = updates {
+                response["updatedPermissions"] = updates;
+            }
             response["updatedInput"] = input;
         }
         frame["response"]["response"] = response;

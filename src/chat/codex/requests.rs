@@ -15,6 +15,7 @@ struct Page {
 
 enum Input {
     Buttons(Vec<(Choice, Value)>),
+    Permissions(Map<String, Value>),
     Question { key: String, options: Vec<Choice> },
     Form,
 }
@@ -38,6 +39,14 @@ impl Prompt {
             return;
         };
         let choices = match &page.input {
+            Input::Permissions(profile) => {
+                let mut choices = vec![choice("deny", "Negar")];
+                if !profile.is_empty() {
+                    choices.push(choice("grant", "Conceder neste turno"));
+                    choices.push(choice("session", "Permitir nesta sessão"));
+                }
+                choices
+            }
             Input::Buttons(choices) => choices.iter().map(|(c, _)| c.clone()).collect(),
             Input::Question { options, .. } => options.clone(),
             Input::Form => vec![],
@@ -51,6 +60,16 @@ impl Prompt {
 }
 
 impl Driver {
+    pub(super) fn resolve_request(&mut self, rpc_id: &Value, io: &mut Wire) {
+        self.prompts.retain(|handle, prompt| {
+            if &prompt.rpc_id == rpc_id {
+                io.emit(Event::DismissAsk(handle.clone()));
+                return false;
+            }
+            true
+        });
+    }
+
     pub(super) fn request(&mut self, method: &str, id: &Value, p: &Value, io: &mut Wire) {
         let unsupported = |io: &mut Wire, reason: &str| {
             io.send(json!({"id":id,"error":{"code":-32601,"message":reason}}));
@@ -69,6 +88,8 @@ impl Driver {
             unsupported(io, "A solicitação pertence a outra conversa.");
             return;
         }
+        // A wire ID can be reused. Only the current UI handle can answer it.
+        self.resolve_request(id, io);
         let mut pages = VecDeque::new();
         match method {
             "item/commandExecution/requestApproval" | "item/fileChange/requestApproval" => {
@@ -81,11 +102,28 @@ impl Driver {
                         .map(String::as_str)
                         .unwrap_or_default()
                 };
-                let identified = !scope.is_empty()
-                    || (command && p["networkApprovalContext"].is_object())
-                    || (!command && p["grantRoot"].is_string());
+                let network = &p["networkApprovalContext"];
+                let host_known = !s(network, "host").trim().is_empty()
+                    && !s(network, "protocol").trim().is_empty();
+                let root_known = !s(p, "grantRoot").trim().is_empty();
+                let identified = !scope.trim().is_empty()
+                    || (command && host_known)
+                    || (!command && root_known);
+                let session_scope = if command && !network.is_null() {
+                    host_known.then_some("o host de rede informado")
+                } else if command && !p["additionalPermissions"].is_null() {
+                    p["additionalPermissions"].as_object()
+                        .filter(|o| !o.is_empty())
+                        .map(|_| "as permissões adicionais informadas")
+                } else if command {
+                    Some("este comando")
+                } else if !p["grantRoot"].is_null() {
+                    root_known.then_some("gravações na pasta autorizada")
+                } else {
+                    Some("alterações nos arquivos informados")
+                };
                 let mut title = format!(
-                    "Permitir {} uma vez?\n{scope}",
+                    "Permitir {}?\n{scope}",
                     if command {
                         "este comando"
                     } else {
@@ -115,46 +153,54 @@ impl Driver {
                     ("decline", "Negar"),
                     ("cancel", "Cancelar turno"),
                     ("accept", "Permitir uma vez"),
+                    ("acceptForSession", "Permitir nesta sessão"),
                 ]
                 .into_iter()
                 .filter(|(key, _)| {
-                    (*key != "accept" || identified)
-                        && p["availableDecisions"]
-                            .as_array()
-                            .is_none_or(|a| a.iter().any(|v| v.as_str() == Some(*key)))
+                    if matches!(*key, "accept" | "acceptForSession") && !identified {
+                        return false;
+                    }
+                    if *key == "acceptForSession" && session_scope.is_none() {
+                        return false;
+                    }
+                    match &p["availableDecisions"] {
+                        Value::Array(a) => a.iter().any(|v| v.as_str() == Some(*key)),
+                        // The native file-change decision includes session access.
+                        // Legacy command defaults offer it for network hosts only.
+                        Value::Null => *key != "acceptForSession" || !command || host_known,
+                        _ => false,
+                    }
                 })
                 .map(|(key, label)| button(key, label, json!({"decision":key})))
                 .collect::<Vec<_>>();
                 if choices.is_empty() {
-                    unsupported(io, "Nenhuma decisão de aprovação pontual disponível.");
+                    unsupported(io, "Nenhuma decisão de aprovação compatível disponível.");
                     return;
+                }
+                if choices.iter().any(|(c, _)| c.id == "acceptForSession") {
+                    title.push_str("\nEscopo de “Permitir nesta sessão”: ");
+                    title.push_str(session_scope.expect("offered session scope"));
+                    title.push('.');
                 }
                 pages.push_back(buttons(title, choices));
             }
             "item/permissions/requestApproval" => {
                 let mut grant = Map::new();
-                for k in ["network", "fileSystem"] {
-                    if !p["permissions"][k].is_null() {
-                        grant.insert(k.into(), p["permissions"][k].clone());
+                if let Some(fields) = p["permissions"].as_object()
+                    && fields.iter().all(|(k, v)| matches!(k.as_str(), "fileSystem" | "network")
+                        && (v.is_null() || v.as_object().is_some_and(|v| !v.is_empty())))
+                {
+                    for (key, value) in fields.iter().filter(|(_, value)| !value.is_null()) {
+                        grant.insert(key.clone(), value.clone());
                     }
                 }
                 let title = format!(
-                    "Conceder estas permissões durante este turno?\n{}\nDiretório: {}\n{}",
+                    "Conceder estas permissões?\n{}\nDiretório: {}\n{}",
                     s(p, "reason"),
                     s(p, "cwd"),
                     p["permissions"]
                 );
-                pages.push_back(buttons(
-                    title,
-                    vec![
-                        button("deny", "Negar", json!({"permissions":{},"scope":"turn"})),
-                        button(
-                            "grant",
-                            "Conceder neste turno",
-                            json!({"permissions":grant,"scope":"turn"}),
-                        ),
-                    ],
-                ));
+                pages.push_back(Page { title, input: Input::Permissions(grant) });
             }
             "item/tool/requestUserInput" => {
                 for q in rows(&p["questions"]) {
@@ -227,7 +273,8 @@ impl Driver {
             unsupported(io, "O Codex não enviou nenhuma pergunta.");
             return;
         }
-        let key = id.to_string();
+        self.seq += 1;
+        let key = format!("codex:ask:{}", self.seq);
         let prompt = Prompt {
             rpc_id: id.clone(),
             pages,
@@ -241,10 +288,21 @@ impl Driver {
         let Some(prompt) = self.prompts.get_mut(key) else {
             return;
         };
-        let Some(page) = prompt.pages.front() else {
+        let Some(page) = prompt.pages.front_mut() else {
             return;
         };
-        let result = match &page.input {
+        let result = match &mut page.input {
+            Input::Permissions(profile) => match value {
+                "deny" => Some(json!({"permissions":{}, "scope":"turn"})),
+                "grant" | "session" if !profile.is_empty() => Some(json!({
+                    "permissions": std::mem::take(profile),
+                    "scope": if value == "session" { "session" } else { "turn" }
+                })),
+                _ => {
+                    prompt.show(key, io);
+                    return;
+                }
+            },
             Input::Buttons(options) => {
                 let Some((_, result)) = options.iter().find(|(c, _)| c.id == value) else {
                     prompt.show(key, io);

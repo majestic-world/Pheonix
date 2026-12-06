@@ -3,6 +3,7 @@ use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 
+mod output;
 mod requests;
 use requests::Prompt;
 #[cfg(test)]
@@ -29,6 +30,7 @@ pub(super) struct Driver {
     defaults: Value,
     restore_sandbox: bool,
     changes: HashMap<String, String>,
+    output: output::Output,
     prompts: HashMap<String, Prompt>,
 }
 
@@ -86,6 +88,7 @@ impl Driver {
             defaults: Value::Null,
             restore_sandbox: false,
             changes: HashMap::new(),
+            output: output::Output::default(),
             prompts: HashMap::new(),
         }
     }
@@ -562,28 +565,23 @@ impl Driver {
                     self.finish(io);
                 }
             }
-            "serverRequest/resolved" => {
-                let key = p["requestId"].to_string();
-                if self.prompts.remove(&key).is_some() {
-                    io.emit(Event::DismissAsk(key));
-                }
-            }
+            "serverRequest/resolved" => self.resolve_request(&p["requestId"], io),
             "item/agentMessage/delta" | "item/plan/delta" => {
                 text(io, Kind::Assistant, id.into(), s(p, "delta").into(), true)
             }
             "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
-                let part = if method.contains("summary") {
-                    "summary"
+                let (part, index) = if method.contains("summary") {
+                    ("summary", p["summaryIndex"].as_u64())
                 } else {
-                    "content"
+                    ("content", p["contentIndex"].as_u64())
                 };
-                text(
-                    io,
-                    Kind::Thought,
-                    format!("{id}:{part}"),
-                    s(p, "delta").into(),
-                    true,
-                );
+                self.output.thought(id, part, index.unwrap_or(0), s(p, "delta"), io);
+            }
+            "item/reasoning/summaryPartAdded" => {
+                self.output.section(id, p["summaryIndex"].as_u64().unwrap_or(0), io);
+            }
+            "item/fileChange/patchUpdated" => {
+                self.output.changes(id, &p["changes"], false, io);
             }
             "item/fileChange/outputDelta" | "item/commandExecution/outputDelta" => text(
                 io,
@@ -599,13 +597,15 @@ impl Driver {
                 s(p, "message").into(),
                 false,
             ),
-            "turn/diff/updated" => text(
-                io,
-                Kind::Tool,
-                format!("{}:diff", s(p, "turnId")),
-                s(p, "diff").into(),
-                false,
-            ),
+            "turn/diff/updated" => {
+                if let Some(diff) = p["diff"].as_str() {
+                    io.emit(Event::Code {
+                        key: format!("{}:diff", s(p, "turnId")),
+                        path: Some("Alterações aplicadas no turno".into()),
+                        text: diff.into(), append: false, done: true,
+                    });
+                }
+            }
             "turn/plan/updated" => {
                 let plan = rows(&p["plan"])
                     .iter()
@@ -636,6 +636,10 @@ impl Driver {
                             self.changes.insert(key.into(), paths);
                         }
                     }
+                    self.output.changes(key, &item["changes"], method == "item/completed", io);
+                } else if s(item, "type") == "reasoning" {
+                    self.output.reasoning_item(item, method == "item/completed", io);
+                    return;
                 }
                 render_item(item, io);
             }
@@ -651,6 +655,7 @@ impl Driver {
             io.emit(Event::DismissAsk(id));
         }
         self.changes.clear();
+        self.output.finish(io);
         io.emit(Event::Busy(false));
     }
 }
@@ -666,21 +671,6 @@ fn render_item(item: &Value, io: &mut Wire) {
             s(item, "text").into(),
             false,
         ),
-        "reasoning" => {
-            for part in ["summary", "content"] {
-                text(
-                    io,
-                    Kind::Thought,
-                    format!("{id}:{part}"),
-                    rows(&item[part])
-                        .iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n"),
-                    false,
-                );
-            }
-        }
         "commandExecution" => {
             let code = item["exitCode"]
                 .as_i64()
@@ -705,12 +695,12 @@ fn render_item(item: &Value, io: &mut Wire) {
             let changes = rows(&item["changes"])
                 .iter()
                 .map(|c| {
-                    format!(
-                        "{} {}\n{}",
-                        s(&c["kind"], "type"),
-                        s(c, "path"),
-                        s(c, "diff")
-                    )
+                    let mut label = format!("{} {}", s(&c["kind"], "type"), s(c, "path"));
+                    if let Some(to) = c["kind"]["move_path"].as_str() {
+                        label.push_str(" → ");
+                        label.push_str(to);
+                    }
+                    label
                 })
                 .collect::<Vec<_>>()
                 .join("\n");

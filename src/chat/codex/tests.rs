@@ -5,6 +5,52 @@ use serde_json::json;
 use std::path::Path;
 
 #[test]
+fn cumulative_file_changes_append_only_new_bytes_and_reconcile_final_paths() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    for source in ["fir", "first\n+", "first\n+"] {
+        d.frame(json!({"method":"item/fileChange/patchUpdated","params":{"itemId":"edit",
+            "changes":[{"path":"mod.rs","kind":{"type":"add"},"diff":source}]}}), &mut io);
+    }
+    d.frame(json!({"method":"item/fileChange/outputDelta","params":{"itemId":"edit","delta":"checking files"}}), &mut io);
+    d.frame(json!({"method":"item/completed","params":{"item":{"type":"fileChange","id":"edit","status":"failed",
+        "changes":[{"path":"mod.rs","kind":{"type":"add"},"diff":"first\n++"},
+        {"path":"old.rs","kind":{"type":"delete"},"diff":"@@literal\n-old"}]}}}), &mut io);
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let [Event::Code { key: a, text: first, append: false, done: false, .. },
+        Event::Code { key: b, text: extension, append: true, done: false, .. },
+        Event::Text { kind: Kind::Tool, text: output, append: true, .. },
+        Event::Code { key: c, text: last, append: true, done: true, .. },
+        Event::Code { path: Some(path), text: removed, append: false, done: true, .. },
+        Event::Text { text: status, .. }] = events.as_slice() else { panic!("unexpected updates: {events:?}"); };
+    assert_eq!((a, b), (b, c));
+    assert_eq!(first, "+fir");
+    assert_eq!(extension, "st\n++");
+    assert_eq!(last, "+");
+    assert_eq!(path, "old.rs");
+    assert_eq!(removed, "-@@literal\n--old");
+    assert_eq!(output, "checking files");
+    assert!(status.contains("failed") && !status.contains("@@literal"));
+}
+
+#[test]
+fn reasoning_completion_closes_the_stream_even_when_final_text_is_omitted() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.frame(json!({"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":0,"delta":"first"}}), &mut io);
+    d.frame(json!({"method":"item/reasoning/summaryPartAdded","params":{"itemId":"r","summaryIndex":1}}), &mut io);
+    d.frame(json!({"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":1,"delta":"second"}}), &mut io);
+    d.frame(json!({"method":"item/completed","params":{"item":{"type":"reasoning","id":"r","summary":[],"content":[]}}}), &mut io);
+    let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    let [Event::Text { key: a, append: true, .. }, Event::EndThought(end_a),
+        Event::Text { key: b, append: true, .. }, Event::EndThought(end_b)] = events.as_slice()
+        else { panic!("unexpected reasoning events: {events:?}"); };
+    assert_eq!(a, end_a);
+    assert_eq!(b, end_b);
+    assert_ne!(a, b);
+}
+
+#[test]
 fn inline_image_reaches_turn_start_in_order() {
     let mut d = Driver::new(Agent::Codex, Path::new("."));
     let (mut io, _events) = Wire::test();
@@ -72,6 +118,68 @@ fn command_approval_requires_an_offered_choice_and_preserves_rpc_id_type() {
         io.test_frames(),
         vec![json!({"id":"7","result":{"decision":"decline"}})]
     );
+}
+
+#[test]
+fn session_decisions_follow_native_scope_and_cannot_be_replayed_on_a_reused_rpc_id() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    let mut stale = String::new();
+    for (method, params, offered) in [
+        ("item/commandExecution/requestApproval", json!({"command":"pwd"}), false),
+        ("item/commandExecution/requestApproval", json!({"command":"pwd","availableDecisions":["decline"]}), false),
+        ("item/commandExecution/requestApproval", json!({"availableDecisions":["decline","acceptForSession"]}), false),
+        ("item/commandExecution/requestApproval", json!({"command":"pwd","availableDecisions":["acceptForSession"]}), true),
+        ("item/commandExecution/requestApproval", json!({"networkApprovalContext":{"host":"example.org","protocol":"https"}}), true),
+        ("item/fileChange/requestApproval", json!({"grantRoot":"C:/project/docs"}), true),
+        ("item/fileChange/requestApproval", json!({"grantRoot":"C:/project/docs","availableDecisions":["accept"]}), false),
+    ] {
+        d.frame(json!({"method":method,"id":7,"params":params}), &mut io);
+        let (id, title, choices) = std::iter::from_fn(|| events.try_recv().ok()).find_map(|e| match e {
+            Event::Ask { id, title, choices } => Some((id, title, choices)),
+            _ => None,
+        }).unwrap();
+        assert_eq!(choices.iter().any(|c| c.id == "acceptForSession"), offered);
+        if let Some(scope) = params["grantRoot"].as_str().or(params["networkApprovalContext"]["host"].as_str()) {
+            assert!(title.contains(scope));
+        }
+        d.action(Action::Reply { id: stale, choice: "acceptForSession".into() }, &mut io);
+        assert!(io.test_frames().is_empty());
+        d.action(Action::Reply { id: id.clone(), choice: "acceptForSession".into() }, &mut io);
+        if offered {
+            assert_eq!(io.test_frames(), [json!({"id":7,"result":{"decision":"acceptForSession"}})]);
+        } else {
+            assert!(io.test_frames().is_empty());
+            d.frame(json!({"method":"serverRequest/resolved","params":{"requestId":7}}), &mut io);
+            while events.try_recv().is_ok() {}
+        }
+        stale = id;
+    }
+}
+
+#[test]
+fn permission_profile_grants_exact_requested_rights_for_selected_native_lifetime() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    let fs = json!({"read":["C:/project/docs"],"write":null});
+    for (decision, scope) in [("session","session"), ("grant","turn")] {
+        d.frame(json!({"method":"item/permissions/requestApproval","id":8,"params":{
+            "permissions":{"network":null,"fileSystem":fs}
+        }}), &mut io);
+        let Event::Ask { id, title, choices } = events.try_recv().unwrap() else { panic!() };
+        assert!(title.contains("C:/project/docs") && choices.iter().any(|c| c.id == decision));
+        d.action(Action::Reply { id, choice: decision.into() }, &mut io);
+        assert_eq!(io.test_frames(), [json!({"id":8,"result":{"permissions":{"fileSystem":fs},"scope":scope}})]);
+    }
+    d.frame(json!({"method":"item/permissions/requestApproval","id":8,"params":{
+        "permissions":{"network":{"enabled":true},"unknownRestriction":"local only"}
+    }}), &mut io);
+    let Event::Ask { id, choices, .. } = events.try_recv().unwrap() else { panic!() };
+    assert!(choices.iter().all(|c| c.id == "deny"));
+    d.action(Action::Reply { id: id.clone(), choice: "session".into() }, &mut io);
+    assert!(io.test_frames().is_empty());
+    d.action(Action::Reply { id, choice: "deny".into() }, &mut io);
+    assert_eq!(io.test_frames(), [json!({"id":8,"result":{"permissions":{},"scope":"turn"}})]);
 }
 
 #[test]

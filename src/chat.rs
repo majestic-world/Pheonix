@@ -2,6 +2,7 @@
 mod acp;
 mod claude;
 mod codex;
+mod diff;
 mod process;
 mod prompt;
 mod usage;
@@ -61,6 +62,7 @@ pub(crate) enum Kind {
     Assistant,
     Thought,
     Tool,
+    Code,
     Usage,
     Info,
     Error,
@@ -88,6 +90,15 @@ pub(crate) enum Event {
         text: String,
         append: bool,
     },
+    /// Literal unified-diff rows. A snapshot replaces the body; a delta extends it.
+    Code {
+        key: String,
+        path: Option<String>,
+        text: String,
+        append: bool,
+        done: bool,
+    },
+    EndThought(String),
     Options(Vec<Setting>),
     Ask {
         id: String,

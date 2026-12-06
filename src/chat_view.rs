@@ -205,6 +205,39 @@ impl ChatView {
                     }
                     self.timeline.text(kind, key, &text, append);
                 }
+                Event::Code {
+                    key,
+                    mut path,
+                    mut text,
+                    mut append,
+                    mut done,
+                } => {
+                    while !done
+                        && matches!(events.peek(), Some(Event::Code { key: id, .. }) if *id == key)
+                    {
+                        if let Some(Event::Code {
+                            path: next_path,
+                            text: next,
+                            append: more,
+                            done: ended,
+                            ..
+                        }) = events.next()
+                        {
+                            if next_path.is_some() {
+                                path = next_path;
+                            }
+                            if more {
+                                text.push_str(&next);
+                            } else {
+                                text = next;
+                                append = false;
+                            }
+                            done = ended;
+                        }
+                    }
+                    self.timeline.code(key, path, &text, append, done);
+                }
+                Event::EndThought(key) => self.timeline.end_thought(&key),
                 Event::ImageSupport(supported) => self.image_support = Some(supported),
                 Event::Ready => self.ready = true,
                 Event::Busy(busy) => {
@@ -234,6 +267,7 @@ impl ChatView {
                     }
                 }
                 Event::Ask { id, title, choices } => {
+                    self.timeline.finish_thought();
                     self.ask_serial += 1;
                     let input = choices
                         .is_empty()
@@ -350,6 +384,7 @@ impl ChatView {
     fn cancel(&mut self, cx: &mut Context<Self>) {
         if self.busy && !self.cancelling && self.dispatch(Action::Cancel, cx) {
             self.cancelling = true;
+            self.timeline.finish_activity();
             cx.notify();
         }
     }
