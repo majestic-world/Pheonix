@@ -48,7 +48,6 @@ impl EventListener for Replies {
 pub struct Session {
     pub grid: Arc<Mutex<Term<Replies>>>,
     pub exit: Arc<Mutex<Option<String>>>,
-    pub ready: Arc<std::sync::atomic::AtomicBool>,
     pub updates: async_channel::Receiver<()>,
     input: mpsc::Sender<Vec<u8>>,
     master: Box<dyn MasterPty + Send>,
@@ -91,8 +90,6 @@ impl Session {
         let exit = Arc::new(Mutex::new(None));
         let (wake, updates) = async_channel::bounded(1);
         let term = grid.clone();
-        let ready = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let received = ready.clone();
         let update = wake.clone();
         thread::spawn(move || {
             let mut parser: Processor = Processor::new();
@@ -102,7 +99,6 @@ impl Session {
                     break;
                 }
                 parser.advance(&mut *term.lock().unwrap(), &buf[..n]);
-                received.store(true, std::sync::atomic::Ordering::Relaxed);
                 let _ = update.try_send(());
             }
         });
@@ -124,7 +120,6 @@ impl Session {
         Ok(Self {
             grid,
             exit,
-            ready,
             updates,
             input,
             master: pair.master,

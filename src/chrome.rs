@@ -9,7 +9,7 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::tooltip::Tooltip;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
-use std::sync::{Arc, atomic::Ordering};
+use std::sync::Arc;
 
 /// Official marks, in TOOLS order.
 const TOOL_SVGS: [&str; 4] = [
@@ -417,16 +417,6 @@ impl Phoenix {
         let document = self.active_document();
         let launchpad = self.launcher_open || self.tabs.is_empty();
         let session = self.session();
-        let (status, light) = match session {
-            None if diff.is_some() => ("Comparação Git".into(), 0x9bc6b4),
-            None if document.is_some() => ("Arquivo aberto".into(), ACCENT),
-            None => ("Sem sessão".to_string(), 0x83838e),
-            Some(s) => match s.exit.lock().unwrap().clone() {
-                Some(exit) => (exit, 0xcbac83),
-                None if s.ready.load(Ordering::Relaxed) => ("Em execução".into(), 0x91c4ad),
-                None => ("Iniciando".into(), 0xe0c68e),
-            },
-        };
         let showing_terminal = !launchpad && session.is_some();
         let scroll_state = w.use_state(cx, |_, _| (ScrollHandle::new(), Cell::new(None)));
         let (scroll, revealed) = scroll_state.read(cx);
@@ -570,32 +560,6 @@ impl Phoenix {
             .border_color(rgb(LINE))
             .text_size(px(12.))
             .text_color(rgb(MUTED))
-            .child(
-                div()
-                    .flex_none()
-                    .flex()
-                    .items_center()
-                    .gap(px(6.))
-                    .h(px(20.))
-                    .px(px(8.))
-                    .rounded(px(6.))
-                    .bg(rgb(RAISED))
-                    .child(
-                        div()
-                            .size(px(12.))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded_full()
-                            .bg(rgba(light << 8 | 0x2e))
-                            .child(div().size(px(6.)).rounded_full().bg(rgb(light))),
-                    )
-                    .child(div().text_color(rgb(TEXT)).child(status))
-                    .when(showing_terminal, |d| {
-                        d.child(div().text_color(rgb(FAINT)).child(format!("#{}", self.active)))
-                    }),
-            )
-            .child(div().flex_1())
             .when_some(branch, |d, branch| {
                 d.child(
                     div()
@@ -606,8 +570,8 @@ impl Phoenix {
                         .child(icon("icons/git-branch.svg", FAINT, 13.))
                         .child(branch),
                 )
-                .child(div().w(px(1.)).h(px(12.)).flex_none().bg(rgb(LINE)))
             })
+            .child(div().flex_1())
             .child(
                 div()
                     .id("footer-path")
