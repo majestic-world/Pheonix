@@ -237,7 +237,9 @@ fn main() {
                 t.muted_foreground = rgb(MUTED).into();
                 t.border = rgb(LINE).into();
                 t.input = rgb(0x2e2f37).into();
-                t.ring = rgb(ACCENT).into();
+                // Focused fields only brighten their border; no accent halo.
+                t.ring = rgb(0x4a4c58).into();
+                t.focus_ring = false;
                 t.selection = rgba(0xb8aaef38).into();
                 t.popover = rgb(RAISED).into();
                 t.popover_foreground = rgb(TEXT).into();

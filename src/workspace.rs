@@ -170,42 +170,29 @@ fn count(sessions: usize) -> Div {
         .child(sessions.to_string())
 }
 
-// Halftone dots across the rail, swelling into a soft iris glow near its foot.
-// The glow fades with a smoothstep and blends its color, so it has no hard edge.
+// Even halftone dots across the rail.
 fn dot_field() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         |bounds, _, window, _| {
             const STEP: f32 = 8.;
-            const BASE: u32 = 0x9496a8;
+            const SIDE: f32 = 1.6;
+            const DOT: u32 = 0x9496a8 << 8 | 0x2e;
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
-            let (glow_x, glow_y) = (width * 0.5, height * 0.82);
-            let (reach_x, reach_y) = ((width * 0.75).max(1.), (height * 0.3).max(1.));
-            let channel = |shift: u32, t: f32| {
-                let a = (BASE >> shift & 0xff) as f32;
-                let b = (ACCENT >> shift & 0xff) as f32;
-                ((a + (b - a) * t) as u32) << shift
-            };
             let mut y = STEP / 2.;
             while y < height {
                 let mut x = STEP / 2.;
                 while x < width {
-                    let distance = ((x - glow_x) / reach_x).hypot((y - glow_y) / reach_y);
-                    let t = (1. - distance).clamp(0., 1.);
-                    let glow = t * t * (3. - 2. * t);
-                    let side = 1.2 + 1.3 * glow;
-                    let tone = channel(16, glow) | channel(8, glow) | channel(0, glow);
-                    let alpha = ((0.08 + 0.55 * glow) * 255.) as u32;
                     window.paint_quad(
                         fill(
                             Bounds::new(
-                                bounds.origin + point(px(x - side / 2.), px(y - side / 2.)),
-                                size(px(side), px(side)),
+                                bounds.origin + point(px(x - SIDE / 2.), px(y - SIDE / 2.)),
+                                size(px(SIDE), px(SIDE)),
                             ),
-                            rgba(tone << 8 | alpha),
+                            rgba(DOT),
                         )
-                        .corner_radii(px(side / 2.)),
+                        .corner_radii(px(SIDE / 2.)),
                     );
                     x += STEP;
                 }

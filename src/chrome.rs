@@ -19,7 +19,7 @@ const TOOL_SVGS: [&str; 4] = [
     include_str!("../assets/icons/omp.svg"),
 ];
 /// Launcher tiles, tinted toward each mark's brand color.
-const TOOL_TILES: [u32; 4] = [0x1b2536, 0x2b2c33, 0x30231e, 0x261d33];
+const TOOL_TILES: [u32; 4] = [0x1b2536, 0x2b2c33, 0x30231e, 0x272a3d];
 
 thread_local! {
     static TOOL_LOGOS: RefCell<HashMap<(usize, u32), Arc<Image>>> = RefCell::default();
@@ -547,30 +547,78 @@ impl Phoenix {
                 .p_2()
                 .child(self.surface(cx))
         };
+        let branch = self
+            .review
+            .as_ref()
+            .and_then(|r| r.read(cx).repo.as_ref().map(|repo| repo.branch.clone()));
+        let full_path = self.directory.display().to_string();
+        let path = std::env::var("USERPROFILE")
+            .ok()
+            .and_then(|home| {
+                let rest = full_path.strip_prefix(home.as_str())?;
+                (rest.is_empty() || rest.starts_with('\\')).then(|| format!("~{rest}"))
+            })
+            .unwrap_or_else(|| full_path.clone());
         let footer = div()
             .flex_none()
             .flex()
             .items_center()
-            .h(px(30.))
-            .px(px(14.))
-            .gap_2()
+            .h(px(28.))
+            .px(px(10.))
+            .gap(px(10.))
             .border_t_1()
             .border_color(rgb(LINE))
             .text_size(px(12.))
             .text_color(rgb(MUTED))
-            .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(light)))
-            .child(status)
-            .when(showing_terminal, |d| {
-                d.child(div().text_color(rgb(FAINT)).child(format!("#{}", self.active)))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .h(px(20.))
+                    .px(px(8.))
+                    .rounded(px(6.))
+                    .bg(rgb(RAISED))
+                    .child(
+                        div()
+                            .size(px(12.))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_full()
+                            .bg(rgba(light << 8 | 0x2e))
+                            .child(div().size(px(6.)).rounded_full().bg(rgb(light))),
+                    )
+                    .child(div().text_color(rgb(TEXT)).child(status))
+                    .when(showing_terminal, |d| {
+                        d.child(div().text_color(rgb(FAINT)).child(format!("#{}", self.active)))
+                    }),
+            )
+            .child(div().flex_1())
+            .when_some(branch, |d, branch| {
+                d.child(
+                    div()
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .gap(px(5.))
+                        .child(icon("icons/git-branch.svg", FAINT, 13.))
+                        .child(branch),
+                )
+                .child(div().w(px(1.)).h(px(12.)).flex_none().bg(rgb(LINE)))
             })
             .child(
                 div()
-                    .flex_1()
+                    .id("footer-path")
                     .min_w_0()
-                    .truncate()
-                    .text_right()
+                    .flex()
+                    .items_center()
+                    .gap(px(5.))
                     .text_color(rgb(FAINT))
-                    .child(self.directory.display().to_string()),
+                    .tooltip(move |w, cx| Tooltip::new(full_path.clone()).build(w, cx))
+                    .child(icon("icons/folder.svg", FAINT, 13.))
+                    .child(div().min_w_0().truncate().child(path)),
             );
         let center = div()
             .h_full()
