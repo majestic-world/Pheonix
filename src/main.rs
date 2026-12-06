@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 mod input;
+mod repository;
+mod review;
 mod session;
 mod surface;
 mod workspace;
@@ -30,6 +32,7 @@ struct Phoenix {
     next: u64,
     settings: bool,
     notice: String,
+    review: Option<Entity<review::Review>>,
 }
 impl Phoenix {
     fn launch(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -71,7 +74,8 @@ impl Phoenix {
         }
         cx.notify();
     }
-    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+    fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.focus.is_focused(window) { return; }
         let k = &event.keystroke;
         if event.prefer_character_input && k.key_char.is_some() {
             return;
@@ -142,7 +146,15 @@ impl Phoenix {
     }
 }
 impl Render for Phoenix {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if self
+            .review
+            .as_ref()
+            .is_none_or(|r| r.read(cx).folder != self.directory)
+        {
+            self.review =
+                Some(cx.new(|cx| review::Review::new(self.directory.clone(), window, cx)));
+        }
         let body = self.surface(cx);
         let mut status = self.label.clone();
         if let Some(s) = &self.session {
@@ -191,18 +203,20 @@ impl Render for Phoenix {
                 status,
                 format_args!("{} {}", self.notice, self.composing)
             )))
+            .child(self.review.clone().unwrap())
             .child(body)
     }
 }
 fn main() {
-    gpui_platform::application().run(|cx| {
+    gpui_platform::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
+        gpui_kit::init(cx);
         cx.on_window_closed(|cx, _| {
             if cx.windows().is_empty() {
                 cx.quit();
             }
         })
         .detach();
-        cx.open_window(WindowOptions::default(), |window, cx| {
+        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
             window.set_window_title("Phoenix IDE");
             cx.new(|cx| {
                 let focus = cx.focus_handle();
@@ -225,6 +239,7 @@ fn main() {
                         .clone()
                         .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
                     prefs,
+                    review: None,
                     tabs: Vec::new(),
                     active: 0,
                     next: 0,

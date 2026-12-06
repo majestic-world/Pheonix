@@ -3,11 +3,7 @@ use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
 use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use serde::{Deserialize, Serialize};
-use std::{
-    env, fs,
-    io::ErrorKind,
-    path::PathBuf,
-};
+use std::{env, fs, io::ErrorKind, path::PathBuf};
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
