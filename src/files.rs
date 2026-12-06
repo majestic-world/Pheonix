@@ -5,21 +5,23 @@
 use std::os::windows::{
     ffi::OsStrExt,
     fs::{MetadataExt, OpenOptionsExt},
-    process::CommandExt,
 };
 #[cfg(windows)]
 use windows::{
-    Win32::UI::Shell::{
-        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
-        SHFileOperationW,
+    Win32::UI::{
+        Shell::{
+            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
+            ILCreateFromPathW, ILFree, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
+            SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteExW,
+        },
+        WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
     },
-    core::PCWSTR,
+    core::{PCWSTR, w},
 };
 use std::{
     fs::{self, Metadata, OpenOptions},
     io::{self, Write},
     path::{Component, Path, PathBuf},
-    process::Command,
 };
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -186,17 +188,44 @@ pub fn recycle(root: &Path, path: &Path) -> io::Result<()> {
     Ok(())
 }
 
-/// Select `path` in a File Explorer window, or open it when it is the project folder.
+/// Select `path` in a File Explorer window, or open it when `select` is false. The shell
+/// calls reuse the running Explorer, and a window already showing the folder, instead of
+/// starting `explorer.exe`. Call it from the UI thread: GPUI initializes COM there, which
+/// `SHOpenFolderAndSelectItems` needs.
 #[cfg(windows)]
 pub fn reveal(path: &Path, select: bool) -> io::Result<()> {
-    let mut explorer = Command::new("explorer.exe");
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
+    let path = PCWSTR(wide.as_ptr());
+    // Explorer's window belongs to the shell's process. Phoenix holds the foreground after
+    // the click and must pass that right on, or Windows leaves Explorer behind Phoenix.
+    // It fails only when Phoenix is not in front, and then there is nothing to pass on.
+    // SAFETY: a plain Win32 call without pointers.
+    let _ = unsafe { AllowSetForegroundWindow(ASFW_ANY) };
     if select {
-        // Windows paths cannot contain quotes, so quoting the path here is safe.
-        explorer.raw_arg(format!("/select,\"{}\"", path.display()));
+        // SAFETY: `wide` is NUL-terminated and outlives both calls; the ID list is freed
+        // right after use.
+        unsafe {
+            let item = ILCreateFromPathW(path);
+            if item.is_null() {
+                return Err(io::ErrorKind::NotFound.into());
+            }
+            let shown = SHOpenFolderAndSelectItems(item, None, 0);
+            ILFree(Some(item));
+            shown.map_err(io::Error::from)
+        }
     } else {
-        explorer.arg(path);
+        let mut info = SHELLEXECUTEINFOW {
+            cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
+            // Report failures to the caller instead of a shell dialog.
+            fMask: SEE_MASK_FLAG_NO_UI,
+            lpVerb: w!("open"),
+            lpFile: path,
+            nShow: SW_SHOWNORMAL.0,
+            ..Default::default()
+        };
+        // SAFETY: `info` and the strings it points to outlive the call.
+        unsafe { ShellExecuteExW(&mut info) }.map_err(io::Error::from)
     }
-    explorer.spawn().map(drop)
 }
 
 /// Replace a project file's contents through a temporary file in the same folder, so a
