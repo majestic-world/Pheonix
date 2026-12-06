@@ -1,6 +1,7 @@
 // Offline wire peer for the native chat window scenario. No model, tools or network access.
 import { appendFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
+import { resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 
 const trace = (value) => appendFileSync(process.env.PHOENIX_CHAT_TRACE, JSON.stringify(value) + '\n');
@@ -34,7 +35,30 @@ for await (const line of createInterface({input:process.stdin})) {
     }
     case 'session/prompt': {
       turn = id;
-      if (++count > 1) break; // Second turn stays in flight until cancelled.
+      if (++count === 2) {
+        const kind = 'agent_thought_chunk', messageId = 'live-thought';
+        const text = (text) => update({sessionUpdate:kind,messageId,content:{type:'text',text}});
+        update({sessionUpdate:'tool_call',toolCallId:'previous-read',kind:'read',title:'Ler catálogo',status:'in_progress'});
+        text('Conferindo o cabeçalho do catálogo');
+        await displayed('first-thought');
+        update({sessionUpdate:'plan',entries:[{content:'Conferir o catálogo',status:'in_progress'}]});
+        update({sessionUpdate:'tool_call_update',toolCallId:'previous-read',status:'completed'});
+        text(' e os preços.\n\nDepois vou comparar os itens.');
+        await displayed('continued-thought');
+        update({sessionUpdate:'tool_call',toolCallId:'write-prices',title:'write: prices.js',name:'write',kind:'edit',status:'pending',locations:[{path:resolve('prices.js')}],rawInput:{path:'prices.js',content:'const price = 12;\nconst total = price * 2;\nexport { total };'}});
+        await displayed('write-preview');
+        update({sessionUpdate:'tool_call_update',toolCallId:'write-prices',status:'completed'});
+        await displayed('settled-preview');
+        const path = resolve('catalog.js');
+        update({sessionUpdate:'tool_call',toolCallId:'edit-catalog',title:'edit',name:'edit',kind:'edit',status:'pending',rawInput:{input:'*** Begin Patch\n[catalog.js#AB12]\nPUT 2.=2:\n+const next = 2;\n*** End Patch'}});
+        await displayed('edit-input');
+        const oldText='// Catalog\nconst prior = 1;\n// End', newText='// Catalog\nconst next = 2;\n// End';
+        const summary={type:'text',text:'[catalog.js#1234]\n1:// Catalog\n2:const next = 2;\n3:// End'};
+        update({sessionUpdate:'tool_call_update',toolCallId:'edit-catalog',status:'completed',locations:[{path}],content:[{type:'diff',path,oldText,newText},{type:'content',content:summary}],rawOutput:{content:[summary],details:{path,op:'update',diff:' 1|// Catalog\n-2|const prior = 1;\n+2|const next = 2;\n 3|// End',oldText,newText,firstChangedLine:2}}});
+        await displayed('edit-result');
+        break;
+      }
+      if (count > 2) break;
       const thought = 'Conferir a entrada, ler o arquivo de exemplo e verificar a ordem dos eventos. ';
       for(let i=0;i<1000;i++) update({sessionUpdate:'agent_thought_chunk',content:{type:'text',text:i===999?'\n**Conferindo o arquivo do projeto**':thought[i%thought.length]}});
       update({sessionUpdate:'tool_call', toolCallId:'check', title:'read: sample.txt', kind:'read', status:'in_progress',rawInput:{path:'sample.txt'}});

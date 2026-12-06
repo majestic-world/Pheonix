@@ -225,7 +225,7 @@ fn activity(message: &mut Message, id: usize, part: usize, cx: &mut Context<Chat
             .py(px(4.))
             .rounded(px(4.))
             .text_color(rgb(MUTED));
-        let primary = if !tool || title.is_empty() {
+        let primary = if (!tool && expanded) || title.is_empty() {
             label.into()
         } else {
             title
@@ -336,50 +336,68 @@ fn patch(message: &mut Message, id: usize, part: usize, cx: &mut Context<ChatVie
                 .child(chevron(expanded)),
         );
     }
-    if !message.expanded {
-        return panel;
-    }
+    let compact = !message.expanded;
     let continuation = message.code_continuation(part);
     let block = message.part(part);
-    let lines = block.lines().enumerate().map(|(i, line)| {
-        let carried = if i == 0 { continuation } else { None };
-        let sign = carried.or_else(|| line.chars().next());
-        let (marker, color) = match sign {
-            Some('+') => ("+", GIT_ADDED),
-            Some('-') => ("−", GIT_DELETED),
-            _ => ("", MUTED),
-        };
-        let code = if carried.is_none() && matches!(sign, Some('+' | '-' | ' ')) {
-            &line[1..]
-        } else {
-            line
-        };
-        div()
-            .flex()
-            .items_start()
-            .min_w_0()
-            .when(!marker.is_empty(), |d| d.bg(rgba((color << 8) | 14)))
-            .child(
-                div()
-                    .w(px(25.))
-                    .flex_none()
-                    .text_center()
-                    .text_color(rgb(color))
-                    .child(if carried.is_none() { marker } else { "" }),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .pr(px(6.))
-                    .text_color(rgb(if line.starts_with("@@") && carried.is_none() {
-                        ACCENT
-                    } else {
-                        TEXT
-                    }))
-                    .child(SharedString::from(code)),
-            )
-    });
+    // A fast tool can start and finish in the same paint. Leave a few real
+    // lines visible, not just a filename. Inspect only this bounded block.
+    let start = if compact {
+        block
+            .lines()
+            .position(|s| {
+                (s.starts_with('+') || s.starts_with('-'))
+                    && !s.starts_with("--- ")
+                    && !s.starts_with("+++ ")
+            })
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let lines = block
+        .lines()
+        .enumerate()
+        .skip(start)
+        .take(if compact { 3 } else { usize::MAX })
+        .map(|(i, line)| {
+            let carried = if i == 0 { continuation } else { None };
+            let sign = carried.or_else(|| line.chars().next());
+            let (marker, color) = match sign {
+                Some('+') => ("+", GIT_ADDED),
+                Some('-') => ("−", GIT_DELETED),
+                _ => ("", MUTED),
+            };
+            let code = if carried.is_none() && matches!(sign, Some('+' | '-' | ' ')) {
+                &line[1..]
+            } else {
+                line
+            };
+            div()
+                .flex()
+                .items_start()
+                .min_w_0()
+                .when(!marker.is_empty(), |d| d.bg(rgba((color << 8) | 14)))
+                .child(
+                    div()
+                        .w(px(25.))
+                        .flex_none()
+                        .text_center()
+                        .text_color(rgb(color))
+                        .child(if carried.is_none() { marker } else { "" }),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .pr(px(6.))
+                        .when(compact, |d| d.truncate())
+                        .text_color(rgb(if line.starts_with("@@") && carried.is_none() {
+                            ACCENT
+                        } else {
+                            TEXT
+                        }))
+                        .child(SharedString::from(code)),
+                )
+        });
     panel.child(
         div()
             .font_family("Consolas")

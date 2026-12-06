@@ -265,8 +265,8 @@ impl Driver {
         }
     }
 
-    // ACP v1 has thought chunks but no end-of-thought notification. File
-    // operations and actual message/turn boundaries delimit contiguous phases.
+    // ACP has no end-of-thought notification. A new message or tool start
+    // delimits reasoning; plans and updates to parallel tools do not.
     fn end_chunk(&mut self, io: &mut Wire) {
         if self.chunk_kind.take() == Some(Kind::Thought) {
             io.emit(Event::EndThought(format!("acp:{}:stream:{}", self.turn, self.chunk_group)));
@@ -466,11 +466,13 @@ impl Driver {
                     append: true,
                 });
             }
-            Some("tool_call" | "tool_call_update") => {
+            Some(tag @ ("tool_call" | "tool_call_update")) => {
                 let Some(id) = v["toolCallId"].as_str().map(str::to_owned) else {
                     return;
                 };
-                self.end_chunk(io);
+                if tag == "tool_call" || self.chunk_kind != Some(Kind::Thought) {
+                    self.end_chunk(io);
+                }
                 let tool = self.tools.entry(id.clone()).or_default();
                 tool.patch(v);
                 tool.publish(self.turn, &id, io);
@@ -486,7 +488,9 @@ impl Driver {
                         let _ = write!(text, "\n[{state}] {task}");
                     }
                 }
-                self.end_chunk(io);
+                if self.chunk_kind != Some(Kind::Thought) {
+                    self.end_chunk(io);
+                }
                 io.emit(Event::Text {
                     kind: Kind::Info,
                     key: format!("acp:{}:plan", self.turn),

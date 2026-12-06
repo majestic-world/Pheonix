@@ -363,6 +363,52 @@ fn tool_patches_keep_inputs_replace_outputs_and_break_anonymous_text_groups() {
 }
 
 #[test]
+fn plan_notice_and_parallel_tool_completion_do_not_split_a_thought() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.prompt();
+    peer.drain();
+    let thought = |text: &str| json!({"sessionUpdate":"agent_thought_chunk",
+        "messageId":"m","content":{"type":"text","text":text}});
+    peer.update("s", thought("First."));
+    for id in ["a", "b"] {
+        peer.update("s", json!({"sessionUpdate":"tool_call","toolCallId":id,"title":"Read","status":"in_progress"}));
+    }
+    let fragment = "Examining the next possibility. ".repeat(40);
+    peer.update("s", thought("Next: "));
+    for update in [
+        json!({"sessionUpdate":"plan","entries":[{"content":"Review","priority":"medium","status":"in_progress"}]}),
+        json!({"sessionUpdate":"notice","title":"Background notice"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"a","status":"completed"}),
+        json!({"sessionUpdate":"tool_call_update","toolCallId":"b","status":"failed"}),
+    ] {
+        peer.update("s", update);
+        peer.update("s", thought(&fragment));
+    }
+    peer.update("s", json!({"sessionUpdate":"agent_message_chunk","messageId":"m","content":{"type":"text","text":"Answer"}}));
+    let mut phases: Vec<(String, String)> = Vec::new();
+    let mut ended = Vec::new();
+    for event in peer.drain() {
+        match event {
+            Event::Text { kind: Kind::Thought, key, text, append: true } => {
+                assert!(!ended.contains(&key), "delta after phase end");
+                if let Some((last_key, body)) = phases.last_mut() && last_key == &key {
+                    body.push_str(&text);
+                } else {
+                    phases.push((key, text));
+                }
+            }
+            Event::EndThought(key) => ended.push(key),
+            _ => {}
+        }
+    }
+    let [first, next] = phases.as_slice() else { panic!("unexpected phases: {phases:?}"); };
+    assert_ne!(first.0, next.0);
+    assert_eq!(first.1, "First.");
+    assert_eq!(next.1, format!("Next: {}", fragment.repeat(4)));
+    assert_eq!(ended, [&first.0, &next.0].map(String::as_str));
+}
+
+#[test]
 fn named_thoughts_reusing_a_message_id_do_not_reopen_an_earlier_phase() {
     let mut peer = Peer::open(json!({"sessionId":"s"}));
     let prompt = peer.prompt();

@@ -640,8 +640,10 @@ impl Timeline {
             }
             self.update_body(i, text, append);
         } else {
-            self.finish_thought();
             let live = !done && !self.turn_finished;
+            if live {
+                self.finish_thought();
+            }
             let i = self.insert(Kind::Code, key, text, path, live);
             if live {
                 self.writing.push(i);
@@ -655,10 +657,8 @@ impl Timeline {
         // deltas for older keys update their original rows without taking focus.
         let live = kind == Kind::Thought && found.is_none() && append && !self.turn_finished;
         if live
-            || (matches!(
-                kind,
-                Kind::User | Kind::Assistant | Kind::Tool | Kind::Info | Kind::Error
-            ) && (found.is_none() || append))
+            || (matches!(kind, Kind::User | Kind::Assistant) && (found.is_none() || append))
+            || (kind == Kind::Tool && found.is_none())
         {
             self.finish_thought();
         }
@@ -678,6 +678,10 @@ impl Timeline {
         }
         let msg = &mut self.messages[i];
         let old = msg.rows();
+        // A folded code row previews its first block. Once sealed, appending
+        // later bytes cannot change that preview, but a replacement still can.
+        let visible_change = !msg.hidden
+            && (msg.kind != Kind::Code || msg.expanded || !append || msg.body.blocks.is_empty());
         let dirty = if append {
             old.saturating_sub(1)
         } else {
@@ -685,8 +689,7 @@ impl Timeline {
             0
         };
         msg.body.push(text);
-        // A closed diff shows only its path and live state, never a text preview.
-        if !msg.hidden && (msg.kind != Kind::Code || msg.expanded) {
+        if visible_change {
             self.resize(i, old, dirty);
         }
     }
@@ -779,6 +782,37 @@ mod work_tests {
         t.end_thought("four");
         assert_eq!(state(&mut t, 5), (false, false));
         assert_eq!(state(&mut t, 0), (true, false));
+    }
+
+    #[test]
+    fn background_events_leave_the_entire_current_thought_open_until_the_answer() {
+        let mut t = Timeline::new();
+        t.text(Kind::Thought, "first".into(), "First paragraph.", true);
+        t.text(Kind::Tool, "read".into(), "Reading", false);
+        t.text(Kind::Tool, "edit".into(), "Editing", false);
+        assert_eq!(state(&mut t, 0), (false, false));
+        t.text(Kind::Thought, "next".into(), "Second paragraph: ", true);
+        let thought = 3;
+        let fragment = "checking a detail; ".repeat(40);
+        for i in 0..8 {
+            t.text(Kind::Thought, "next".into(), &fragment, true);
+            match i {
+                0 => t.text(Kind::Info, "plan".into(), "Plano", false),
+                1 => t.text(Kind::Error, "notice".into(), "Error notice", false),
+                2 => t.text(Kind::Info, "process:stderr".into(), "Diagnostic\n", true),
+                3 => t.text(Kind::Tool, "read".into(), "Completed", false),
+                4 => t.text(Kind::Tool, "edit".into(), "Completed", false),
+                5 => t.code("result".into(), None, "+final", false, true),
+                _ => {}
+            }
+            assert_eq!(state(&mut t, thought), (true, true));
+        }
+        let expected = format!("Second paragraph: {}", fragment.repeat(8));
+        assert_eq!(t.copy(thought), expected);
+        t.text(Kind::Assistant, "answer".into(), "Answer", true);
+        assert_eq!(state(&mut t, thought), (false, false));
+        assert_eq!(t.copy(thought), expected);
+        assert_eq!(t.copy(0), "First paragraph.");
     }
 
     #[test]

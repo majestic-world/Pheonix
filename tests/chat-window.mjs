@@ -96,6 +96,27 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await until(async () => (await frames()).some(f=>f.id==='approval' && f.result?.outcome?.optionId==='deny'),'declined response');
     await send('Interromper este turno');
     await until(async () => (await frames()).filter(f=>f.method==='session/prompt').length===2,'second turn');
+    const activeThought = () => find('Recolher Raciocínio');
+    await until(async () => (await activeThought())?.title?.includes('cabeçalho do catálogo'), 'first public thought fragment before any follow-up');
+    await writeFile(`${trace}.first-thought`,'');
+    await until(async () => {
+      const {title} = await activeThought() ?? {};
+      return title?.includes('comparar os itens') && await win.expect('The same expanded live reasoning visibly includes both “Conferindo o cabeçalho do catálogo e os preços.” and “Depois vou comparar os itens.”');
+    }, 'original thought stays open across background updates');
+    await writeFile(`${trace}.continued-thought`,'');
+    await get('Recolher alteração: prices.js');
+    assert.ok(await win.expect('The live prices.js diff visibly contains the literal source lines const price = 12; and const total = price * 2;'));
+    await writeFile(`${trace}.write-preview`,'');
+    await get('Expandir alteração: prices.js');
+    assert.ok(await win.expect('Even with prices.js collapsed the added lines including const price = 12; are still visible below its header.'));
+    if (inspect) await inspect(win, 'compact-patch');
+    await writeFile(`${trace}.settled-preview`,'');
+    await get('Recolher alteração: catalog.js');
+    assert.ok(await win.expect('The open catalog.js code change shows the literal proposed line “const next = 2;”, before the tool result.'));
+    await writeFile(`${trace}.edit-input`,'');
+    await get(`Expandir alteração: ${join(project,'catalog.js')}`);
+    assert.ok(await win.expect('The collapsed catalog.js diff visibly compares the removed “const prior = 1;” with the added “const next = 2;”.'));
+    await writeFile(`${trace}.edit-result`,'');
     await click('Interromper');
     await until(async () => (await frames()).some(f => f.method==='session/cancel'),'cancel reached provider');
     await until(async () => !(await liveClock()) && !(await find('Interromper')), 'cancellation freezes the second clock');
