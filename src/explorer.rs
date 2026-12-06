@@ -747,6 +747,7 @@ impl Explorer {
                     .flex_1()
                     .min_w_0()
                     .truncate()
+                    .when(entry.kind != Kind::Folder, |d| d.text_size(px(12.)))
                     .when_some(status, |d, (tint, _)| d.text_color(rgb(tint)))
                     .child(entry.name.clone()),
             )
