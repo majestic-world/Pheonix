@@ -44,6 +44,8 @@ struct Phoenix {
     composing: String,
     origin: Point<Pixels>,
     advance: f32,
+    /// The file or folder path under the pointer while Ctrl is held.
+    link: Option<surface::Link>,
     prefs: workspace::Preferences,
     tabs: Vec<tabs::Tab>,
     parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
@@ -303,6 +305,7 @@ fn main() {
                         composing: String::new(),
                         origin: Point::default(),
                         advance: 8.,
+                        link: None,
                     }
                 })
             })
