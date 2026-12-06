@@ -54,7 +54,7 @@ pub struct Session {
     killer: Box<dyn ChildKiller + Send + Sync>,
 }
 impl Session {
-    pub fn open(program: &str, directory: &Path, size: Size) -> Result<Self> {
+    pub fn open(program: &std::ffi::OsStr, directory: &Path, size: Size) -> Result<Self> {
         anyhow::ensure!(
             directory.is_dir(),
             "Directory unavailable: {}",
@@ -62,13 +62,13 @@ impl Session {
         );
         let exe = which::which(program)
             .or_else(|err| {
-                if program == "pwsh" {
+                if program == std::ffi::OsStr::new("pwsh") {
                     which::which("powershell")
                 } else {
                     Err(err)
                 }
             })
-            .with_context(|| format!("Cannot locate {program} on PATH"))?;
+            .with_context(|| format!("Cannot locate {}", program.to_string_lossy()))?;
         let pair = native_pty_system().openpty(size.pty())?;
         let mut read = pair.master.try_clone_reader()?;
         let mut write = pair.master.take_writer()?;

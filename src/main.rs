@@ -2,6 +2,7 @@
 mod input;
 mod session;
 mod surface;
+mod workspace;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
@@ -23,33 +24,50 @@ struct Phoenix {
     composing: String,
     origin: Point<Pixels>,
     advance: f32,
+    prefs: workspace::Preferences,
+    tabs: Vec<workspace::Tab>,
+    active: u64,
+    next: u64,
+    settings: bool,
+    notice: String,
 }
 impl Phoenix {
     fn launch(&mut self, index: usize, cx: &mut Context<Self>) {
-        if self
-            .session
+        let (name, default) = TOOLS[index];
+        let program = self.prefs.programs[index]
             .as_ref()
-            .is_some_and(|s| s.exit.lock().unwrap().is_none())
-        {
-            return;
-        }
-        let (name, program) = TOOLS[index];
-        self.session = None;
-        match Session::open(program, &self.directory, self.size) {
+            .map(|p| p.as_os_str())
+            .unwrap_or(default.as_ref());
+        let opened = Session::open(program, &self.directory, self.size);
+        self.notice.clear();
+        match opened {
             Ok(session) => {
+                self.park();
+                self.next += 1;
+                self.active = self.next;
+                let id = self.active;
                 let updates = session.updates.clone();
                 self.session = Some(session);
                 self.label = name.into();
                 cx.spawn(async move |this, cx| {
                     while updates.recv().await.is_ok() {
-                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                        if this
+                            .update(cx, |v, cx| {
+                                if v.active == id {
+                                    cx.notify();
+                                }
+                            })
+                            .is_err()
+                        {
                             break;
                         }
                     }
                 })
                 .detach();
             }
-            Err(error) => self.label = format!("{error:#}"),
+            Err(error) => {
+                self.notice = format!("{name}: {error:#}. Check CLI paths or the project folder.")
+            }
         }
         cx.notify();
     }
@@ -165,26 +183,53 @@ impl Render for Phoenix {
                     cx.notify();
                 }
             }))
+            .child(self.workspace_bar(cx))
             .child(tools)
             .child(div().text_sm().child(format!(
                 "{}   {}   {}",
                 self.directory.display(),
                 status,
-                self.composing
+                format_args!("{} {}", self.notice, self.composing)
             )))
             .child(body)
     }
 }
 fn main() {
     gpui_platform::application().run(|cx| {
+        cx.on_window_closed(|cx, _| {
+            if cx.windows().is_empty() {
+                cx.quit();
+            }
+        })
+        .detach();
         cx.open_window(WindowOptions::default(), |window, cx| {
             window.set_window_title("Phoenix IDE");
             cx.new(|cx| {
                 let focus = cx.focus_handle();
                 window.focus(&focus, cx);
+                let loaded = workspace::Preferences::load();
+                let notice = loaded
+                    .as_ref()
+                    .err()
+                    .map(|e| format!("Preferences unavailable: {e}"))
+                    .unwrap_or_default();
+                let prefs = loaded.unwrap_or_default();
+                let weak: WeakEntity<Phoenix> = cx.weak_entity();
+                window.on_window_should_close(cx, move |_, cx| {
+                    weak.upgrade().is_none_or(|e| e.read(cx).may_exit())
+                });
                 Phoenix {
                     focus,
-                    directory: std::env::current_dir().expect("launch directory"),
+                    directory: prefs
+                        .current
+                        .clone()
+                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+                    prefs,
+                    tabs: Vec::new(),
+                    active: 0,
+                    next: 0,
+                    settings: false,
+                    notice,
                     session: None,
                     label: "Choose a terminal".into(),
                     size: Size(80, 24),
