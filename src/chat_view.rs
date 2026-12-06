@@ -1,6 +1,8 @@
 //! A native, per-tab conversation. Only a chat tab owns a receiver, editor and virtual list.
 mod attachments;
 mod controls;
+mod model_identity;
+mod model_palette;
 mod question;
 mod timeline;
 mod transcript;

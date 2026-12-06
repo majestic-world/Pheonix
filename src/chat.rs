@@ -259,6 +259,7 @@ fn spawn_agent(
 }
 
 pub(crate) struct ChatSession {
+    pub agent: Agent,
     pub events: Receiver<Event>,
     pid: Arc<AtomicU32>,
     input: SyncSender<Input>,
@@ -327,6 +328,7 @@ impl ChatSession {
             if !io.closed { io.emit(Event::Closed(reason)); }
         })?;
         Ok(Self {
+            agent,
             pid,
             events,
             input,

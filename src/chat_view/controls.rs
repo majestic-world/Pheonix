@@ -1,40 +1,31 @@
-use super::{ChatView, Question};
+use super::{
+    ChatView, Question,
+    model_identity::ModelIdentity,
+    model_palette::{self, ModelCatalog},
+};
 use crate::{
-    chat::{Action, Kind, Setting},
+    chat::{Action, Agent, Kind, Setting},
     chrome::agent_logo,
-    theme::{GIT_MODIFIED, LINE, MUTED, RAISED, TEXT},
+    theme::{GIT_MODIFIED, LINE, MUTED, RAISED, SELECTED, TEXT},
     workspace::action,
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    Icon, IndexPath, Sizable,
+    Icon, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
+    list::{ListEvent, ListState},
     menu::{DropdownMenu, PopupMenuItem},
-    select::{SearchableVec, Select, SelectEvent, SelectItem, SelectState},
+    popover::Popover,
 };
 
 use std::rc::Rc;
 
 pub(super) struct ModelPicker {
-    state: Entity<SelectState<SearchableVec<ModelEntry>>>,
+    state: Entity<ListState<ModelCatalog>>,
+    open: bool,
+    confirmed_title: SharedString,
     _selection: Subscription,
-}
-
-#[derive(Clone)]
-struct ModelEntry {
-    index: usize,
-    label: SharedString,
-}
-
-impl SelectItem for ModelEntry {
-    type Value = usize;
-    fn value(&self) -> &usize {
-        &self.index
-    }
-    fn title(&self) -> SharedString {
-        self.label.clone()
-    }
 }
 
 /// Resolve selection names once per provider snapshot, not on every streamed frame.
@@ -160,60 +151,56 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> Option<ModelPicker> {
         let i = self.options.model?;
-        let (s, _) = &self.options.items[i];
+        let (s, fallback_title) = &self.options.items[i];
         if s.choices.is_empty() {
             return None;
         }
         let confirmed = s.choices.iter().position(|c| c.id == s.value);
+        let qualified = matches!(self.session.agent, Agent::Omp | Agent::OpenCode);
         let entries: Vec<_> = s
             .choices
             .iter()
-            .enumerate()
-            .map(|(index, c)| ModelEntry {
-                index,
-                label: if c.label.trim().is_empty() {
-                    &c.id
-                } else {
-                    &c.label
-                }
-                .clone()
-                .into(),
-            })
+            .map(|c| ModelIdentity::new(&c.id, &c.label, qualified))
             .collect();
+        let confirmed_title = confirmed
+            .map(|ix| entries[ix].title.clone())
+            .unwrap_or_else(|| fallback_title.clone());
         let state = cx.new(|cx| {
-            SelectState::new(
-                SearchableVec::new(entries),
-                confirmed.map(IndexPath::new),
-                w,
-                cx,
-            )
-            .searchable(true)
+            ListState::new(ModelCatalog::new(entries, confirmed), w, cx).searchable(true)
         });
         let snapshot = self.options.items.clone();
-        let selection = cx.subscribe_in(&state, w, move |view, picker, event, w, cx| {
-            let SelectEvent::Confirm(Some(index)) = event else {
-                return;
-            };
+        let selection = cx.subscribe_in(&state, w, move |view, list, event, _, cx| {
             if !Rc::ptr_eq(&snapshot, &view.options.items) {
                 return;
             }
+            let Some(picker) = view.model_picker.as_mut().filter(|p| p.open) else {
+                return;
+            };
+            let row = match event {
+                ListEvent::Select(_) => return,
+                ListEvent::Cancel => {
+                    picker.open = false;
+                    cx.notify();
+                    return;
+                }
+                ListEvent::Confirm(ix) => ix.row,
+            };
+            let Some(index) = list.read(cx).delegate().source(row) else {
+                return;
+            };
+            picker.open = false;
+            cx.notify();
             let (s, _) = &snapshot[i];
-            let Some(choice) = s.choices.get(*index) else {
+            let Some(choice) = s.choices.get(index) else {
                 return;
             };
             let (key, value) = (s.key.clone(), choice.id.clone());
-            // Keep the confirmed label until the provider publishes its next snapshot.
-            picker.update(cx, |s, cx| {
-                if let Some(previous) = confirmed {
-                    s.set_selected_value(&previous, w, cx)
-                } else {
-                    s.set_selected_index(None, w, cx)
-                }
-            });
             view.set(&key, value, cx);
         });
         Some(ModelPicker {
             state,
+            open: false,
+            confirmed_title,
             _selection: selection,
         })
     }
@@ -239,7 +226,7 @@ impl ChatView {
 
     pub(super) fn profile_controls(&self, scale: f32, cx: &Context<Self>) -> Div {
         let opts = &self.options;
-        let width = if opts.reasoning.is_some() { 220. } else { 270. };
+        let width = if opts.reasoning.is_some() { 285. } else { 330. };
         div()
             .flex()
             .min_w_0()
@@ -273,6 +260,11 @@ impl ChatView {
 
     fn setting_control(&self, index: usize, width: f32, cx: &Context<Self>) -> AnyElement {
         let (setting, label) = &self.options.items[index];
+        let picker = self
+            .model_picker
+            .as_ref()
+            .filter(|_| self.options.model == Some(index));
+        let label = picker.map_or(label, |p| &p.confirmed_title);
         let enabled = self.configurable();
         if !enabled {
             div()
@@ -283,25 +275,43 @@ impl ChatView {
                 .text_size(px(13.))
                 .child(label.clone())
                 .into_any_element()
-        } else if self.options.model == Some(index)
-            && let Some(picker) = &self.model_picker
-        {
-            Select::new(&picker.state)
-                .small()
+        } else if let Some(picker) = picker {
+            let list = picker.state.clone();
+            let view = cx.weak_entity();
+            Popover::new(("chat-model-palette", list.entity_id()))
+                .anchor(Anchor::BottomRight)
+                .offset(px(9.))
                 .appearance(false)
-                .min_w_0()
-                .max_w(px(width))
-                .placeholder(label.clone())
-                .menu_width(px(275.))
-                .search_placeholder("Buscar modelo…")
-                .highlight_matches(true)
-                .accessibility_label(format!("{}: {label}", setting.label))
-                .empty(|_, _| {
-                    div()
-                        .p(px(12.))
-                        .text_color(rgb(MUTED))
-                        .child("Nenhum modelo encontrado")
+                .open(picker.open)
+                .track_focus(&list.focus_handle(cx))
+                .on_open_change(move |open, w, cx| {
+                    let _ = view.update(cx, |v, cx| {
+                        let Some(picker) = &mut v.model_picker else {
+                            return;
+                        };
+                        picker.open = *open;
+                        if *open {
+                            picker
+                                .state
+                                .update(cx, |list, cx| ModelCatalog::reset(list, w, cx));
+                        }
+                        cx.notify();
+                    });
                 })
+                .trigger(
+                    Button::new("chat-model-trigger")
+                        .small()
+                        .ghost()
+                        .min_w_0()
+                        .max_w(px(width))
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(SELECTED))
+                        .label(label.clone())
+                        .dropdown_caret(true)
+                        .accessibility_label(format!("{}: {label}", setting.label)),
+                )
+                .content(move |_, w, cx| model_palette::panel(&list, w, cx))
                 .into_any_element()
         } else if let Some((_, input)) =
             self.editing.as_ref().filter(|(key, _)| *key == setting.key)

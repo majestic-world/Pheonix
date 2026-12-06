@@ -141,9 +141,17 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await click('Preferências'); await click('Chat');
     await until(async () => JSON.parse(await readFile(settings,'utf8')).agent_chat, 'saved chat mode');
     await click('Nova sessão'); await click('Abrir Oh My Pi'); await get('Chat 2: Oh My Pi');
-    await click('Modelo local: Atlas Mini'); await win.type('Atlas Pro'); await win.press('enter');
-    await until(async () => (await frames()).some(f => f.method==='session/set_config_option' && f.params.value==='Atlas Pro'),'filtered model reached provider');
-    await get('Modelo local: Atlas Pro');
+    const selectedModel = 'Modelo local: OpenRouter · DeepSeek';
+    await click('Modelo local: Venice · DeepSeek');
+    assert.ok(await win.expect('The open model picker itself visibly shows two distinct DeepSeek choices at the same time: one marked Venice and another marked OpenRouter. Both providers are readable on their respective options, not just in the footer.'));
+    if (inspect) await inspect(win, 'model-picker');
+    await win.type('OpenRouter');
+    await until(async () => await find('OpenRouter · DeepSeek','group') && !(await find('Venice · DeepSeek','group')) && !(await find('Atlas','group')), 'only the matching provider remains in the list');
+    assert.ok(await win.expect('Inside the filtered model picker, the OpenRouter DeepSeek option is visible and neither the Venice DeepSeek option nor Atlas is listed. Ignore the current selection shown in the footer.'));
+    await win.press('enter');
+    const selection = await until(async () => (await frames()).find(f => f.method==='session/set_config_option' && f.params.configId==='model'), 'model selection reached provider');
+    assert.equal(selection.params.value, 'openrouter/deepseek/deepseek-v3', 'provider search must preserve the full ACP model ID');
+    await get(selectedModel);
     await click('Nível de pensamento: Baixo'); await click('Alto');
     await until(async () => (await frames()).some(f => f.method==='session/set_config_option' && f.params.value==='Alto'),'chosen effort reached provider');
     await click('Mais opções'); await click('Modo: Leitura'); await click('Plano');
@@ -158,6 +166,7 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     const burstMs = Math.round(performance.now()-start);
     const liveClock = async () => (await win.ax()).match(/Trabalhando há (\d+)s/);
     await until(async () => Number((await liveClock())?.[1]) >= 1, 'clock advances during provider silence');
+    assert.ok(await win.expect('While the agent is working, the chat composer footer visibly identifies the current model as DeepSeek and its provider as OpenRouter.'));
     if (inspect) await inspect(win, 'live');
     await writeFile(`${trace}.tool`, '');
     await until(async () => (await description()).includes('Concluído'), 'tool completion within the same turn');
@@ -181,7 +190,7 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await hover.copy('Resposta final','Copiar resposta final',answer);
     for (const row of [receipt,'Plano\n[completed] Conferir o exemplo','Expandir Ferramenta','Expandir Raciocínio','Uso de tokens']) await hover.hidden(row);
     assert.equal((await get('Enviar')).enabled, false, 'clearing the submitted draft disables send');
-    await get('Modelo local: Atlas Pro');
+    await get(selectedModel);
     if (inspect) await inspect(win, 'finished');
     await until(async () => (await frames()).some(f=>f.id==='approval' && f.result?.outcome?.optionId==='deny'),'declined response');
     await send('Interromper este turno');

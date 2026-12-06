@@ -8,7 +8,15 @@ const trace = (value) => appendFileSync(process.env.PHOENIX_CHAT_TRACE, JSON.str
 const emit = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
 const sessionId = 'smoke';
 const option = (id, name, currentValue, values) => ({ id, name, type: 'select', currentValue, options: values.map(value => ({value, name:value})) });
-const options = [option('model', 'Modelo local', 'Atlas Mini', ['Atlas Mini','Atlas Pro','Atlas Code']), option('thought_level', 'Nível de pensamento', 'Baixo', ['Baixo','Médio','Alto']), option('mode','Modo','Leitura',['Leitura','Plano'])];
+const model = {
+  id:'model', name:'Modelo local', type:'select', currentValue:'venice/deepseek-v3',
+  options:[
+    {value:'venice/deepseek-v3', name:'DeepSeek', description:'venice/deepseek-v3'},
+    {value:'openrouter/deepseek/deepseek-v3', name:'DeepSeek', description:'openrouter/deepseek/deepseek-v3'},
+    {value:'atlas', name:'Atlas'},
+  ],
+};
+const options = [model, option('thought_level', 'Nível de pensamento', 'Baixo', ['Baixo','Médio','Alto']), option('mode','Modo','Leitura',['Leitura','Plano'])];
 const update = (value) => emit({method:'session/update',params:{sessionId, update:value}});
 // The peer cannot advance until the native window has displayed this intermediate state.
 async function displayed(stage) {
