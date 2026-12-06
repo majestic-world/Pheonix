@@ -4634,6 +4634,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-platform",
+ "notify",
  "portable-pty",
  "rfd",
  "same-file",

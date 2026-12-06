@@ -1,7 +1,7 @@
 use crate::{
     Phoenix,
-    review::Review,
     repository::{run, text},
+    review::Review,
     workspace::{action, confirm},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -160,7 +160,7 @@ impl Review {
             .child(action(
                 "create-tree",
                 "Create worktree…",
-                cx.listener(|v, _, _, cx| {
+                cx.listener(|v, _, w, cx| {
                     if v.busy {
                         return;
                     }
@@ -189,16 +189,18 @@ impl Review {
                     } else {
                         format!("New branch: {branch}\nBase: {base}")
                     };
-                    if !confirm(
+                    confirm(
                         "Create worktree?",
                         &format!("{detail}\nDestination: {}", dest.display()),
-                    ) {
-                        return;
-                    }
-                    v.modify(cx, move || {
-                        create(&root, &branch, &base, &dest, existing)?;
-                        Ok(format!("Created {}", dest.display()))
-                    });
+                        w,
+                        cx,
+                        move |v, _, cx| {
+                            v.modify(cx, move || {
+                                create(&root, &branch, &base, &dest, existing)?;
+                                Ok(format!("Created {}", dest.display()))
+                            });
+                        },
+                    );
                 }),
             ));
         view = view.child(form);
@@ -220,7 +222,7 @@ impl Review {
                 row = row.child(action(
                     format!("remove-tree-{i}"),
                     "Remove…",
-                    cx.listener(move |v, _, _, cx| {
+                    cx.listener(move |v, _, w, cx| {
                         if v.busy {
                             return;
                         }
@@ -232,44 +234,46 @@ impl Review {
                             cx.notify();
                             return;
                         }
-                        if !confirm(
-                            "Remove clean worktree?",
-                            &format!(
-                                "Remove {}\nBranch {} will be kept.",
-                                target.path.display(),
-                                target.branch
-                            ),
-                        ) {
-                            return;
-                        }
+                        let detail = format!(
+                            "Remove {}\nBranch {} will be kept.",
+                            target.path.display(),
+                            target.branch
+                        );
                         let root = root.clone();
                         let target = target.clone();
-                        p.update(cx, |p, _| p.removing = Some(target.path.clone()));
-                        let original = v.trees.rows.first().map(|t| t.path.clone());
-                        let path = target.path.clone();
-                        v.busy = true;
-                        let task = cx.background_spawn(async move { remove(&root, &target) });
-                        cx.spawn(async move |this, cx| {
-                            let result = task.await;
-                            let ok = result.is_ok();
-                            let _ = owner.update(cx, |p, cx| {
-                                p.removing = None;
-                                if ok && p.directory.starts_with(&path) {
-                                    if let Some(orig) = original {
-                                        p.choose(orig, cx);
+                        confirm("Remove clean worktree?", &detail, w, cx, move |v, _, cx| {
+                            if p.read(cx).uses_folder(&target.path) {
+                                v.info = "Cannot remove a worktree with an active session".into();
+                                cx.notify();
+                                return;
+                            }
+                            p.update(cx, |p, _| p.removing = Some(target.path.clone()));
+                            let original = v.trees.rows.first().map(|t| t.path.clone());
+                            let path = target.path.clone();
+                            v.busy = true;
+                            let task = cx.background_spawn(async move { remove(&root, &target) });
+                            cx.spawn(async move |this, cx| {
+                                let result = task.await;
+                                let ok = result.is_ok();
+                                let _ = owner.update(cx, |p, cx| {
+                                    p.removing = None;
+                                    if ok && p.directory.starts_with(&path) {
+                                        if let Some(orig) = original {
+                                            p.choose(orig, cx);
+                                        }
                                     }
-                                }
-                            });
-                            let _ = this.update(cx, |v, cx| {
-                                v.info = result
-                                    .map(|_| "Worktree removed; branch kept".to_string())
-                                    .unwrap_or_else(|e| e.to_string());
-                                v.busy = false;
-                                v.refresh(cx);
-                            });
-                        })
-                        .detach();
-                        cx.notify();
+                                });
+                                let _ = this.update(cx, |v, cx| {
+                                    v.info = result
+                                        .map(|_| "Worktree removed; branch kept".to_string())
+                                        .unwrap_or_else(|e| e.to_string());
+                                    v.busy = false;
+                                    v.refresh(cx);
+                                });
+                            })
+                            .detach();
+                            cx.notify();
+                        });
                     }),
                 ));
             }

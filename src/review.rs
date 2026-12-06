@@ -22,6 +22,10 @@ pub struct Review {
     split: bool,
     request: u64,
     pub(crate) busy: bool,
+    reading: bool,
+    revision: u64,
+    watcher: Option<notify::RecommendedWatcher>,
+    pending: bool,
 }
 impl Review {
     pub fn new(
@@ -49,18 +53,25 @@ impl Review {
             split: false,
             request: 0,
             busy: false,
+            reading: false,
+            revision: 0,
+            watcher: None,
+            pending: false,
         };
         v.refresh(cx);
         v
     }
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
-        if self.busy {
+        if self.busy || self.reading {
+            self.pending = true;
             return;
         }
-        self.busy = true;
+        self.reading = true;
+        let revision = self.revision;
         self.request += 1;
         let folder = self.folder.clone();
         let open = self.trees.open;
+        let watch = self.expanded && self.watcher.is_none();
         let task = cx.background_spawn(async move {
             let repo = Snapshot::load(&folder)?;
             let rows = if open {
@@ -68,14 +79,49 @@ impl Review {
             } else {
                 Vec::new()
             };
-            Ok::<_, anyhow::Error>((repo, rows))
+            let watcher = if watch {
+                Some(crate::changes::observe(&repo.root))
+            } else {
+                None
+            };
+            Ok::<_, anyhow::Error>((repo, rows, watcher))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
+                v.reading = false;
+                if v.busy || v.revision != revision {
+                    v.refresh(cx);
+                    return;
+                }
                 match result {
-                    Ok((repo, rows)) => {
+                    Ok((repo, rows, watcher)) => {
+                        match watcher {
+                            Some(Ok((watcher, events))) => {
+                                v.watcher = Some(watcher);
+                                cx.spawn(async move |this, cx| {
+                                    while events.recv().await.is_ok() {
+                                        cx.background_executor()
+                                            .timer(std::time::Duration::from_millis(180))
+                                            .await;
+                                        while events.try_recv().is_ok() {}
+                                        if this
+                                            .update(cx, |v, cx| {
+                                                if v.expanded {
+                                                    v.refresh(cx);
+                                                }
+                                            })
+                                            .is_err()
+                                        {
+                                            break;
+                                        }
+                                    }
+                                })
+                                .detach();
+                            }
+                            Some(Err(e)) => v.info = format!("Automatic refresh unavailable: {e}"),
+                            None => {}
+                        }
                         v.trees.rows = rows;
                         v.repo = Some(repo);
                         if let Some(c) = v.selected.clone() {
@@ -92,6 +138,9 @@ impl Review {
                         v.diff = None;
                         v.info = e.to_string();
                     }
+                }
+                if std::mem::take(&mut v.pending) {
+                    v.refresh(cx);
                 }
                 cx.notify()
             });
@@ -137,9 +186,12 @@ impl Review {
         f: impl FnOnce() -> Result<String> + Send + 'static,
     ) {
         if self.busy {
+            self.info = "Another Git operation is in progress.".into();
+            cx.notify();
             return;
         }
         self.busy = true;
+        self.revision += 1;
         let task = cx.background_spawn(async move { f() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -162,7 +214,7 @@ impl Render for Review {
             .as_ref()
             .map(|r| format!("{}  ·  {}", r.branch, r.root.display()))
             .unwrap_or_else(|| {
-                if self.busy {
+                if self.reading {
                     "Reading repository…".into()
                 } else {
                     self.info.clone()
@@ -224,7 +276,6 @@ impl Render for Review {
         if let Some(c) = &self.selected {
             let item = c.clone();
             let dir = repo.root.clone();
-            let head = repo.head.is_some();
             controls = controls.child(action(
                 "change-index",
                 if c.staged {
@@ -236,7 +287,7 @@ impl Render for Review {
                     let dir = dir.clone();
                     let item = item.clone();
                     v.modify(cx, move || {
-                        repository::stage(&dir, &item, head)?;
+                        repository::stage(&dir, &item)?;
                         Ok("Index updated".into())
                     });
                 }),

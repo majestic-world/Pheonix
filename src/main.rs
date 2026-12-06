@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod changes;
 mod input;
 mod repository;
 mod review;
@@ -11,6 +12,7 @@ use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
 use session::{Session, Size};
 use std::path::PathBuf;
+actions!(terminal, [ForwardTab, BackwardTab]);
 
 const TOOLS: [(&str, &str); 4] = [
     ("PowerShell", "pwsh"),
@@ -61,13 +63,14 @@ impl Phoenix {
                 self.active = self.next;
                 let id = self.active;
                 let updates = session.updates.clone();
+                let exit = session.exit.clone();
                 self.session = Some(session);
                 self.label = name.into();
                 cx.spawn(async move |this, cx| {
                     while updates.recv().await.is_ok() {
                         if this
                             .update(cx, |v, cx| {
-                                if v.active == id {
+                                if v.active == id || exit.lock().unwrap().is_some() {
                                     cx.notify();
                                 }
                             })
@@ -131,7 +134,6 @@ impl Phoenix {
                 "enter" => "\r".into(),
                 "backspace" => "\x7f".into(),
                 "escape" => "\x1b".into(),
-                "tab" => "\t".into(),
                 "delete" => "\x1b[3~".into(),
                 "home" => "\x1b[H".into(),
                 "end" => "\x1b[F".into(),
@@ -175,6 +177,12 @@ impl Render for Phoenix {
             if let Some(exit) = &*s.exit.lock().unwrap() {
                 status.push_str(" · ");
                 status.push_str(exit);
+            } else {
+                status.push_str(if s.ready.load(std::sync::atomic::Ordering::Relaxed) {
+                    " · Running"
+                } else {
+                    " · Starting"
+                });
             }
         }
         let mut tools = div().flex().gap_3();
@@ -185,7 +193,10 @@ impl Render for Phoenix {
                     .px_2()
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(0x385363)))
-                    .on_click(cx.listener(move |v, _, _, cx| v.launch(i, cx)))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        w.focus(&v.focus, cx);
+                        v.launch(i, cx)
+                    }))
                     .child(*name),
             );
         }
@@ -197,18 +208,6 @@ impl Render for Phoenix {
             .p_3()
             .bg(rgb(0x182733))
             .text_color(rgb(0xe6eaf0))
-            .track_focus(&self.focus)
-            .on_key_down(cx.listener(Self::key))
-            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
-                if let Some(s) = &v.session {
-                    let y = f32::from(e.delta.pixel_delta(px(20.)).y);
-                    s.grid
-                        .lock()
-                        .unwrap()
-                        .scroll_display(Scroll::Delta((y / 20.).round() as i32));
-                    cx.notify();
-                }
-            }))
             .child(self.workspace_bar(cx))
             .child(tools)
             .child(div().text_sm().child(format!(
@@ -226,6 +225,10 @@ fn main() {
         .with_assets(gpui_kit::assets::Assets)
         .run(|cx| {
             gpui_kit::init(cx);
+            cx.bind_keys([
+                KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
+                KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),
+            ]);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -245,8 +248,9 @@ fn main() {
                         .unwrap_or_default();
                     let prefs = loaded.unwrap_or_default();
                     let weak: WeakEntity<Phoenix> = cx.weak_entity();
-                    window.on_window_should_close(cx, move |_, cx| {
-                        weak.upgrade().is_none_or(|e| e.read(cx).may_exit())
+                    window.on_window_should_close(cx, move |w, cx| {
+                        weak.upgrade()
+                            .is_none_or(|e| e.update(cx, |v, cx| v.may_exit(w, cx)))
                     });
                     Phoenix {
                         focus,

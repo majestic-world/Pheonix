@@ -16,6 +16,7 @@ fn execute(dir: &Path, args: &[&str], diff_exit: bool) -> Result<Vec<u8>> {
         .current_dir(dir)
         .creation_flags(0x08000000)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0")
         .output()
         .context("Git unavailable: check the installation and PATH")?;
     if !out.status.success() && !(diff_exit && out.status.code() == Some(1)) {
@@ -48,8 +49,8 @@ pub struct Snapshot {
     pub root: PathBuf,
     pub branch: String,
     pub files: Vec<Change>,
-    tree: Option<String>,
-    pub head: Option<String>,
+    index: Option<Vec<u8>>,
+    head: Option<String>,
 }
 impl Snapshot {
     pub fn load(folder: &Path) -> Result<Self> {
@@ -78,7 +79,7 @@ impl Snapshot {
                 files.push(Change {
                     code: code as char,
                     path: path.clone(),
-                    previous: previous.clone(),
+                    previous: if i == 0 { previous.clone() } else { None },
                     staged: i == 0,
                 });
             }
@@ -86,11 +87,8 @@ impl Snapshot {
         let head = text(&root, &["rev-parse", "--verify", "HEAD"]).ok();
         let branch = text(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
             .or_else(|_| text(&root, &["rev-parse", "--short", "HEAD"]))?;
-        let tree = if files.iter().any(|f| f.staged) {
-            Some(text(&root, &["write-tree"]))
-                .transpose()
-                .ok()
-                .flatten()
+        let index = if files.iter().any(|f| f.staged) {
+            Some(index_signature(&root)?)
         } else {
             None
         };
@@ -98,18 +96,31 @@ impl Snapshot {
             root,
             branch,
             files,
-            tree,
+            index,
             head,
         })
     }
-    pub fn commit_guard(&self) -> Result<(String, Option<String>)> {
+    pub fn commit_guard(&self) -> Result<(Vec<u8>, Option<String>)> {
         Ok((
-            self.tree
+            self.index
                 .clone()
                 .context("No committable index; stage changes or resolve conflicts")?,
             self.head.clone(),
         ))
     }
+}
+fn index_signature(dir: &Path) -> Result<Vec<u8>> {
+    run(
+        dir,
+        &[
+            "diff",
+            "--cached",
+            "--raw",
+            "--no-abbrev",
+            "--no-renames",
+            "-z",
+        ],
+    )
 }
 pub fn patch(dir: &Path, c: &Change) -> Result<Vec<DiffFile>> {
     let raw = if c.code == '?' {
@@ -138,22 +149,20 @@ pub fn patch(dir: &Path, c: &Change) -> Result<Vec<DiffFile>> {
     Ok(DiffFile::parse(&String::from_utf8_lossy(&raw))
         .map_err(|e| anyhow::anyhow!("Cannot display patch: {e}"))?)
 }
-pub fn stage(dir: &Path, c: &Change, head: bool) -> Result<()> {
+pub fn stage(dir: &Path, c: &Change) -> Result<()> {
     let mut args = if !c.staged {
         vec!["add", "-A", "--"]
-    } else if head {
-        vec!["restore", "--staged", "--"]
     } else {
-        vec!["rm", "--cached", "--"]
+        vec!["reset", "-q", "--"]
     };
     args.extend(c.paths());
     run(dir, &args)?;
     Ok(())
 }
-pub fn commit_index(dir: &Path, guard: (String, Option<String>), message: &str) -> Result<()> {
+pub fn commit_index(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str) -> Result<()> {
     ensure!(!message.trim().is_empty(), "Enter a commit message");
     ensure!(
-        text(dir, &["write-tree"])? == guard.0
+        index_signature(dir)? == guard.0
             && text(dir, &["rev-parse", "--verify", "HEAD"]).ok() == guard.1,
         "Index or HEAD changed. Refresh and review before committing."
     );

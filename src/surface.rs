@@ -52,6 +52,31 @@ impl Phoenix {
         let view = cx.entity();
         let focus = self.focus.clone();
         div()
+            .track_focus(&self.focus)
+            .key_context("PhoenixTerminal")
+            .on_key_down(cx.listener(Self::key))
+            .on_action(cx.listener(|v, _: &crate::BackwardTab, _, cx| {
+                if let Some(s) = &v.session {
+                    s.send(b"\x1b[9;15;9;1;16;1_\x1b[9;15;9;0;16;1_".to_vec());
+                }
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|v, _: &crate::ForwardTab, _, cx| {
+                if let Some(s) = &v.session {
+                    s.send(vec![b'\t']);
+                }
+                cx.stop_propagation();
+            }))
+            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
+                if let Some(s) = &v.session {
+                    let y = f32::from(e.delta.pixel_delta(px(20.)).y);
+                    s.grid
+                        .lock()
+                        .unwrap()
+                        .scroll_display(crate::Scroll::Delta((y / 20.).round() as i32));
+                    cx.notify();
+                }
+            }))
             .flex_1()
             .min_h_0()
             .overflow_hidden()
@@ -91,7 +116,7 @@ impl Phoenix {
                             };
                             if (cols, rows) != (v.size.0, v.size.1) {
                                 if let Err(e) = s.resize(size) {
-                                    v.label = e.to_string();
+                                    v.notice = e.to_string();
                                     return;
                                 }
                                 v.size = size;

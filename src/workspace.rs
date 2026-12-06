@@ -1,7 +1,7 @@
 use crate::{Phoenix, Session, TOOLS};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
-use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use serde::{Deserialize, Serialize};
 use std::{env, fs, io::ErrorKind, path::PathBuf};
 
@@ -43,14 +43,25 @@ pub struct Tab {
     pub folder: PathBuf,
     pub session: Session,
 }
-pub fn confirm(title: &str, detail: &str) -> bool {
-    MessageDialog::new()
+pub fn confirm<T: 'static>(
+    title: &str,
+    detail: &str,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    accepted: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+) {
+    let dialog = AsyncMessageDialog::new()
+        .set_parent(window)
         .set_level(MessageLevel::Warning)
         .set_title(title)
         .set_description(detail)
-        .set_buttons(MessageButtons::YesNo)
-        .show()
-        == MessageDialogResult::Yes
+        .set_buttons(MessageButtons::YesNo);
+    cx.spawn_in(window, async move |this, cx| {
+        if dialog.show().await == MessageDialogResult::Yes {
+            let _ = this.update_in(cx, accepted);
+        }
+    })
+    .detach();
 }
 pub fn action(
     id: impl Into<SharedString>,
@@ -113,38 +124,52 @@ impl Phoenix {
         }
         cx.notify();
     }
-    fn close_active(&mut self, cx: &mut Context<Self>) {
-        if let Some(s) = &self.session {
-            if s.exit.lock().unwrap().is_none()
-                && !confirm(
-                    "Close running session?",
-                    &format!("Stop {} · {}?", self.label, self.directory.display()),
-                )
-            {
-                return;
-            }
+    fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.session.as_ref().is_some_and(Session::running) {
+            let id = self.active;
+            confirm(
+                "Close running session?",
+                &format!("Stop {} · {}?", self.label, self.directory.display()),
+                window,
+                cx,
+                move |v, _, cx| {
+                    if v.active == id {
+                        v.drop_active(cx);
+                    }
+                },
+            );
+        } else {
+            self.drop_active(cx);
         }
+    }
+    fn drop_active(&mut self, cx: &mut Context<Self>) {
         self.session = None;
         self.active = 0;
         self.label = "Choose a terminal".into();
         self.composing.clear();
         cx.notify();
     }
-    pub fn may_exit(&self) -> bool {
+    pub fn may_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let mut active: Vec<_> = self
             .tabs
             .iter()
-            .filter(|t| t.session.exit.lock().unwrap().is_none())
+            .filter(|t| t.session.running())
             .map(|t| format!("{} · {}", t.name, t.folder.display()))
             .collect();
-        if self
-            .session
-            .as_ref()
-            .is_some_and(|s| s.exit.lock().unwrap().is_none())
-        {
+        if self.session.as_ref().is_some_and(Session::running) {
             active.push(format!("{} · {}", self.label, self.directory.display()));
         }
-        active.is_empty() || confirm("Exit Phoenix and stop these sessions?", &active.join("\n"))
+        if active.is_empty() {
+            return true;
+        }
+        confirm(
+            "Exit Phoenix and stop these sessions?",
+            &active.join("\n"),
+            window,
+            cx,
+            |_, w, _| w.remove_window(),
+        );
+        false
     }
     pub fn workspace_bar(&self, cx: &Context<Self>) -> Div {
         let mut projects = div()
@@ -155,16 +180,22 @@ impl Phoenix {
             .child(action(
                 "add",
                 "+ Project",
-                cx.listener(|v, _, _, cx| {
-                    if let Some(p) = FileDialog::new()
-                        .set_title("Add a local project")
-                        .pick_folder()
-                    {
-                        if !v.prefs.folders.contains(&p) {
-                            v.prefs.folders.push(p.clone());
+                cx.listener(|_, _, w, cx| {
+                    let picker = AsyncFileDialog::new()
+                        .set_parent(w)
+                        .set_title("Add a local project");
+                    cx.spawn(async move |this, cx| {
+                        if let Some(file) = picker.pick_folder().await {
+                            let p = file.path().to_path_buf();
+                            let _ = this.update(cx, |v, cx| {
+                                if !v.prefs.folders.contains(&p) {
+                                    v.prefs.folders.push(p.clone());
+                                }
+                                v.choose(p, cx);
+                            });
                         }
-                        v.choose(p, cx);
-                    }
+                    })
+                    .detach();
                 }),
             ));
         for (i, p) in self.prefs.folders.iter().enumerate() {
@@ -200,15 +231,20 @@ impl Phoenix {
                 settings = settings.child(action(
                     format!("exe-{i}"),
                     label,
-                    cx.listener(move |v, _, _, cx| {
-                        if let Some(path) = FileDialog::new()
-                            .set_title("Choose a CLI executable")
-                            .pick_file()
-                        {
-                            v.prefs.programs[i] = Some(path);
-                            v.persist();
-                            cx.notify();
-                        }
+                    cx.listener(move |_, _, w, cx| {
+                        let picker = AsyncFileDialog::new()
+                            .set_parent(w)
+                            .set_title("Choose a CLI executable");
+                        cx.spawn(async move |this, cx| {
+                            if let Some(file) = picker.pick_file().await {
+                                let _ = this.update(cx, |v, cx| {
+                                    v.prefs.programs[i] = Some(file.path().to_path_buf());
+                                    v.persist();
+                                    cx.notify();
+                                });
+                            }
+                        })
+                        .detach();
                     }),
                 ));
                 if self.prefs.programs[i].is_some() {
@@ -247,14 +283,17 @@ impl Phoenix {
             tabs = tabs.child(action(
                 format!("tab-{id}"),
                 format!("{marker}{id} {name}{state}"),
-                cx.listener(move |v, _, _, cx| v.switch(id, cx)),
+                cx.listener(move |v, _, w, cx| {
+                    w.focus(&v.focus, cx);
+                    v.switch(id, cx)
+                }),
             ));
         }
         if self.session.is_some() {
             tabs = tabs.child(action(
                 "close-session",
                 "Close session",
-                cx.listener(|v, _, _, cx| v.close_active(cx)),
+                cx.listener(|v, _, w, cx| v.close_active(w, cx)),
             ));
         }
         bar.child(tabs)
