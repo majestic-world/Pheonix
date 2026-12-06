@@ -161,6 +161,106 @@ fn effort_uses_active_model_capabilities_and_reports_the_applied_level() {
     );
 }
 
+fn fast_value(events: &async_channel::Receiver<Event>) -> Option<String> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|e| match e {
+            Event::Options(settings) => Some(settings),
+            _ => None,
+        })
+        .last()
+        .expect("provider settings snapshot")
+        .into_iter()
+        .find(|s| s.key == "fastMode")
+        .map(|s| s.value)
+}
+
+fn fast_action(value: &str) -> Action {
+    Action::Set { key: "fastMode".into(), value: value.into() }
+}
+
+#[test]
+fn fast_is_opt_in_and_checks_the_native_session_flag_after_each_change() {
+    let (mut d, mut io, events) = driver();
+    d.start(&mut io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(success(&init["request_id"], json!({
+        "models":[{"value":"alias","resolvedModel":"native","supportsFastMode":true}],
+        "fast_mode_state":"off","fast_mode_disabled_reason":"sdk_opt_in_required"
+    })), &mut io);
+    let frames = io.test_frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["request"], json!({"subtype":"get_settings"}));
+    d.frame(success(&frames[0]["request_id"], json!({
+        "applied":{"model":"native"},"effective":{"fastMode":true}
+    })), &mut io);
+    assert_eq!(fast_value(&events).as_deref(), Some("off"));
+    for (value, effective) in [("on", true), ("off", false), ("on", false)] {
+        d.action(fast_action(value), &mut io);
+        let change = io.test_frames().pop().unwrap();
+        assert_eq!(change["request"], json!({
+            "subtype":"apply_flag_settings","settings":{"fastMode":value == "on"}
+        }));
+        d.frame(success(&change["request_id"], json!({})), &mut io);
+        let read = io.test_frames().pop().unwrap();
+        d.frame(success(&read["request_id"], json!({"effective":{"fastMode":effective}})), &mut io);
+        assert_eq!(fast_value(&events).as_deref(), Some(if effective { "on" } else { "off" }));
+    }
+    d.action(fast_action("on"), &mut io);
+    let change = io.test_frames().pop().unwrap();
+    d.frame(json!({"type":"control_response","response":{
+        "request_id":change["request_id"],"subtype":"error","error":"rejected"
+    }}), &mut io);
+    assert_eq!(fast_value(&events).as_deref(), Some("off"));
+    assert!(io.test_frames().is_empty());
+}
+
+#[test]
+fn fast_requires_both_model_support_and_an_unblocked_session_report() {
+    let (mut d, mut io, events) = driver();
+    d.options.initialize(json!({"models":[
+        {"value":"eligible","supportsFastMode":true},
+        {"value":"unknown"},{"value":"ineligible","supportsFastMode":false}
+    ]}));
+    for (model, report) in [
+        ("eligible", json!({})),
+        ("unknown", json!({"fast_mode_state":"off"})),
+        ("ineligible", json!({"fast_mode_state":"on"})),
+        ("eligible", json!({"fast_mode_state":"off","fast_mode_disabled_reason":"preference"})),
+        ("eligible", json!({"fast_mode_state":"off","fast_mode_disabled_reason":"future_blocker"})),
+    ] {
+        let mut init = report;
+        init["type"] = json!("system");
+        init["subtype"] = json!("init");
+        init["model"] = json!(model);
+        d.frame(init, &mut io);
+        d.action(fast_action("on"), &mut io);
+        assert!(io.test_frames().is_empty());
+    }
+    assert!(fast_value(&events).is_none());
+
+    d.frame(json!({"type":"system","subtype":"init","model":"eligible","fast_mode_state":"on"}), &mut io);
+    assert_eq!(fast_value(&events).as_deref(), Some("on"));
+    d.frame(json!({"type":"system","subtype":"init","model":"unknown","fast_mode_state":"off",
+        "parent_tool_use_id":"subagent"}), &mut io);
+    d.frame(json!({"type":"result","subtype":"success","fast_mode_state":"cooldown"}), &mut io);
+    assert_eq!(fast_value(&events).as_deref(), Some("on"));
+    d.frame(json!({"type":"result","subtype":"success","fast_mode_state":"off","fast_mode_disabled_reason":"free"}), &mut io);
+    assert!(fast_value(&events).is_none());
+    d.action(fast_action("on"), &mut io);
+    assert!(io.test_frames().is_empty());
+
+    d.frame(json!({"type":"system","subtype":"init","model":"eligible","fast_mode_state":"off"}), &mut io);
+    d.action(fast_action("on"), &mut io);
+    let change = io.test_frames().pop().unwrap();
+    d.frame(json!({"type":"control_response","response":{
+        "request_id":change["request_id"],"subtype":"error",
+        "error":"Unsupported control request subtype: apply_flag_settings"
+    }}), &mut io);
+    assert!(fast_value(&events).is_none());
+    d.action(fast_action("on"), &mut io);
+    assert!(io.test_frames().is_empty());
+}
+
 #[test]
 fn permission_is_scoped_to_the_displayed_request_and_cannot_be_replayed() {
     let (mut d, mut io, events) = driver();

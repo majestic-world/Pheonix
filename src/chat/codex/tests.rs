@@ -369,21 +369,104 @@ fn questions_wait_for_all_answers_before_replying() {
     );
 }
 
+fn set(key: &str, value: &str) -> Action {
+    Action::Set { key: key.into(), value: value.into() }
+}
+
+fn speed_session(d: &mut Driver, io: &mut Wire, version: &str, model: &str, tier: &str, features: Value) {
+    d.start(io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(json!({"id":init["id"],"result":{"userAgent":format!("phoenix_ide/{version} (Windows)")}}), io);
+    let thread = io.test_frames().pop().unwrap();
+    d.frame(json!({"id":thread["id"],"result":{"thread":{"id":"session"},"model":model,"serviceTier":tier}}), io);
+    let requests = io.test_frames();
+    let list = requests.iter().find(|f| f["method"] == "model/list").unwrap();
+    d.frame(json!({"id":list["id"],"result":{"data":[
+        {"model":"first","defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"}],
+         "serviceTiers":[{"id":"priority","name":"Fast"},{"id":"flex","name":"Flex"}],"defaultServiceTier":"priority"},
+        {"model":"second","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"}]},
+        {"model":"legacy","additionalSpeedTiers":["fast"]},
+        {"model":"other","serviceTiers":[{"id":"flex","name":"Flex"},{"id":"ultrafast","name":"Ultra Fast"}],"additionalSpeedTiers":["fast"]}
+    ]}}), io);
+    if let Some(flags) = requests.iter().find(|f| f["method"] == "experimentalFeature/list") {
+        assert_eq!(flags["params"]["threadId"], "session");
+        d.frame(json!({"id":flags["id"],"result":features}), io);
+    }
+}
+
+fn next_turn(d: &mut Driver, io: &mut Wire) -> Value {
+    d.action(Action::Send("test".into()), io);
+    let frame = io.test_frames().pop().unwrap();
+    assert_eq!(frame["method"], "turn/start");
+    assert!(frame["params"].get("serviceTier").is_none(), "never change the saved thread tier");
+    d.frame(json!({"id":frame["id"],"result":{"turn":{"id":"turn"}}}), io);
+    d.frame(json!({"method":"turn/completed","params":{"turn":{"id":"turn","status":"completed"}}}), io);
+    frame["params"].clone()
+}
+
+fn fast_value(d: &Driver) -> Option<String> {
+    d.settings().into_iter().find(|option| option.key == "fastMode").map(|option| option.value)
+}
+
+#[test]
+fn fast_is_opt_in_and_repeats_only_the_turn_local_override() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, _events) = Wire::test();
+    speed_session(&mut d, &mut io, "0.174.0", "first", "", json!({"data":[{"name":"fast_mode","enabled":true}]}));
+    assert_eq!(fast_value(&d).as_deref(), Some("off"));
+    d.action(set("fastMode", "priority"), &mut io);
+    assert!(next_turn(&mut d, &mut io).get("serviceTierForTurn").is_none());
+    d.action(set("fastMode", "on"), &mut io);
+    assert_eq!(fast_value(&d).as_deref(), Some("on"));
+    for _ in 0..2 {
+        let turn = next_turn(&mut d, &mut io);
+        assert_eq!(turn["serviceTierForTurn"], "priority");
+        assert_eq!(turn["effort"], "high");
+    }
+    d.action(set("fastMode", "off"), &mut io);
+    assert_eq!(next_turn(&mut d, &mut io)["serviceTierForTurn"], "default");
+    d.action(set("tier", "flex"), &mut io);
+    assert_eq!(fast_value(&d).as_deref(), Some("off"));
+    assert_eq!(next_turn(&mut d, &mut io)["serviceTierForTurn"], "flex");
+    d.action(set("tier", ""), &mut io);
+    assert!(next_turn(&mut d, &mut io).get("serviceTierForTurn").is_none());
+}
+
+#[test]
+fn fast_requires_a_supported_server_enabled_feature_and_matching_model() {
+    for (version, model, enabled) in [
+        ("0.150.0", "first", true), ("unknown", "first", true), ("0.174.0", "first", false),
+        ("0.174.0", "unlisted-fallback", true), ("0.174.0", "other", true),
+    ] {
+        let mut d = Driver::new(false, Path::new("."));
+        let (mut io, _events) = Wire::test();
+        speed_session(&mut d, &mut io, version, model, "", json!({"data":[{"name":"fast_mode","enabled":enabled}]}));
+        assert_eq!(fast_value(&d), None);
+        d.action(set("fastMode", "on"), &mut io);
+        d.action(set("tier", "priority"), &mut io);
+        assert!(next_turn(&mut d, &mut io).get("serviceTierForTurn").is_none());
+    }
+}
+
+#[test]
+fn inherited_fast_can_be_disabled_without_changing_the_native_default() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, _events) = Wire::test();
+    speed_session(&mut d, &mut io, "0.151.0", "legacy", "priority", json!({"data":[{"name":"fast_mode","enabled":true}]}));
+    assert_eq!(fast_value(&d).as_deref(), Some("on"));
+    assert!(next_turn(&mut d, &mut io).get("serviceTierForTurn").is_none());
+    d.action(set("fastMode", "off"), &mut io);
+    assert_eq!(fast_value(&d).as_deref(), Some("off"));
+    assert_eq!(next_turn(&mut d, &mut io)["serviceTierForTurn"], "default");
+    d.action(set("fastMode", "on"), &mut io);
+    assert_eq!(next_turn(&mut d, &mut io)["serviceTierForTurn"], "priority");
+}
+
 #[test]
 fn model_switch_clears_unavailable_tier_and_uses_supported_reasoning() {
     let mut d = Driver::new(false, Path::new("."));
     let (mut io, _events) = Wire::test();
-    d.thread = "session".into();
-    d.model = "first".into();
-    d.pending.insert(90, "model/list");
-    d.frame(json!({"id":90,"result":{"data":[
-        {"model":"first","defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"serviceTiers":[{"id":"priority","name":"Rápido"}]},
-        {"model":"second","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"}]}
-    ]}}),&mut io);
-    let set = |key: &str, value: &str| Action::Set {
-        key: key.into(),
-        value: value.into(),
-    };
+    speed_session(&mut d, &mut io, "0.174.0", "first", "", json!({"data":[{"name":"fast_mode","enabled":true}]}));
     d.action(set("tier", "priority"), &mut io);
     d.action(set("summary", "detailed"), &mut io);
     d.action(Action::Send("first".into()), &mut io);
@@ -398,6 +481,8 @@ fn model_switch_clears_unavailable_tier_and_uses_supported_reasoning() {
         &mut io,
     );
     d.action(set("model", "second"), &mut io);
+    assert!(fast_value(&d).is_none());
+    d.action(set("fastMode", "on"), &mut io);
     d.action(set("effort", "high"), &mut io);
     assert_eq!(d.effort, "low");
     d.action(set("effort", "medium"), &mut io);

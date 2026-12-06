@@ -110,7 +110,7 @@ function chatHover(win, find, get, marker, pid) {
 }
 
 // Replay a real ACP handshake offline, including a burst, a declined permission and cancellation.
-export async function verifyChat(computer, executable, inspect, {images=false, completions=false}={}) {
+export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false}={}) {
   const root = await mkdtemp(join(tmpdir(), 'Phoenix chat '));
   const profile = join(root, 'profile'), project = join(root, 'workspace');
   const settings = join(profile, 'Phoenix IDE', 'projects.json');
@@ -173,6 +173,11 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     }
     await get('Uso de contexto não informado pelo agente');
     const selectedModel = 'Modelo local: OpenRouter · DeepSeek';
+    if (effortOnly) {
+      await click('Nível de pensamento: Baixo'); await get('Alto');
+      assert.equal(await find('Modo Fast'),undefined,'do not offer Fast on an unsupported model');
+      await win.press('escape');
+    }
     await click('Modelo local: Venice · DeepSeek');
     assert.ok(await win.expect('The open model picker itself visibly shows two distinct DeepSeek choices at the same time: one marked Venice and another marked OpenRouter. Both providers are readable on their respective options, not just in the footer.'));
     if (inspect) await inspect(win, 'model-picker');
@@ -186,10 +191,28 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     await click('Nível de pensamento: Baixo');
     await get('Alto');
     if (inspect) await inspect(win, 'effort-picker');
+    if (effortOnly) assert.ok(await win.expect('The open reasoning picker has a horizontal stepped track with dots and a circular thumb, the current level and DeepSeek model above it, and a visible lightning bolt icon in its upper left corner.'));
     await click('Alto');
     await until(async () => (await frames()).some(f => f.method==='session/set_config_option' && f.params.value==='Alto'),'chosen effort reached provider');
     await get('Nível de pensamento: Alto');
     if (inspect) await inspect(win, 'effort-confirmed');
+    if (effortOnly) {
+      const reopen = async () => {
+        if (!await find('Modo Fast')) await click('Nível de pensamento: Alto');
+        await get('Modo Fast');
+      };
+      for (const enabled of [true,false]) {
+        await reopen(); await click('Modo Fast');
+        await until(async () => (await frames()).some(f => f.method==='session/set_config_option' &&
+          f.params.configId==='fastMode' && f.params.value===enabled && f.params.type==='boolean'), `Fast ${enabled} reached agent`);
+        await get('Nível de pensamento: Alto');
+      }
+      await reopen(); await click('Restaurar automático');
+      await until(async () => (await frames()).some(f => f.method==='session/set_config_option' &&
+        f.params.configId==='thought_level' && f.params.value==='Auto'),'reset reached agent');
+      return {horizontalTrack:true,level:true,reset:true,fastEnabledAndDisabled:true,hiddenWhenUnsupported:true};
+    }
+    if (await find('Restaurar automático')) await win.press('escape');
     await click('Mais opções'); await click('Modo: Leitura'); await click('Plano');
     await until(async () => (await frames()).some(f => f.method==='session/set_config_option' && f.params.value==='Plano'),'advanced option reached provider');
     await click('Fechar opções');

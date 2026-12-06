@@ -15,8 +15,36 @@ struct Model {
     resolved_model: String,
     supports_adaptive_thinking: Option<bool>,
     supports_effort: Option<bool>,
+    supports_fast_mode: Option<bool>,
     #[serde(default)]
     supported_effort_levels: Vec<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FastMode {
+    Off,
+    On,
+    Cooldown,
+}
+
+impl FastMode {
+    fn reported(frame: &Value) -> Option<Self> {
+        // sdk_opt_in_required is the one blocker the flag itself is meant to lift.
+        let reason = &frame["fast_mode_disabled_reason"];
+        match frame["fast_mode_state"].as_str()? {
+            "off" if reason.is_null() || reason == "sdk_opt_in_required" => Some(Self::Off),
+            "on" if reason.is_null() => Some(Self::On),
+            "cooldown" if reason.is_null() => Some(Self::Cooldown),
+            _ => None,
+        }
+    }
+
+    fn value(self) -> &'static str {
+        match self {
+            Self::Off => "off",
+            Self::On | Self::Cooldown => "on",
+        }
+    }
 }
 
 #[derive(Default)]
@@ -25,6 +53,7 @@ pub(super) struct Options {
     styles: Vec<String>,
     model: String,
     effort: String,
+    fast: Option<FastMode>,
     style: String,
     mode: String,
     budget: String,
@@ -57,6 +86,7 @@ impl Options {
                 .collect();
         }
         self.style = string(&data, "output_style").into();
+        self.fast = FastMode::reported(&data);
         self.mode = data["current_permission_mode"]
             .as_str()
             .unwrap_or("default")
@@ -92,7 +122,7 @@ impl Options {
         true
     }
 
-    pub(super) fn readback(&mut self, data: &Value) {
+    pub(super) fn readback(&mut self, data: &Value, check_fast: bool) {
         let applied = &data["applied"];
         self.apply_model(
             applied["model"]
@@ -101,6 +131,16 @@ impl Options {
         );
         update(&mut self.effort, applied.get("effort"));
         update(&mut self.style, data["effective"].get("outputStyle"));
+        // Merged settings alone are NOT proof of Fast support or even activation.
+        // After a successful explicit change, check the flag for a policy override.
+        if check_fast && self.fast.is_some() {
+            self.fast = match data["effective"]["fastMode"].as_bool() {
+                Some(true) if self.fast == Some(FastMode::Cooldown) => self.fast,
+                Some(true) => Some(FastMode::On),
+                Some(false) => Some(FastMode::Off),
+                None => None,
+            };
+        }
     }
 
     pub(super) fn observe(&mut self, frame: &Value) -> bool {
@@ -110,10 +150,25 @@ impl Options {
                     | update(&mut self.mode, frame.get("permissionMode"))
                     | update(&mut self.effort, frame.get("effort"))
                     | update(&mut self.style, frame.get("output_style"))
+                    | self.observe_fast(frame)
             }
             "status" => update(&mut self.mode, frame.get("permissionMode")),
             _ => false,
         }
+    }
+
+    pub(super) fn observe_fast(&mut self, frame: &Value) -> bool {
+        let fast = FastMode::reported(frame);
+        let changed = self.fast != fast;
+        self.fast = fast;
+        changed
+    }
+
+    fn fast_mode(&self) -> Option<FastMode> {
+        self.fast.filter(|_| {
+            self.model_row()
+                .is_some_and(|m| m.supports_fast_mode == Some(true))
+        })
     }
 
     fn levels(&self) -> &[String] {
@@ -135,6 +190,9 @@ impl Options {
             }
             "effort" if self.levels().iter().any(|s| s == value) => {
                 Some(json!({"subtype":"apply_flag_settings","settings":{"effortLevel":value}}))
+            }
+            "fastMode" if self.fast_mode().is_some() && matches!(value, "off" | "on") => {
+                Some(json!({"subtype":"apply_flag_settings","settings":{"fastMode":value == "on"}}))
             }
             "style" if self.styles.iter().any(|s| s == value) => {
                 Some(json!({"subtype":"apply_flag_settings","settings":{"outputStyle":value}}))
@@ -161,6 +219,9 @@ impl Options {
                 self.effort.clear();
             }
             "effort" => self.effort = value,
+            "fastMode" if self.fast.is_some() => {
+                self.fast = Some(if value == "on" { FastMode::On } else { FastMode::Off });
+            }
             "style" => self.style = value,
             "permission" => {
                 self.mode = response["mode"]
@@ -174,16 +235,17 @@ impl Options {
     }
 
     pub(super) fn unsupported(&mut self, key: &str) {
-        if matches!(key, "style" | "effort") {
-            self.unsupported_keys.insert("style".into());
-            self.unsupported_keys.insert("effort".into());
+        if matches!(key, "fastMode" | "style" | "effort") {
+            // All three use the same unsupported control request subtype.
+            self.unsupported_keys
+                .extend(["fastMode", "style", "effort"].map(str::to_owned));
         } else {
             self.unsupported_keys.insert(key.into());
         }
     }
 
     pub(super) fn publish(&mut self, io: &mut Wire) {
-        let mut all = Vec::with_capacity(5);
+        let mut all = Vec::with_capacity(6);
         let mut unavailable = Vec::new();
         let mut add = |key: &str, label: &str, value: &str, choices: Vec<Choice>| {
             if self.unsupported_keys.contains(key) {
@@ -223,6 +285,15 @@ impl Options {
                 levels.iter().map(|s| choice(s, s)).collect(),
             );
         }
+        let fast = self.fast_mode();
+        if let Some(fast) = fast {
+            add(
+                "fastMode",
+                "Modo rápido",
+                fast.value(),
+                vec![choice("off", "Desativado"), choice("on", "Ativado")],
+            );
+        }
         if !self.styles.is_empty() || self.unsupported_keys.contains("style") {
             add(
                 "style",
@@ -246,6 +317,9 @@ impl Options {
             "Limite de raciocínio solicitado (tokens; 0 desativa; default restaura)"
         };
         add("thinking", budget_label, &self.budget, Vec::new());
+        if fast == Some(FastMode::Cooldown) {
+            unavailable.push("Modo rápido em pausa por limite de uso. O Claude usa a velocidade padrão até o fim da pausa.".into());
+        }
         if levels.is_empty() && !self.unsupported_keys.contains("effort") {
             unavailable.push(
                 "Esforço indisponível: o Claude Code não anunciou níveis para o modelo atual."

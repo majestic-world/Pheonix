@@ -68,6 +68,7 @@ pub struct ChatView {
     cancelling: bool,
     options: Options,
     model_picker: Option<ModelPicker>,
+    effort_picker: effort::Picker,
     options_open: bool,
     editing: Option<(String, Entity<InputState>)>,
     questions: VecDeque<Question>,
@@ -159,6 +160,7 @@ impl ChatView {
             cancelling: false,
             options: Options::default(),
             model_picker: None,
+            effort_picker: effort::Picker::new(cx),
             options_open: false,
             editing: None,
             questions: VecDeque::new(),
@@ -181,6 +183,7 @@ impl ChatView {
             return;
         }
         self.live = false;
+        self.effort_picker.close();
         self.finish_work();
         self.busy = false;
         self.options_open = false;
@@ -290,15 +293,19 @@ impl ChatView {
                         self.editing = None;
                     }
                     let next = Options::new(options);
-                    if self.options.model_id().is_some()
-                        && self.options.model_id() != next.model_id()
-                    {
+                    let model_changed = self.options.model_id() != next.model_id();
+                    self.effort_picker.replace_options(
+                        model_changed
+                            || (next.levels().is_none() && next.speed().is_none()),
+                    );
+                    if model_changed && self.options.model_id().is_some() {
                         self.context_meter = ContextMeter::default();
                     }
                     self.options = next;
                     self.model_picker = self.new_model_picker(w, cx);
                 }
                 Event::Ask { id, title, choices } => {
+                    self.effort_picker.close();
                     self.timeline.finish_thought();
                     self.ask_serial += 1;
                     let input = choices
@@ -388,6 +395,7 @@ impl ChatView {
     }
 
     fn start_work(&mut self, cx: &mut Context<Self>) {
+        self.effort_picker.close();
         let start = Instant::now();
         self.timeline.start_work();
         let tick = cx.spawn(async move |view, cx| {

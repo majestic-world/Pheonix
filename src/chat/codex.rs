@@ -6,6 +6,7 @@ use std::path::Path;
 mod output;
 mod requests;
 mod skills;
+mod speed;
 use requests::Prompt;
 #[cfg(test)]
 mod tests;
@@ -29,6 +30,8 @@ pub(super) struct Driver {
     effort: String,
     summary: String,
     tier: String,
+    turn_tiers_supported: bool,
+    fast_enabled: bool,
     output_schema: Option<Value>,
     mode: String,
     approval: String,
@@ -97,6 +100,8 @@ impl Driver {
             effort: String::new(),
             summary: String::new(),
             tier: String::new(),
+            turn_tiers_supported: false,
+            fast_enabled: false,
             output_schema: None,
             mode: String::new(),
             approval: String::new(),
@@ -116,7 +121,7 @@ impl Driver {
         io.send(frame);
     }
     fn settings(&self) -> Vec<Setting> {
-        let selected = self.models.iter().find(|m| s(m, "model") == self.model);
+        let selected = self.selected_model();
         let mut models: Vec<_> = self
             .models
             .iter()
@@ -169,26 +174,7 @@ impl Driver {
             summaries,
         ));
         if let Some(model) = selected {
-            let mut tiers = vec![choice("", "Conforme a configuração")];
-            for t in rows(&model["serviceTiers"]) {
-                if !s(t, "id").is_empty() {
-                    tiers.push(choice(s(t, "id"), s(t, "name")));
-                }
-            }
-            for id in rows(&model["additionalSpeedTiers"])
-                .iter()
-                .filter_map(Value::as_str)
-            {
-                if !tiers.iter().any(|t| t.id == id) {
-                    tiers.push(choice(id, id));
-                }
-            }
-            if tiers.len() > 1 {
-                if !tiers.iter().any(|c| c.id == "default") {
-                    tiers.push(choice("default", "Velocidade padrão"));
-                }
-                opts.push(setting("tier", "Nível de serviço", &self.tier, tiers));
-            }
+            self.speed_settings(model, &mut opts);
         }
         if !self.modes.is_empty() {
             opts.push(setting(
@@ -371,18 +357,17 @@ impl super::Protocol for Driver {
                     return;
                 }
                 match key.as_str() {
+                    "model" if self.model == value => return,
                     "model" => {
                         self.model = value;
                         self.tier.clear();
-                        self.effort = self
-                            .models
-                            .iter()
-                            .find(|m| s(m, "model") == self.model)
+                        self.effort = self.selected_model()
                             .map(|m| s(m, "defaultReasoningEffort"))
                             .unwrap_or_default()
                             .into();
                     }
                     "tier" => self.tier = value,
+                    "fastMode" => self.set_fast_mode(value == "on"),
                     "summary" => self.summary = value,
                     "schema" if value.trim().is_empty() => self.output_schema = None,
                     "schema" => {
@@ -428,6 +413,11 @@ impl super::Protocol for Driver {
             self.received_skills(&v["result"], io);
             return;
         }
+        if method == "experimentalFeature/list" {
+            // Optional discovery: absent or rejected means no Fast control.
+            self.received_features(&v["result"], io);
+            return;
+        }
         if let Some(error) = v.get("error") {
             let message = format!("{method}: {}", s(error, "message"));
             if matches!(method, "initialize" | "thread/start") {
@@ -445,6 +435,7 @@ impl super::Protocol for Driver {
         let r = &v["result"];
         match method {
             "initialize" => {
+                self.turn_tiers_supported = speed::supports_turn_tier(s(r, "userAgent"));
                 io.send(json!({"method":"initialized"}));
                 let mut params = json!({"cwd":self.cwd,"approvalsReviewer":"user"});
                 if self.full_access {
@@ -467,12 +458,15 @@ impl super::Protocol for Driver {
                 }
                 self.model = s(r, "model").into();
                 self.effort = s(r, "reasoningEffort").into();
-                self.defaults = json!({"approval":r["approvalPolicy"],"sandbox":r["sandbox"],"profile":r["activePermissionProfile"]["id"],"provider":r["modelProvider"]});
+                self.defaults = json!({"approval":r["approvalPolicy"],"sandbox":r["sandbox"],"profile":r["activePermissionProfile"]["id"],"provider":r["modelProvider"],"tier":r["serviceTier"]});
                 let mut params = json!({});
                 if let Some(provider) = r["modelProvider"].as_str() {
                     params["modelProvider"] = json!(provider);
                 }
                 self.rpc("model/list", params, io);
+                if self.turn_tiers_supported {
+                    self.rpc("experimentalFeature/list", json!({"threadId":self.thread}), io);
+                }
                 self.rpc("collaborationMode/list", json!({}), io);
                 self.list_skills(false, io);
                 io.emit(Event::Options(self.settings()));

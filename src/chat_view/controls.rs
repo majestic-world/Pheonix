@@ -34,12 +34,14 @@ pub(super) struct Options {
     items: Rc<[(Setting, SharedString)]>,
     model: Option<usize>,
     reasoning: Option<usize>,
+    fast: Option<(usize, effort::Fast)>,
 }
 
 impl Options {
     pub(super) fn new(settings: Vec<Setting>) -> Self {
         let mut model = None;
         let mut reasoning = None;
+        let mut fast = None;
         let items = settings
             .into_iter()
             .enumerate()
@@ -75,7 +77,14 @@ impl Options {
                     && !s.choices.is_empty())
                 {
                     reasoning = Some(index);
+                } else if let Some(speed) = effort::Fast::from_setting(&s) {
+                    fast = Some((index, speed));
                 }
+                let selected = if reasoning == Some(index) && !s.choices.is_empty() {
+                    effort::level_label(&s.value, selected)
+                } else {
+                    selected
+                };
                 let label = SharedString::from(
                     if selected.is_empty() {
                         "Não definido"
@@ -91,6 +100,7 @@ impl Options {
             items,
             model,
             reasoning,
+            fast,
         }
     }
 
@@ -98,17 +108,29 @@ impl Options {
         self.model.map(|i| self.items[i].0.value.as_str())
     }
 
+    pub(super) fn levels(&self) -> Option<&(Setting, SharedString)> {
+        self.reasoning
+            .map(|i| &self.items[i])
+            .filter(|(setting, _)| !setting.choices.is_empty())
+    }
+
+    pub(super) fn speed(&self) -> Option<(&Setting, effort::Fast)> {
+        self.fast.map(|(i, speed)| (&self.items[i].0, speed))
+    }
+
     pub(super) fn has_advanced(&self) -> bool {
-        self.items.len() > usize::from(self.model.is_some()) + usize::from(self.reasoning.is_some())
+        self.items.len() > usize::from(self.model.is_some())
+            + usize::from(self.reasoning.is_some())
+            + usize::from(self.fast.is_some())
     }
 }
 
 impl ChatView {
-    fn configurable(&self) -> bool {
+    pub(super) fn configurable(&self) -> bool {
         self.live && self.ready && !self.busy && self.questions.is_empty()
     }
 
-    fn set(&mut self, key: &str, value: String, cx: &mut Context<Self>) {
+    pub(super) fn set(&mut self, key: &str, value: String, cx: &mut Context<Self>) {
         if !self.configurable() {
             return;
         }
@@ -285,7 +307,9 @@ impl ChatView {
 
     pub(super) fn profile_controls(&self, scale: f32, cx: &Context<Self>) -> Div {
         let opts = &self.options;
-        let width = if opts.reasoning.is_some() { 285. } else { 330. };
+        let panel = opts.levels().is_some() || opts.fast.is_some();
+        let freeform = opts.reasoning.filter(|_| opts.levels().is_none());
+        let width = if panel || freeform.is_some() { 285. } else { 330. };
         div()
             .flex()
             .min_w_0()
@@ -304,7 +328,7 @@ impl ChatView {
             .when(opts.model.is_none(), |d| {
                 d.child(div().truncate().text_size(px(13.)).child(self.tool))
             })
-            .when_some(opts.reasoning, |d, i| {
+            .when(panel || freeform.is_some(), |d| {
                 d.child(
                     div()
                         .w(px(1.))
@@ -313,8 +337,14 @@ impl ChatView {
                         .flex_none()
                         .bg(rgb(LINE)),
                 )
-                .child(self.setting_control(i, 115., cx))
             })
+            .when_some(freeform, |d, i| d.child(self.setting_control(i, 115., cx)))
+            .when(panel, |d| d.child(self.effort_control(cx)))
+    }
+
+    pub(super) fn model_title(&self) -> Option<&SharedString> {
+        self.model_picker.as_ref().map(|p| &p.confirmed_title)
+            .or_else(|| self.options.model.map(|i| &self.options.items[i].1))
     }
 
     fn setting_control(&self, index: usize, width: f32, cx: &Context<Self>) -> AnyElement {
@@ -410,32 +440,19 @@ impl ChatView {
         } else {
             let options = self.options.items.clone();
             let view = cx.weak_entity();
-            let reasoning = self.options.reasoning == Some(index);
             Button::new(("chat-setting", index))
                 .small()
                 .ghost()
                 .min_w_0()
                 .max_w(px(width))
-                .when(reasoning, |button| {
-                    button
-                        .rounded(px(8.))
-                        .border_1()
-                        .border_color(rgb(SELECTED))
-                        .icon(Icon::empty().path("icons/brain.svg"))
-                })
                 .label(label.clone())
                 .dropdown_caret(true)
                 .accessibility_label(format!("{}: {label}", setting.label))
                 .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                     let (s, _) = &options[index];
                     let mut menu = menu
-                        .label(if reasoning {
-                            "Nível de pensamento".into()
-                        } else {
-                            s.label.clone()
-                        })
-                        .min_w(px(if reasoning { 292. } else { 180. }))
-                        .when(reasoning, |menu| menu.check_side(Side::Right).separator())
+                        .label(s.label.clone())
+                        .min_w(px(180.))
                         .max_h(px(310.))
                         .scrollable(true);
                     for c in &s.choices {
@@ -445,11 +462,7 @@ impl ChatView {
                         } else {
                             &c.label
                         };
-                        let entry = if reasoning {
-                            effort::option(&c.id, label, c.id == s.value)
-                        } else {
-                            PopupMenuItem::new(label.clone()).checked(c.id == s.value)
-                        };
+                        let entry = PopupMenuItem::new(label.clone()).checked(c.id == s.value);
                         menu = menu.item(entry.on_click(move |_, _, cx| {
                             let _ = view.update(cx, |v, cx| v.set(&key, value.clone(), cx));
                         }));
@@ -471,7 +484,9 @@ impl ChatView {
         let mut fields = div().flex().flex_col().gap(px(5.)).w_full().max_w(px(830.))
             .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(heading));
         for (index, (setting, _)) in self.options.items.iter().enumerate() {
-            if self.options.model == Some(index) || self.options.reasoning == Some(index) {
+            if self.options.model == Some(index) || self.options.reasoning == Some(index)
+                || self.options.fast.is_some_and(|(i, _)| i == index)
+            {
                 continue;
             }
             let control = self.setting_control(index, 260., cx);

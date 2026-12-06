@@ -16,7 +16,9 @@ const model = {
     {value:'atlas', name:'Atlas'},
   ],
 };
-const options = [model, option('thought_level', 'Nível de pensamento', 'Baixo', ['Baixo','Médio','Alto']), option('mode','Modo','Leitura',['Leitura','Plano'])];
+const options = [model, option('thought_level', 'Nível de pensamento', 'Baixo', ['Auto','Baixo','Médio','Alto']), option('mode','Modo','Leitura',['Leitura','Plano'])];
+const speed = {id:'fastMode', name:'Fast mode', type:'boolean', currentValue:false};
+const configSnapshot = () => model.currentValue.startsWith('openrouter/') ? [...options,speed] : options;
 const update = (value) => emit({method:'session/update',params:{sessionId, update:value}});
 // The peer cannot advance until the native window has displayed this intermediate state.
 async function displayed(stage) {
@@ -35,15 +37,19 @@ for await (const line of createInterface({input:process.stdin})) {
   switch (method) {
     case 'initialize': reply({ protocolVersion:1, agentCapabilities:{promptCapabilities:{image:true}}, authMethods:[] }); break;
     case 'session/new':
-      reply({sessionId, configOptions:options});
+      reply({sessionId, configOptions:configSnapshot()});
       update({sessionUpdate:'available_commands_update', availableCommands:[
         {name:'skill:revisar',description:'Revisar alterações do projeto'},
       ]});
       break;
     case 'session/set_config_option': {
-      const config = options.find(o => o.id === params.configId);
+      const config = configSnapshot().find(o => o.id === params.configId);
+      if (!config || (config === speed && typeof params.value !== 'boolean')) {
+        emit({id,error:{code:-32602,message:'Unsupported option or value'}});
+        break;
+      }
       config.currentValue = params.value;
-      reply({configOptions:options});
+      reply({configOptions:configSnapshot()});
       break;
     }
     case 'session/prompt': {

@@ -37,7 +37,7 @@ pub(super) struct Driver {
 
 enum Request {
     Init,
-    Settings,
+    Settings { check_fast: bool },
     Interrupt,
     Change { key: String, value: String },
 }
@@ -70,7 +70,7 @@ impl Driver {
                     io.emit(Event::Busy(false));
                     io.emit(Event::Closed(format!("Claude não inicializou: {error}")));
                 }
-                Request::Settings => {
+                Request::Settings { .. } => {
                     self.readback = false;
                     self.options.publish(io);
                 }
@@ -113,12 +113,16 @@ impl Driver {
                 self.options.initialize(data);
                 self.ready = true;
                 self.readback = true;
-                self.request(Request::Settings, json!({"subtype":"get_settings"}), io);
+                self.request(
+                    Request::Settings { check_fast: false },
+                    json!({"subtype":"get_settings"}),
+                    io,
+                );
                 io.emit(Event::ImageSupport(true));
                 io.emit(Event::Ready);
             }
-            Request::Settings => {
-                self.options.readback(&data);
+            Request::Settings { check_fast } => {
+                self.options.readback(&data, check_fast);
                 self.options.publish(io);
             }
             Request::Change { key, value } => {
@@ -126,9 +130,14 @@ impl Driver {
                     self.context.configured(data["model"].as_str().unwrap_or(&value));
                 }
                 self.options.confirm(&key, value, &data);
-                if self.readback && matches!(key.as_str(), "model" | "effort" | "style") {
+                if self.readback && matches!(key.as_str(), "model" | "effort" | "style" | "fastMode")
+                {
                     // A managed policy or model downgrade can change the applied setting.
-                    self.request(Request::Settings, json!({"subtype":"get_settings"}), io);
+                    self.request(
+                        Request::Settings { check_fast: key == "fastMode" },
+                        json!({"subtype":"get_settings"}),
+                        io,
+                    );
                 } else {
                     self.options.publish(io);
                 }
@@ -200,7 +209,7 @@ impl Protocol for Driver {
                     }
                 }
                 self.context.observe(&frame, io);
-                if self.options.observe(&frame) {
+                if frame["parent_tool_use_id"].is_null() && self.options.observe(&frame) {
                     self.options.publish(io);
                 }
                 self.output.system(&frame, io);
@@ -239,6 +248,9 @@ impl Protocol for Driver {
                     && !self.results.insert(uuid.to_owned())
                 {
                     return;
+                }
+                if self.options.observe_fast(&frame) {
+                    self.options.publish(io);
                 }
                 if let Some(key) = self.output.result(&mut frame, io)
                     && self.busy && !self.cancelling
