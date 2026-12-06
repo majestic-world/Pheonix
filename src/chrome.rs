@@ -1,5 +1,5 @@
 use crate::{
-    Phoenix, TOOLS,
+    InspectorMode, Phoenix, TOOLS,
     explorer::Explorer,
     review::Review,
     tabs::{Closing, Content, Tab},
@@ -379,7 +379,8 @@ impl Phoenix {
             self.review = None;
             self.explorer = None;
         }
-        let git_visible = inspect && self.git_tab;
+        let show_files = inspect && self.inspector_mode != InspectorMode::Git;
+        let show_git = inspect && self.inspector_mode != InspectorMode::Files;
         let diff = self.active_diff().cloned();
         // The file tree colors files by Git status, so it observes the repository too.
         let git_observed = inspect || (diff.is_some() && !self.launcher_open);
@@ -390,7 +391,7 @@ impl Phoenix {
         if let Some(review) = &self.review {
             review.update(cx, |r, cx| r.set_visible(git_observed, cx));
         }
-        if inspect && !self.git_tab && self.explorer.is_none() {
+        if show_files && self.explorer.is_none() {
             let owner = cx.weak_entity();
             let explorer = cx.new(|cx| Explorer::new(self.directory.clone(), owner, w, cx));
             if let Some(repo) = self.review.as_ref().and_then(|r| r.read(cx).repo.clone()) {
@@ -633,16 +634,19 @@ impl Phoenix {
                 .border_1()
                 .border_color(rgb(LINE))
                 .bg(rgb(FRAME));
-            for (git, label, glyph) in [
-                (false, "Arquivos", "icons/folder-tree.svg"),
-                (true, "Git", "icons/git-branch.svg"),
+            for (mode, label, glyph) in [
+                (InspectorMode::Files, "Arquivos", "icons/folder-tree.svg"),
+                (InspectorMode::Git, "Git", "icons/git-branch.svg"),
+                (InspectorMode::Split, "Dividido", "icons/rows-2.svg"),
             ] {
-                let on = git == self.git_tab;
+                let on = mode == self.inspector_mode;
                 segments = segments.child(
                     div()
                         .id(label)
                         .role(Role::Button)
                         .aria_label(label)
+                        .tab_index(0)
+                        .focus_visible(|d| d.bg(rgb(FOCUS)))
                         .cursor_pointer()
                         .flex()
                         .gap(px(6.))
@@ -654,7 +658,7 @@ impl Phoenix {
                         .when(on, |d| d.bg(rgb(SELECTED)))
                         .when(!on, |d| d.hover(|d| d.bg(rgb(RAISED)).text_color(rgb(TEXT))))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.git_tab = git;
+                            v.inspector_mode = mode;
                             cx.notify()
                         }))
                         .child(icon(glyph, if on { ACCENT } else { MUTED }, 14.))
@@ -670,6 +674,7 @@ impl Phoenix {
                 .border_b_1()
                 .border_color(rgb(LINE))
                 .child(segments);
+            let section = || div().flex().flex_col().flex_1().min_h_0().overflow_hidden();
             let pane = div()
                 .flex()
                 .flex_col()
@@ -682,20 +687,15 @@ impl Phoenix {
                 .border_color(rgb(LINE))
                 .overflow_hidden()
                 .child(bar)
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .when(git_visible, |d| {
-                            d.child(self.review.as_ref().unwrap().clone())
-                        })
-                        .when(!git_visible, |d| {
-                            d.child(self.explorer.as_ref().unwrap().clone())
-                        }),
-                );
+                .when(show_files, |d| {
+                    d.child(section().child(self.explorer.as_ref().unwrap().clone()))
+                })
+                .when(self.inspector_mode == InspectorMode::Split, |d| {
+                    d.child(div().h(px(1.)).flex_none().bg(rgb(LINE)))
+                })
+                .when(show_git, |d| {
+                    d.child(section().child(self.review.as_ref().unwrap().clone()))
+                });
             layout = layout.child(pane);
         }
         let frame = div()

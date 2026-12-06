@@ -40,6 +40,14 @@ const TOOLS: [(&str, &str); 4] = [
     ("Claude Code", "claude"),
     ("Oh My Pi", "omp"),
 ];
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InspectorMode {
+    Files,
+    Git,
+    Split,
+}
+
 struct Phoenix {
     focus: FocusHandle,
     directory: PathBuf,
@@ -63,7 +71,7 @@ struct Phoenix {
     review: Option<Entity<review::Review>>,
     explorer: Option<Entity<explorer::Explorer>>,
     context_folder: Option<PathBuf>,
-    git_tab: bool,
+    inspector_mode: InspectorMode,
     show_nav: Option<bool>,
     show_inspector: Option<bool>,
     /// Projects whose worktrees are hidden in the rail; the rest show them.
@@ -350,7 +358,7 @@ fn main() {
                         review: None,
                         explorer: None,
                         context_folder: None,
-                        git_tab: false,
+                        inspector_mode: InspectorMode::Files,
                         show_nav: None,
                         show_inspector: None,
                         collapsed_projects: HashSet::new(),
