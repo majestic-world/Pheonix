@@ -2,7 +2,6 @@ use super::{ChatView, mention_files::ProjectFiles};
 use crate::{chat::ChatCommand, theme::{ACCENT, FAINT, GIT_MODIFIED, GIT_RENAMED, LINE, MUTED, SELECTED, TEXT}};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    Icon,
     input::{Enter, Escape, IndentInline, InlineToken, InlineTokenContext, InlineTokenSpan, InputToken, MoveDown, MoveUp, Rope},
     tooltip::Tooltip,
 };
@@ -87,15 +86,13 @@ fn mention(path: &str) -> String {
 
 pub(super) fn draft_token(context: &InlineTokenContext, _: &mut Window, _: &mut App) -> InputToken {
     let token = InputToken::new(context);
-    let (glyph, tint) = match context.token().id().as_bytes().first() {
-        Some(b'@') => ("icons/file-text.svg", GIT_RENAMED),
-        Some(b'/' | b'$') => ("icons/sparkles.svg", GIT_MODIFIED),
+    let tint = match context.token().id().as_bytes().first() {
+        Some(b'@') => GIT_RENAMED,
+        Some(b'/' | b'$') => GIT_MODIFIED,
         _ => return token, // Image attachments retain their native appearance.
     };
-    token.icon(Icon::empty().path(glyph))
-        .text_color(rgb(tint))
-        .font_weight(FontWeight::MEDIUM)
-        .when(!context.is_selected(), |t| t.bg(rgb(tint).opacity(0.09)).border_color(rgb(tint).opacity(0.24)))
+    token.text_color(rgb(tint)).font_weight(FontWeight::MEDIUM).px_0().border_0()
+        .when(!context.is_selected(), |t| t.bg(transparent_black()))
 }
 
 pub(super) struct Completion {
@@ -257,10 +254,18 @@ impl ChatView {
         let Some(t) = &self.completion.target else { return; };
         let Some(entry) = self.completion.rows.get(ix) else { return; };
         let (literal, label) = match t.source {
-            Source::Files => (SharedString::from(mention(&entry.value)), entry.title.clone()),
+            Source::Files => {
+                let literal = SharedString::from(mention(&entry.value));
+                let label = if literal.starts_with("@\"") {
+                    format!("@{}", entry.title).into()
+                } else {
+                    literal.clone()
+                };
+                (literal, label)
+            }
             Source::Commands => {
-                let label = entry.value.strip_prefix("/skill:").filter(|s| !s.is_empty())
-                    .map_or_else(|| entry.value.clone(), |name| name.to_owned().into());
+                let label = entry.title.strip_prefix("/skill:").filter(|s| !s.is_empty())
+                    .map_or_else(|| entry.title.clone(), |name| format!("/{name}").into());
                 let literal = if t.range.start != 0 && self.session.agent == crate::chat::Agent::Omp
                     && let Some(name) = entry.value.strip_prefix("/skill:")
                 {

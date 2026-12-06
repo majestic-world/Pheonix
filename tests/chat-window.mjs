@@ -165,7 +165,7 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
       await until(async()=>!(await find('docs/guia rápido.md')), 'mention picker dismissed');
       await win.type(' '); await win.press('backspace');
       await get('docs/guia rápido.md'); await win.press('enter');
-      assert.ok(await win.expect('In the chat input itself, the chosen skill revisar appears in a warm gold inline chip and the file docs/guia rápido.md in a separate blue inline chip. The word confira between them is plain text.'));
+      assert.ok(await win.expect('In the chat input the gold skill reads "/revisar" with its slash, and the blue file reads "@docs/guia rápido.md" with its at-sign. Both are slightly heavier than the plain word confira, without a badge background, border or icon.'));
       assert.equal((await prompts()).length,0,'selecting a file must not send a turn');
       await win.type('agora'); await win.press('enter');
       const sent = await until(async ()=>(await prompts())[0], 'completed prompt reached agent');
