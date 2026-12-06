@@ -1,4 +1,5 @@
 //! Claude Code's bidirectional `--input-format stream-json` protocol, not one `-p` per prompt.
+mod context;
 mod options;
 mod output;
 mod prompts;
@@ -13,6 +14,7 @@ use std::{
 use serde_json::{Value, json};
 
 use super::{Action, Agent, Choice, Event, Kind, Protocol, Setting, Wire};
+use context::Context;
 use options::Options;
 use output::Output;
 use prompts::Prompts;
@@ -24,6 +26,7 @@ pub(super) struct Driver {
     options: Options,
     prompts: Prompts,
     output: Output,
+    context: Context,
     ready: bool,
     busy: bool,
     cancelling: bool,
@@ -113,6 +116,9 @@ impl Driver {
                 self.options.publish(io);
             }
             Request::Change { key, value } => {
+                if key == "model" {
+                    self.context.configured(data["model"].as_str().unwrap_or(&value));
+                }
                 self.options.confirm(&key, value, &data);
                 if self.readback && matches!(key.as_str(), "model" | "effort" | "style") {
                     // A managed policy or model downgrade can change the applied setting.
@@ -199,6 +205,7 @@ impl Protocol for Driver {
             "control_cancel_request" => self.prompts.withdraw(string(&frame, "request_id"), io),
             "control_response" => self.response(frame["response"].take(), io),
             "system" => {
+                self.context.observe(&frame, io);
                 if self.options.observe(&frame) {
                     self.options.publish(io);
                 }
@@ -214,6 +221,7 @@ impl Protocol for Driver {
                     self.busy = true;
                     io.emit(Event::Busy(true));
                 }
+                self.context.observe(&frame, io);
                 self.output.message(frame, io);
             }
             "tool_progress" => {
@@ -243,6 +251,7 @@ impl Protocol for Driver {
                 {
                     io.emit(Event::FinalAnswer(key));
                 }
+                self.context.observe(&frame, io);
                 self.output.usage(&frame, io);
                 self.busy = false;
                 self.cancelling = false;

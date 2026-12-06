@@ -521,9 +521,13 @@ impl Driver {
         }
         let id = s(p, "itemId");
         match method {
-            "thread/tokenUsage/updated" => {
+            "thread/tokenUsage/updated"
+                if !self.thread.is_empty() && p["threadId"].as_str() == Some(self.thread.as_str()) =>
+            {
                 let tokens = &p["tokenUsage"];
                 let last = &tokens["last"];
+                let used = last["totalTokens"].as_u64();
+                let total = tokens["modelContextWindow"].as_u64();
                 let mut summary = String::new();
                 for (key, label) in [
                     ("inputTokens", "entrada"),
@@ -539,11 +543,7 @@ impl Driver {
                     "total da conversa",
                     tokens["total"]["totalTokens"].as_u64(),
                 );
-                usage::metric(
-                    &mut summary,
-                    "janela de contexto",
-                    tokens["modelContextWindow"].as_u64(),
-                );
+                usage::metric(&mut summary, "janela de contexto", total);
                 if !summary.is_empty() {
                     text(
                         io,
@@ -552,6 +552,9 @@ impl Driver {
                         summary,
                         false,
                     );
+                }
+                if used.is_some() || total.is_some() {
+                    io.emit(Event::ContextUsage { used, total });
                 }
             }
             "model/rerouted" => text(

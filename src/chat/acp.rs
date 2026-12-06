@@ -57,6 +57,10 @@ pub(super) struct Driver {
     permissions: HashMap<String, Permission>,
 }
 
+fn context_usage(update: &Value) -> (Option<u64>, Option<u64>) {
+    (update["used"].as_u64(), update["size"].as_u64())
+}
+
 impl Driver {
     pub(super) fn new(agent: Agent, cwd: &Path) -> Self {
         Self {
@@ -427,10 +431,15 @@ impl Driver {
                 Some("config_option_update" | "current_mode_update" | "usage_update")
             ) && self.pending.values().any(|p| matches!(p, Request::Open))
             {
-                // A new session has no history to replay; only the latest bootstrap
-                // snapshot for each supported state matters before we know its ID.
-                self.opening_updates
-                    .retain(|p| &p["update"]["sessionUpdate"] != tag);
+                // Keep the latest bootstrap state for each candidate session. A
+                // cost-only update changes the transcript, not the context snapshot.
+                let cost_only = tag == "usage_update"
+                    && context_usage(&params["update"]) == (None, None);
+                self.opening_updates.retain(|p| {
+                    p["sessionId"] != params["sessionId"]
+                        || &p["update"]["sessionUpdate"] != tag
+                        || (cost_only && context_usage(&p["update"]) != (None, None))
+                });
                 self.opening_updates.push(params);
             }
             return;
@@ -515,7 +524,8 @@ impl Driver {
                 });
             }
             Some("usage_update") => {
-                let mut text = usage::context(v["used"].as_u64(), v["size"].as_u64());
+                let (used, total) = context_usage(v);
+                let mut text = usage::context(used, total);
                 usage::cost(
                     &mut text,
                     v["cost"]["amount"].as_f64(),
@@ -528,6 +538,9 @@ impl Driver {
                         text,
                         append: false,
                     });
+                }
+                if used.is_some() || total.is_some() {
+                    io.emit(Event::ContextUsage { used, total });
                 }
             }
             Some("notice") => {

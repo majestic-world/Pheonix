@@ -525,9 +525,16 @@ fn usage_snapshots_report_only_observed_session_metrics() {
     let snapshot = json!({"sessionUpdate":"usage_update","used":19173,"size":500000,
         "cost":{"amount":0.038675999999999995,"currency":"USD"}});
     peer.update("s", snapshot);
+    peer.update("other", json!({"sessionUpdate":"usage_update","used":72}));
+    peer.update("s", json!({"sessionUpdate":"usage_update","cost":{"amount":0,"currency":"USD"}}));
     peer.answer(&open, json!({"sessionId":"s"}));
     peer.update("other", json!({"sessionUpdate":"usage_update","used":81}));
     let events = peer.drain();
+    let snapshots: Vec<_> = events.iter().filter_map(|event| match event {
+        Event::ContextUsage { used, total } => Some((*used, *total)),
+        _ => None,
+    }).collect();
+    assert_eq!(snapshots, [(Some(19173), Some(500000))]);
     let mut usage = events.iter().filter_map(|e| match e {
         Event::Text {
             kind: Kind::Usage,
@@ -539,29 +546,41 @@ fn usage_snapshots_report_only_observed_session_metrics() {
     });
     let (key, text) = usage.next().unwrap();
     assert_eq!(text, "19.173 / 500.000 tokens · US$ 0,0387");
+    let (cost_key, cost_text) = usage.next().unwrap();
+    assert_eq!(cost_key, key);
+    assert_eq!(cost_text, "US$ 0,00");
     assert!(usage.next().is_none());
 
-    for (fields, expected) in [
-        (json!({"used":1}), "Contexto em uso: 1 token"),
-        (json!({"size":500000}), "Janela de contexto: 500.000 tokens"),
-        (json!({"used":0,"size":100}), "0 / 100 tokens"),
-        (json!({"cost":{"amount":0,"currency":"USD"}}), "US$ 0,00"),
+    for (fields, expected, context) in [
+        (json!({"used":1}), "Contexto em uso: 1 token", Some((Some(1), None))),
+        (json!({"size":500000}), "Janela de contexto: 500.000 tokens", Some((None, Some(500000)))),
+        (json!({"used":0,"size":100}), "0 / 100 tokens", Some((Some(0), Some(100)))),
+        (json!({"cost":{"amount":0,"currency":"USD"}}), "US$ 0,00", None),
         (
             json!({"cost":{"amount":0.0000001,"currency":"BRL"}}),
             "< R$ 0,0001",
+            None,
         ),
         (
             json!({"cost":{"amount":1500.506,"currency":"CAD"}}),
             "CAD 1.500,51",
+            None,
         ),
     ] {
         let mut update = fields;
         update["sessionUpdate"] = json!("usage_update");
         peer.update("other", update.clone());
         peer.update("s", update);
-        assert!(matches!(peer.drain().as_slice(), [Event::Text {
+        let events = peer.drain();
+        let (first, rest) = events.split_first().unwrap();
+        assert!(matches!(first, Event::Text {
             kind: Kind::Usage, key: updated, text, append: false,
-        }] if updated == key && text == expected));
+        } if updated == key && text == expected));
+        match context {
+            Some(snapshot) => assert!(matches!(rest, [Event::ContextUsage { used, total }]
+                if (*used, *total) == snapshot)),
+            None => assert!(rest.is_empty()),
+        }
     }
     peer.update(
         "s",

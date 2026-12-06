@@ -1,5 +1,6 @@
 //! A native, per-tab conversation. Only a chat tab owns a receiver, editor and virtual list.
 mod attachments;
+mod context_meter;
 mod controls;
 mod effort;
 mod model_identity;
@@ -16,6 +17,7 @@ use crate::{
     },
 };
 use attachments::Attachments;
+use context_meter::ContextMeter;
 use controls::{ModelPicker, Options};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -47,6 +49,7 @@ pub struct ChatView {
     _pump: Task<()>,
     timeline: Timeline,
     composer: Entity<TextareaState>,
+    context_meter: ContextMeter,
     attachments: Attachments,
     image_support: Option<bool>,
     has_draft: bool,
@@ -130,6 +133,7 @@ impl ChatView {
             _pump: pump,
             timeline: Timeline::new(),
             composer,
+            context_meter: ContextMeter::default(),
             attachments: Attachments::default(),
             image_support: None,
             has_draft: false,
@@ -247,6 +251,7 @@ impl ChatView {
                     }
                 }
                 Event::ImageSupport(supported) => self.image_support = Some(supported),
+                Event::ContextUsage { used, total } => self.context_meter.update(used, total),
                 Event::Ready => self.ready = true,
                 Event::Busy(busy) => {
                     if busy && !self.busy {
@@ -268,7 +273,13 @@ impl ChatView {
                     }) {
                         self.editing = None;
                     }
-                    self.options = Options::new(options);
+                    let next = Options::new(options);
+                    if self.options.model_id().is_some()
+                        && self.options.model_id() != next.model_id()
+                    {
+                        self.context_meter = ContextMeter::default();
+                    }
+                    self.options = next;
                     self.model_picker = self.new_model_picker(w, cx);
                     if !self.options.has_advanced() {
                         self.options_open = false;
@@ -533,17 +544,24 @@ impl Render for ChatView {
             .when(self.options_open, |d| d.child(self.settings(cx)))
             .when_some(self.attachment_strip(cx), |d, strip| d.child(strip))
             .child(
-                Textarea::new(&self.composer)
-                    .on_paste(move |item, w, cx| {
-                        paste_view
-                            .update(cx, |v, cx| v.paste_clipboard(item, w, cx))
-                            .unwrap_or(false)
-                    })
-                    .appearance(false)
-                    .bordered(false)
-                    .aria_label("Mensagem ao agente")
-                    .disabled(!self.live)
-                    .h(px(54.)),
+                div()
+                    .relative()
+                    .w_full()
+                    .pr(px(44.))
+                    .child(
+                        Textarea::new(&self.composer)
+                            .on_paste(move |item, w, cx| {
+                                paste_view
+                                    .update(cx, |v, cx| v.paste_clipboard(item, w, cx))
+                                    .unwrap_or(false)
+                            })
+                            .appearance(false)
+                            .bordered(false)
+                            .aria_label("Mensagem ao agente")
+                            .disabled(!self.live)
+                            .h(px(54.)),
+                    )
+                    .child(self.context_meter.render()),
             )
             .child(
                 div()

@@ -14,7 +14,7 @@ fn number(text: &mut String, n: u64) {
     group_thousands(text, start, end);
 }
 
-pub(super) fn context(used: Option<u64>, size: Option<u64>) -> String {
+pub(crate) fn context(used: Option<u64>, size: Option<u64>) -> String {
     let mut text = String::new();
     let count = match (used, size) {
         (Some(used), Some(size)) => {

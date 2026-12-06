@@ -328,7 +328,7 @@ fn streamed_command_is_reconciled_with_final_output_and_usage_is_thread_scoped()
     assert_eq!(key, stream);
     assert_eq!(text, "Hello");
     for thread in ["other", "current"] {
-        d.frame(json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":"turn","tokenUsage":{"total":{"totalTokens":15400},"last":{"inputTokens":1100,"outputTokens":20},"modelContextWindow":8192}}}),&mut io);
+        d.frame(json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":"turn","tokenUsage":{"total":{"totalTokens":15400},"last":{"inputTokens":1100,"outputTokens":20,"totalTokens":1120},"modelContextWindow":8192}}}),&mut io);
     }
     let Event::Text {
         key,
@@ -342,7 +342,35 @@ fn streamed_command_is_reconciled_with_final_output_and_usage_is_thread_scoped()
     assert_eq!(key, "turn:tokens");
     assert_eq!(
         text,
-        "Tokens · entrada: 1.100 · saída: 20 · total da conversa: 15.400 · janela de contexto: 8.192"
+        "Tokens · entrada: 1.100 · saída: 20 · total da última chamada: 1.120 · total da conversa: 15.400 · janela de contexto: 8.192"
     );
+    assert!(matches!(events.try_recv().unwrap(), Event::ContextUsage {
+        used: Some(1120), total: Some(8192),
+    }));
     assert!(events.try_recv().is_err());
+}
+
+#[test]
+fn usage_snapshots_do_not_fill_missing_fields_from_prior_updates_or_billed_totals() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.thread = "current".into();
+    for (thread, usage, expected) in [
+        (None, json!({"last":{"totalTokens":42}}), None),
+        (Some("current"), json!({"last":{"totalTokens":0},"modelContextWindow":8192}), Some((Some(0), Some(8192)))),
+        (Some("current"), json!({"last":{"totalTokens":34}}), Some((Some(34), None))),
+        (Some("current"), json!({"last":{"inputTokens":22},"modelContextWindow":4096}), Some((None, Some(4096)))),
+        (Some("current"), json!({"total":{"totalTokens":99000}}), None),
+    ] {
+        d.frame(json!({"method":"thread/tokenUsage/updated","params":{
+            "threadId":thread,"turnId":"turn","tokenUsage":usage,
+        }}), &mut io);
+        let mut snapshots = std::iter::from_fn(|| events.try_recv().ok())
+            .filter_map(|event| match event {
+                Event::ContextUsage { used, total } => Some((used, total)),
+                _ => None,
+            });
+        assert_eq!(snapshots.next(), expected);
+        assert_eq!(snapshots.next(), None);
+    }
 }

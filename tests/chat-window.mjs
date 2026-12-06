@@ -141,6 +141,7 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await click('Preferências'); await click('Chat');
     await until(async () => JSON.parse(await readFile(settings,'utf8')).agent_chat, 'saved chat mode');
     await click('Nova sessão'); await click('Abrir Oh My Pi'); await get('Chat 2: Oh My Pi');
+    await get('Uso de contexto não informado pelo agente');
     const selectedModel = 'Modelo local: OpenRouter · DeepSeek';
     await click('Modelo local: Venice · DeepSeek');
     assert.ok(await win.expect('The open model picker itself visibly shows two distinct DeepSeek choices at the same time: one marked Venice and another marked OpenRouter. Both providers are readable on their respective options, not just in the footer.'));
@@ -173,6 +174,7 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await until(async () => Number((await liveClock())?.[1]) >= 1, 'clock advances during provider silence');
     assert.ok(await win.expect('While the agent is working, the chat composer footer visibly identifies the current model as DeepSeek and its provider as OpenRouter.'));
     assert.equal(await find('Mensagem do agente','group'), undefined, 'dot-only updates must not add assistant headers before any actual reply');
+    await get('Contexto usado: 35% · 175.000 / 500.000 tokens');
     if (inspect) await inspect(win, 'live');
     await writeFile(`${trace}.tool`, '');
     await until(async () => (await description()).includes('Concluído'), 'tool completion within the same turn');
@@ -187,6 +189,8 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await click('Recolher Raciocínio'); await click('Recolher Ferramenta');
     await click('Negar uma vez: Recusar teste');
     await until(async () => !(await find('Interromper')), 'first turn finished');
+    await get('Contexto usado: 4% · 19.173 / 500.000 tokens');
+    if (inspect) await inspect(win, 'context-updated');
     const receipt = await until(async () => (await win.ax()).match(/Trabalhou por \d+s/)?.[0], 'elapsed receipt');
     assert.equal(await tool(), undefined, 'finished activity collapses without hiding the answer');
     await click(receipt); await get('Expandir Ferramenta'); await get('Expandir Raciocínio');

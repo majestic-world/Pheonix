@@ -94,6 +94,10 @@ impl Options {
         }
     }
 
+    pub(super) fn model_id(&self) -> Option<&str> {
+        self.model.map(|i| self.items[i].0.value.as_str())
+    }
+
     pub(super) fn has_advanced(&self) -> bool {
         self.items.len() > usize::from(self.model.is_some()) + usize::from(self.reasoning.is_some())
     }

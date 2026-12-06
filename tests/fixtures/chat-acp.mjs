@@ -67,6 +67,7 @@ for await (const line of createInterface({input:process.stdin})) {
         break;
       }
       if (count > 2) break;
+      update({sessionUpdate:'usage_update',used:175000,size:500000});
       for (const [messageId,text] of [['idle-1','.'],['idle-2',' … '],['idle-3','...']]) {
         update({sessionUpdate:'agent_message_chunk',messageId,content:{type:'text',text}});
       }

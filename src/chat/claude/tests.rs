@@ -514,3 +514,67 @@ fn tool_results_preserve_text_without_rendering_binary_data_and_api_errors_remai
     assert_eq!(error, "Rate limit exceeded");
     assert_eq!(usage, "US$ 0,00");
 }
+
+fn context_events(events: &async_channel::Receiver<Event>) -> Vec<(Option<u64>, Option<u64>)> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|e| match e {
+            Event::ContextUsage { used, total } => Some((used, total)),
+            _ => None,
+        })
+        .collect()
+}
+
+#[test]
+fn context_uses_latest_main_request_and_only_its_models_capacity() {
+    let (mut d, mut io, events) = driver();
+    let message = |model, input| json!({
+        "model":model, "usage":{"input_tokens":input, "cache_read_input_tokens":100,
+        "cache_creation_input_tokens":50, "output_tokens":99}
+    });
+    let result = json!({"type":"result","usage":{"input_tokens":60000},"modelUsage":{
+        "a":{"contextWindow":8000,"inputTokens":50000}, "b":{"contextWindow":16000}}});
+    d.frame(json!({"type":"stream_event","event":{"type":"message_start","message":message("a", 10)}}), &mut io);
+    d.frame(json!({"type":"assistant","message":message("a", 5)}), &mut io);
+    d.frame(json!({"type":"assistant","parent_tool_use_id":"nested","message":message("b", 500)}), &mut io);
+    d.frame(json!({"type":"assistant","agent_id":"child","message":message("b", 500)}), &mut io);
+    d.frame(result.clone(), &mut io);
+    d.frame(json!({"type":"assistant","message":message("b", 2)}), &mut io);
+    d.frame(result, &mut io);
+    assert_eq!(context_events(&events), [
+        (Some(160), None), (Some(155), None), (Some(155), Some(8000)),
+        (Some(152), None), (Some(152), Some(16000)),
+    ]);
+}
+
+#[test]
+fn missing_api_counts_yield_only_an_identified_window_not_a_billing_total() {
+    let (mut d, mut io, events) = driver();
+    let result = json!({"type":"result","usage":{"input_tokens":12000,"output_tokens":52},
+        "modelUsage":{"main":{"inputTokens":70000, "contextWindow":4000}}});
+    d.frame(result.clone(), &mut io); // A lone ledger row need not be the main model.
+    d.frame(json!({"type":"system","subtype":"init","model":"main"}), &mut io);
+    d.frame(result, &mut io);
+    d.frame(json!({"type":"assistant","message":{"model":"main","usage":{"output_tokens":12}}}), &mut io);
+    d.frame(json!({"type":"assistant","message":{"model":"<synthetic>","usage":{"input_tokens":0}}}), &mut io);
+    d.frame(json!({"type":"assistant","message":{"model":"main","usage":{"input_tokens":0}}}), &mut io);
+    d.frame(json!({"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":3999}}), &mut io);
+    assert_eq!(context_events(&events), [
+        (None, Some(4000)), (Some(0), Some(4000)), (None, Some(4000)),
+    ]);
+}
+
+#[test]
+fn server_tool_loop_reports_last_model_iteration_not_message_aggregate() {
+    let (mut d, mut io, events) = driver();
+    d.frame(json!({"type":"stream_event","event":{"type":"message_start","message":{"model":"main"}}}), &mut io);
+    d.frame(json!({"type":"stream_event","event":{"type":"message_delta","usage":{
+        "input_tokens":400,"iterations":[
+            {"type":"message","input_tokens":180,"model":"main"},
+            {"type":"fallback_message","input_tokens":220,"cache_read_input_tokens":20,
+                "cache_creation_input_tokens":0,"model":"fallback"},
+            {"type":"compaction","input_tokens":45}
+        ]}}}), &mut io);
+    d.frame(json!({"type":"result","modelUsage":{"main":{"contextWindow":1000},
+        "fallback":{"contextWindow":2000}}}), &mut io);
+    assert_eq!(context_events(&events), [(Some(240), None), (Some(240), Some(2000))]);
+}

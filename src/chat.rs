@@ -8,6 +8,7 @@ mod prompt;
 mod usage;
 
 pub(crate) use prompt::{Prompt, PromptPart};
+pub(crate) use usage::context as context_summary;
 
 use anyhow::{Context, Result, anyhow, ensure};
 use async_channel::{Receiver, Sender};
@@ -82,6 +83,8 @@ pub(crate) struct Setting {
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
     ImageSupport(bool),
+    /// Latest context occupancy, not cumulative usage across model calls.
+    ContextUsage { used: Option<u64>, total: Option<u64> },
     Ready,
     Busy(bool),
     /// Key of the top-level assistant answer to a successfully completed turn.
