@@ -11,6 +11,55 @@ fn success(id: &Value, data: Value) -> Value {
 }
 
 #[test]
+fn command_snapshots_preserve_descriptions_and_dispatch_the_selected_sdk_name() {
+    let (mut d, mut io, events) = driver();
+    let commands = || std::iter::from_fn(|| events.try_recv().ok()).find_map(|event| match event {
+        Event::Commands(commands) => Some(commands),
+        _ => None,
+    });
+    d.start(&mut io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(success(&init["request_id"], json!({"commands":[
+        {"name":"compact","description":"Compact history"},
+        {"name":"org:review","description":"Review this project"},
+        {"name":"server:check (MCP)","description":null,"argumentHint":"repo"},
+        {"name":"bad name"}, {"name":false}
+    ]})), &mut io);
+    let available = commands().unwrap();
+    assert_eq!(available.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
+        ["compact", "org:review", "server:check"]);
+    assert_eq!(available[2].description, "repo");
+    io.test_frames(); // discard get_settings
+    d.action(Action::Send(format!("{} main", available[1].invocation).into()), &mut io);
+    let outbound = io.test_frames().pop().unwrap();
+    assert_eq!(outbound["type"], "user");
+    assert_eq!(outbound["message"], json!({"role":"user","content":"/org:review main"}));
+
+    let system = json!({"type":"system","subtype":"init",
+        "slash_commands":["compact","exit"], "skills":["compact","skill-only",false],
+        "terminal_slash_commands":["exit"]});
+    d.frame(system.clone(), &mut io);
+    let available = commands().unwrap();
+    assert_eq!(available.iter().map(|c| (c.invocation.as_str(), c.description.as_str())).collect::<Vec<_>>(),
+        [("/compact","Compact history"), ("/skill-only","")]);
+    d.frame(system, &mut io);
+    d.frame(json!({"type":"system","subtype":"commands_changed","commands":"invalid"}), &mut io);
+    d.frame(json!({"type":"system","subtype":"commands_changed","parent_tool_use_id":"subagent","commands":[]}), &mut io);
+    assert!(commands().is_none());
+    d.frame(json!({"type":"system","subtype":"init","slash_commands":["compact"]}), &mut io);
+    let available = commands().unwrap();
+    assert!(matches!(available.as_slice(), [command] if command.name == "compact"));
+    d.frame(json!({"type":"system","subtype":"commands_changed","commands":[
+        {"name":"inspect","description":"Shadowed"}, {"name":"inspect","description":"Built-in","builtin":true}
+    ]}), &mut io);
+    let available = commands().unwrap();
+    assert_eq!(available.iter().map(|c| (c.invocation.as_str(), c.description.as_str())).collect::<Vec<_>>(),
+        [("/inspect","Built-in")]);
+    d.frame(json!({"type":"system","subtype":"commands_changed","commands":[]}), &mut io);
+    assert!(commands().unwrap().is_empty());
+}
+
+#[test]
 fn refused_native_permission_mode_closes_full_chat_before_ready() {
     let mut d = Driver::new(true);
     let (mut io, events) = Wire::test();

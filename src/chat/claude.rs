@@ -1,4 +1,5 @@
 //! Claude Code's bidirectional `--input-format stream-json` protocol, not one `-p` per prompt.
+mod commands;
 mod context;
 mod options;
 mod output;
@@ -10,7 +11,8 @@ use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
-use super::{Action, Agent, Choice, Event, Kind, Protocol, Setting, Wire};
+use super::{Action, Agent, ChatCommand, Choice, Event, Kind, Protocol, Setting, Wire};
+use commands::Commands;
 use context::Context;
 use options::Options;
 use output::Output;
@@ -22,6 +24,7 @@ pub(super) struct Driver {
     next: u64,
     requests: HashMap<String, Request>,
     options: Options,
+    commands: Commands,
     prompts: Prompts,
     output: Output,
     context: Context,
@@ -106,6 +109,7 @@ impl Driver {
                     io.emit(Event::Closed("O Claude não aceitou o modo de acesso total solicitado.".into()));
                     return;
                 }
+                self.commands.detailed(&data, io);
                 self.options.initialize(data);
                 self.ready = true;
                 self.readback = true;
@@ -188,6 +192,13 @@ impl Protocol for Driver {
             "control_cancel_request" => self.prompts.withdraw(string(&frame, "request_id"), io),
             "control_response" => self.response(frame["response"].take(), io),
             "system" => {
+                if frame["parent_tool_use_id"].is_null() {
+                    match string(&frame, "subtype") {
+                        "init" => self.commands.init(&mut frame, io),
+                        "commands_changed" => self.commands.detailed(&frame, io),
+                        _ => {}
+                    }
+                }
                 self.context.observe(&frame, io);
                 if self.options.observe(&frame) {
                     self.options.publish(io);

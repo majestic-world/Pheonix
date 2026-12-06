@@ -4646,6 +4646,7 @@ dependencies = [
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-platform",
+ "ignore",
  "image",
  "notify",
  "ntapi",

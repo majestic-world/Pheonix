@@ -6,12 +6,12 @@ mod options;
 #[cfg(test)]
 mod tests;
 
-use super::{Action, Agent, Choice, Event, Kind, Protocol, Wire, usage};
+use super::{Action, Agent, ChatCommand, Choice, Event, Kind, Protocol, Wire, usage};
 use content::{Tool, block, raw};
 use options::{Control, Route};
 use serde_json::{Value, json};
 use std::{
-    collections::{HashMap, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     fmt::Write,
     path::{Path, PathBuf},
 };
@@ -43,6 +43,7 @@ pub(super) struct Driver {
     image_support: bool,
     // Some agents send bootstrap notifications before replying to session/new.
     opening_updates: Vec<Value>,
+    commands: Value,
     controls: Vec<Control>,
     changing: bool,
     queued: VecDeque<Action>,
@@ -71,6 +72,7 @@ impl Driver {
             session: None,
             image_support: false,
             opening_updates: Vec::new(),
+            commands: Value::Null,
             controls: Vec::new(),
             changing: false,
             queued: VecDeque::new(),
@@ -428,8 +430,9 @@ impl Driver {
             let tag = &params["update"]["sessionUpdate"];
             if matches!(
                 tag.as_str(),
-                Some("config_option_update" | "current_mode_update" | "usage_update")
-            ) && self.pending.values().any(|p| matches!(p, Request::Open))
+                Some("config_option_update" | "current_mode_update" | "usage_update" | "available_commands_update")
+            ) && (tag != "available_commands_update" || params["update"]["availableCommands"].is_array())
+                && self.pending.values().any(|p| matches!(p, Request::Open))
             {
                 // Keep the latest bootstrap state for each candidate session. A
                 // cost-only update changes the transcript, not the context snapshot.
@@ -564,6 +567,23 @@ impl Driver {
             Some("current_mode_update") => {
                 if let Some(value) = v["currentModeId"].as_str() {
                     self.legacy_value(Route::LegacyMode, value, io);
+                }
+            }
+            Some("available_commands_update") => {
+                if let Some(list) = v.get_mut("availableCommands").filter(|v| v.is_array())
+                    && *list != self.commands
+                {
+                    self.commands = list.take();
+                    let mut seen = HashSet::new();
+                    let commands = self.commands.as_array().unwrap().iter().filter_map(|row| {
+                        let name = row["name"].as_str()?;
+                        let description = row["description"].as_str()
+                            .filter(|text| !text.is_empty())
+                            .or_else(|| row["input"]["hint"].as_str()).unwrap_or_default();
+                        if !seen.insert(name.strip_prefix('/').unwrap_or(name)) { return None; }
+                        ChatCommand::slash(name, description)
+                    }).collect();
+                    io.emit(Event::Commands(commands));
                 }
             }
             Some("config_option_update") => {

@@ -1,10 +1,11 @@
-use super::{Action, Agent, Choice, Event, Kind, Setting, Wire, usage};
+use super::{Action, Choice, Event, Kind, Setting, Wire, usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
 use std::path::Path;
 
 mod output;
 mod requests;
+mod skills;
 use requests::Prompt;
 #[cfg(test)]
 mod tests;
@@ -22,6 +23,8 @@ pub(super) struct Driver {
     started_phase: Option<(String, bool)>,
     models: Vec<Value>,
     modes: Vec<Value>,
+    skills: Vec<(String, String)>,
+    skills_dirty: bool,
     model: String,
     effort: String,
     summary: String,
@@ -88,6 +91,8 @@ impl Driver {
             started_phase: None,
             models: vec![],
             modes: vec![],
+            skills: Vec::new(),
+            skills_dirty: false,
             model: String::new(),
             effort: String::new(),
             summary: String::new(),
@@ -300,7 +305,7 @@ impl super::Protocol for Driver {
                 if !self.thread.is_empty() && !self.starting && self.turn.is_none() =>
             {
                 let mut p = json!({"threadId":self.thread,"approvalsReviewer":"user"});
-                p["input"] = input.into_content(Agent::Codex);
+                p["input"] = self.turn_input(input);
                 if !self.model.is_empty() {
                     p["model"] = json!(self.model);
                 }
@@ -418,6 +423,11 @@ impl super::Protocol for Driver {
         else {
             return;
         };
+        if method == "skills/list" {
+            // Optional on older app-servers. A missing/error result leaves the catalog empty.
+            self.received_skills(&v["result"], io);
+            return;
+        }
         if let Some(error) = v.get("error") {
             let message = format!("{method}: {}", s(error, "message"));
             if matches!(method, "initialize" | "thread/start") {
@@ -464,6 +474,7 @@ impl super::Protocol for Driver {
                 }
                 self.rpc("model/list", params, io);
                 self.rpc("collaborationMode/list", json!({}), io);
+                self.list_skills(false, io);
                 io.emit(Event::Options(self.settings()));
                 io.emit(Event::ImageSupport(true));
                 io.emit(Event::Ready);
@@ -529,6 +540,7 @@ impl Driver {
         }
         let id = s(p, "itemId");
         match method {
+            "skills/changed" if !self.thread.is_empty() => self.invalidate_skills(io),
             "thread/tokenUsage/updated"
                 if !self.thread.is_empty() && p["threadId"].as_str() == Some(self.thread.as_str()) =>
             {

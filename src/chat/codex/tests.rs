@@ -1,7 +1,7 @@
 use super::{Action, Driver, Event, Kind, Wire};
-use crate::chat::Protocol;
+use crate::chat::{PromptPart, Protocol};
 use crate::chat::prompt::mixed_fixture;
-use serde_json::json;
+use serde_json::{Value, json};
 use std::path::Path;
 
 #[test]
@@ -95,6 +95,85 @@ fn inline_image_reaches_turn_start_in_order() {
         {"type":"image","url":"data:image/png;base64,+/8="},
         {"type":"text","text":"after","text_elements":[]}
     ]));
+}
+
+fn open_for_skills(d: &mut Driver, io: &mut Wire) -> Value {
+    d.start(io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(json!({"id":init["id"],"result":{}}), io);
+    let thread = io.test_frames().pop().unwrap();
+    d.frame(json!({"id":thread["id"],"result":{"thread":{"id":"thread"}}}), io);
+    assert!(io.ready);
+    io.test_frames().into_iter().find(|f| f["method"] == "skills/list").unwrap()
+}
+
+#[test]
+fn skill_discovery_through_turn_start_preserves_user_input_and_resolves_only_unique_enabled_paths() {
+    let mut d = Driver::new(false, Path::new("project"));
+    let (mut io, events) = Wire::test();
+    let list = open_for_skills(&mut d, &mut io);
+    assert_eq!(list["params"]["cwds"], json!(["project"]));
+    let path = "C:/project/.agents/skills/check/SKILL.md";
+    let check = json!({"name":"check","path":path,"enabled":true,"interface":{"shortDescription":"Run checks"}});
+    d.frame(json!({"id":list["id"],"result":{"data":[
+        {"cwd":"elsewhere","skills":[{"name":"foreign","enabled":true,"path":"elsewhere/SKILL.md"}]},
+        {"cwd":"project","skills":[check, check,
+            {"name":"check","path":"ignored/SKILL.md","enabled":false},
+            {"name":"hidden","path":"hidden/SKILL.md","enabled":false},
+            {"name":"ambiguous","path":"user/SKILL.md","enabled":true},
+            {"name":"ambiguous","path":"repo/SKILL.md","enabled":true},
+            {"name":"no-path","enabled":true}
+        ]}
+    ]}}), &mut io);
+    let commands = std::iter::from_fn(|| events.try_recv().ok()).find_map(|e| match e {
+        Event::Commands(commands) => Some(commands), _ => None,
+    }).unwrap();
+    let [command] = commands.as_slice() else { panic!("unexpected skill choices: {commands:?}") };
+    assert_eq!((&*command.name, &*command.description, &*command.invocation), ("check", "Run checks", "$check"));
+    let mut prompt = mixed_fixture();
+    prompt.0[0] = PromptPart::Text(format!("{} inspect @src/main.rs", command.invocation));
+    d.action(Action::Send(prompt), &mut io);
+    let turn = io.test_frames().pop().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["input"], json!([
+        {"type":"text","text":"$check inspect @src/main.rs","text_elements":[]},
+        {"type":"image","url":"data:image/png;base64,+/8="},
+        {"type":"text","text":"after","text_elements":[]},
+        {"type":"skill","name":"check","path":path}
+    ]));
+}
+
+#[test]
+fn invalidation_discards_stale_lists_and_a_failed_refresh_cannot_bind_an_old_path() {
+    let mut d = Driver::new(false, Path::new("project"));
+    let (mut io, events) = Wire::test();
+    let initial = open_for_skills(&mut d, &mut io);
+    let change = || json!({"method":"skills/changed","params":{}});
+    let list = |id: &Value, name: &str| json!({"id":id,"result":{"data":[
+        {"cwd":"project","skills":[{"name":name,"path":"skills/SKILL.md","enabled":true}]}
+    ]}});
+    d.frame(change(), &mut io);
+    d.frame(change(), &mut io);
+    d.frame(list(&initial["id"], "obsolete"), &mut io);
+    let mut requests = io.test_frames();
+    assert_eq!(requests.len(), 1);
+    let refresh = requests.pop().unwrap();
+    assert_eq!(refresh["params"], json!({"cwds":["project"],"forceReload":true}));
+    d.frame(list(&refresh["id"], "check"), &mut io);
+    d.frame(change(), &mut io);
+    let failure = io.test_frames().pop().unwrap();
+    d.frame(json!({"id":failure["id"],"error":{"code":-32601,"message":"Method not found"}}), &mut io);
+    let snapshots: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+        Event::Commands(commands) => Some(commands.into_iter().map(|c| c.name).collect::<Vec<_>>()),
+        Event::Closed(reason) => panic!("optional skills closed the session: {reason}"),
+        _ => None,
+    }).collect();
+    assert_eq!(snapshots.first().unwrap(), &["check"]);
+    assert!(snapshots.last().unwrap().is_empty());
+    d.action(Action::Send("$check now".into()), &mut io);
+    let turn = io.test_frames().pop().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["input"], json!([{"type":"text","text":"$check now","text_elements":[]}]));
 }
 
 #[test]

@@ -18,7 +18,7 @@ use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     os::windows::process::CommandExt,
-    path::Path,
+    path::{Path, PathBuf},
     process::{Child, Command, Stdio},
     sync::{
         Arc,
@@ -81,9 +81,28 @@ pub(crate) struct Setting {
     pub value: String,
     pub choices: Vec<Choice>,
 }
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct ChatCommand {
+    pub name: String,
+    pub description: String,
+    /// Input accepted by this agent, e.g. `/review` or `$review`.
+    pub invocation: String,
+}
+
+impl ChatCommand {
+    fn slash(name: &str, description: &str) -> Option<Self> {
+        let name = name.strip_prefix('/').unwrap_or(name);
+        if name.is_empty() || name.starts_with('/') || name.contains(|c: char| c.is_whitespace() || c.is_control()) {
+            return None;
+        }
+        Some(Self { name: name.into(), description: description.into(), invocation: format!("/{name}") })
+    }
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
     ImageSupport(bool),
+    Commands(Vec<ChatCommand>),
     /// Latest context occupancy, not cumulative usage across model calls.
     ContextUsage { used: Option<u64>, total: Option<u64> },
     Ready,
@@ -258,6 +277,7 @@ fn spawn_agent(
 
 pub(crate) struct ChatSession {
     pub agent: Agent,
+    pub cwd: PathBuf,
     /// Requested launch policy; this is not a grant for a subsequent permission request.
     pub full_access: bool,
     pub events: Receiver<Event>,
@@ -274,7 +294,8 @@ impl ChatSession {
         let pid = Arc::new(AtomicU32::new(0));
         let worker_pid = pid.clone();
         let program = program.to_owned();
-        let cwd = cwd.to_owned();
+        let session_cwd = cwd.to_owned();
+        let cwd = session_cwd.clone();
         // Bound both queues. An agent producing output faster than the view can consume
         // it eventually blocks on its pipe rather than filling the process heap.
         let (input, inbox) = mpsc::sync_channel(32);
@@ -337,6 +358,7 @@ impl ChatSession {
         })?;
         Ok(Self {
             agent,
+            cwd: session_cwd,
             full_access,
             pid,
             events,

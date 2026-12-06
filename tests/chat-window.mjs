@@ -110,7 +110,7 @@ function chatHover(win, find, get, marker, pid) {
 }
 
 // Replay a real ACP handshake offline, including a burst, a declined permission and cancellation.
-export async function verifyChat(computer, executable, inspect, {images=false}={}) {
+export async function verifyChat(computer, executable, inspect, {images=false, completions=false}={}) {
   const root = await mkdtemp(join(tmpdir(), 'Phoenix chat '));
   const profile = join(root, 'profile'), project = join(root, 'workspace');
   const settings = join(profile, 'Phoenix IDE', 'projects.json');
@@ -119,6 +119,10 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
   const prompt = `Como funciona o **chat nativo**? ${marker}`;
   const answer = `O **chat nativo** organiza ${marker}.\n\nConsulte o \`modelo\` para ${marker}.`;
   await Promise.all([mkdir(join(profile,'Phoenix IDE'),{recursive:true}), mkdir(project)]);
+  if (completions) {
+    await mkdir(join(project,'docs'));
+    await writeFile(join(project,'docs','guia rápido.md'),'');
+  }
   await writeFile(shim, `@echo off\r\nnode.exe "${resolve('tests/fixtures/chat-acp.mjs')}" %*\r\n`);
   await writeFile(settings, JSON.stringify({folders:[project],current:project,programs:[null,process.env.ComSpec,null,shim]}));
   const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer},stdio:'ignore'});
@@ -141,6 +145,28 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await click('Preferências'); await click('Chat');
     await until(async () => JSON.parse(await readFile(settings,'utf8')).agent_chat, 'saved chat mode');
     await click('Nova sessão'); await click('Abrir Oh My Pi'); await get('Chat 2: Oh My Pi');
+    if (completions) {
+      const field = await get('Mensagem ao agente');
+      const prompts = async () => (await frames()).filter(f=>f.method==='session/prompt');
+      await field.click(); await win.type('/conf'); await get('/config');
+      await win.press('tab'); await win.press('enter'); await get('Fechar opções');
+      assert.equal((await prompts()).length,0,'/config must not reach the model');
+      await click('Fechar opções');
+      await field.click(); await win.type('/skills'); await win.press('tab'); await win.press('enter');
+      await get('/skill:revisar');
+      assert.ok(await win.expect('A command menu is visible above the chat input and offers /skill:revisar.'));
+      await click('/skill:revisar'); await win.type('confira @guia');
+      await get('docs/guia rápido.md');
+      await win.press('escape');
+      await until(async()=>!(await find('docs/guia rápido.md')), 'mention picker dismissed');
+      await win.type(' '); await win.press('backspace');
+      await get('docs/guia rápido.md'); await win.press('enter');
+      assert.equal((await prompts()).length,0,'selecting a file must not send a turn');
+      await win.type('agora'); await win.press('enter');
+      const sent = await until(async ()=>(await prompts())[0], 'completed prompt reached agent');
+      assert.equal(sent.params.prompt.map(p=>p.text).join(''),'/skill:revisar confira @\"docs/guia rápido.md\" agora');
+      return {settings:true,skills:true,mentions:true};
+    }
     await get('Uso de contexto não informado pelo agente');
     const selectedModel = 'Modelo local: OpenRouter · DeepSeek';
     await click('Modelo local: Venice · DeepSeek');

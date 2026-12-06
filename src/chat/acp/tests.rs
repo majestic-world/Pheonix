@@ -89,6 +89,41 @@ impl Peer {
 }
 
 #[test]
+fn session_commands_survive_bootstrap_and_dispatch_as_native_prompt_text() {
+    let update = |list| json!({"sessionUpdate":"available_commands_update", "availableCommands":list});
+    for agent in [Agent::Omp, Agent::OpenCode] {
+        let mut p = Peer::new();
+        p.driver.agent = agent;
+        let open = p.start();
+        p.update("s", update(json!([{"name":"removed"}])));
+        let current = update(json!([
+            {"name":"skill:review","description":"Review a change","input":{"hint":"target"}},
+            {"name":"summary","description":false,"input":{"hint":"path"}},
+            {"name":"/skill:review"}, {"name":"bad name"}, {"name":null}
+        ]));
+        p.update("s", current.clone());
+        p.update("s", update(Value::Null));
+        p.update("other", update(json!([{"name":"foreign"}])));
+        p.answer(&open, json!({"sessionId":"s"}));
+        let events = p.drain();
+        let [Event::Options(_), Event::Commands(commands), Event::ImageSupport(false), Event::Ready] =
+            events.as_slice() else { panic!("unexpected bootstrap: {events:?}") };
+        assert_eq!(commands.iter().map(|c| (c.name.as_str(), c.description.as_str())).collect::<Vec<_>>(),
+            [("skill:review","Review a change"), ("summary","path")]);
+        p.action(Action::Send(format!("{} src", commands[0].invocation).into()));
+        let request = p.call();
+        assert_eq!(request["method"], "session/prompt");
+        assert_eq!(request["params"], json!({"sessionId":"s","prompt":[{"type":"text","text":"/skill:review src"}]}));
+        p.drain();
+        p.update("s", current);
+        p.update("other", update(json!([])));
+        assert!(p.drain().is_empty());
+        p.update("s", update(json!([])));
+        assert!(matches!(p.drain().as_slice(), [Event::Commands(commands)] if commands.is_empty()));
+    }
+}
+
+#[test]
 fn image_capability_controls_entire_ordered_request() {
     for supported in [false, true] {
         let mut peer = Peer::new();

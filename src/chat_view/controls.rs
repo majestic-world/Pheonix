@@ -461,7 +461,15 @@ impl ChatView {
     }
 
     pub(super) fn settings(&self, cx: &Context<Self>) -> Div {
-        let mut fields = div().flex().flex_col().gap(px(5.)).w_full().max_w(px(830.));
+        let heading = if self.options.items.is_empty() {
+            "Este agente não informou opções de configuração."
+        } else if !self.options.has_advanced() {
+            "Os controles disponíveis estão na barra de mensagem."
+        } else {
+            "Configurações da sessão"
+        };
+        let mut fields = div().flex().flex_col().gap(px(5.)).w_full().max_w(px(830.))
+            .child(div().text_size(px(12.)).font_weight(FontWeight::MEDIUM).child(heading));
         for (index, (setting, _)) in self.options.items.iter().enumerate() {
             if self.options.model == Some(index) || self.options.reasoning == Some(index) {
                 continue;

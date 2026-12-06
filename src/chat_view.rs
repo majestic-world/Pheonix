@@ -1,8 +1,11 @@
 //! A native, per-tab conversation. Only a chat tab owns a receiver, editor and virtual list.
 mod attachments;
+mod completion;
 mod context_meter;
 mod controls;
 mod effort;
+mod local_commands;
+mod mention_files;
 mod model_identity;
 mod model_palette;
 mod question;
@@ -17,6 +20,7 @@ use crate::{
     },
 };
 use attachments::Attachments;
+use completion::Completion;
 use context_meter::ContextMeter;
 use controls::{ModelPicker, Options};
 use gpui::{prelude::*, *};
@@ -52,6 +56,7 @@ pub struct ChatView {
     _pump: Task<()>,
     timeline: Timeline,
     composer: Entity<TextareaState>,
+    completion: Completion,
     context_meter: ContextMeter,
     attachments: Attachments,
     image_support: Option<bool>,
@@ -83,7 +88,7 @@ impl ChatView {
             TextareaState::new(w, cx)
                 .rows(2)
                 .submit_on_enter(true)
-                .placeholder("Pergunte ao agente sobre este projeto…")
+                .placeholder("Pergunte ao agente… Use / para comandos ou @ para arquivos.")
         });
         cx.subscribe_in(
             &composer,
@@ -98,11 +103,16 @@ impl ChatView {
                         v.has_draft = filled;
                         cx.notify();
                     }
+                    v.sync_completion(true, w, cx);
                 }
+                InputEvent::Focus | InputEvent::Blur => v.sync_completion(true, w, cx),
                 _ => {}
             },
         )
         .detach();
+        // Selection changes (arrows, clicks, drag) need not emit a text-change event.
+        cx.observe_in(&composer, w, |v, _, w, cx| v.sync_completion(false, w, cx))
+            .detach();
         let events = session.events.clone();
         let pump = cx.spawn_in(w, async move |this, cx| {
             while let Ok(first) = events.recv().await {
@@ -137,6 +147,7 @@ impl ChatView {
             _pump: pump,
             timeline: Timeline::new(),
             composer,
+            completion: Completion::new(),
             context_meter: ContextMeter::default(),
             attachments: Attachments::default(),
             image_support: None,
@@ -255,6 +266,7 @@ impl ChatView {
                     }
                 }
                 Event::ImageSupport(supported) => self.image_support = Some(supported),
+                Event::Commands(commands) => self.completion.set_commands(commands),
                 Event::ContextUsage { used, total } => self.context_meter.update(used, total),
                 Event::Ready => self.ready = true,
                 Event::Busy(busy) => {
@@ -285,9 +297,6 @@ impl ChatView {
                     }
                     self.options = next;
                     self.model_picker = self.new_model_picker(w, cx);
-                    if !self.options.has_advanced() {
-                        self.options_open = false;
-                    }
                 }
                 Event::Ask { id, title, choices } => {
                     self.timeline.finish_thought();
@@ -342,7 +351,10 @@ impl ChatView {
         }
         let editor = self.composer.read(cx);
         let text = editor.value();
-        let spans = editor.tokens();
+        if self.run_local_command(&text, w, cx) {
+            return;
+        }
+        let spans = self.composer.read(cx).tokens();
         if text.trim().is_empty() || (!spans.is_empty() && self.image_support != Some(true)) {
             return;
         }
@@ -547,8 +559,9 @@ impl Render for ChatView {
             .gap(px(4.))
             .when(self.options_open, |d| d.child(self.settings(cx)))
             .when_some(self.attachment_strip(cx), |d, strip| d.child(strip))
+            .when_some(self.completion_panel(w, cx), |d, panel| d.child(panel))
             .child(
-                div()
+                self.completion_keys(cx)
                     .relative()
                     .w_full()
                     .pr(px(44.))
@@ -574,7 +587,7 @@ impl Render for ChatView {
                     .min_w_0()
                     .items_center()
                     .gap(px(8.))
-                    .when(self.options.has_advanced() && self.live, |d| {
+                    .when((self.options.has_advanced() || self.options_open) && self.live, |d| {
                         d.child(self.advanced_toggle(cx))
                     })
                     .child(self.access_control(cx))
