@@ -1,0 +1,17 @@
+[package]
+name = "phoenix"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.15", default-features = false }
+gpui_platform = { package = "gpui-pre-platform", version = "=0.3.15", default-features = false }
+alacritty_terminal = { version = "=0.26.0", default-features = false }
+portable-pty = "=0.9.0"
+async-channel = "2"
+anyhow = "1"
+which = "8"
+
+[profile.dev]
+debug = 0

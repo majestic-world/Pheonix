@@ -1,0 +1,200 @@
+#![windows_subsystem = "windows"]
+mod input;
+mod session;
+mod surface;
+use alacritty_terminal::grid::Scroll;
+use alacritty_terminal::term::TermMode;
+use gpui::{prelude::*, *};
+use session::{Session, Size};
+use std::path::PathBuf;
+
+const TOOLS: [(&str, &str); 4] = [
+    ("PowerShell", "pwsh"),
+    ("Codex", "codex"),
+    ("Claude Code", "claude"),
+    ("Oh My Pi", "omp"),
+];
+struct Phoenix {
+    focus: FocusHandle,
+    directory: PathBuf,
+    session: Option<Session>,
+    label: String,
+    size: Size,
+    composing: String,
+    origin: Point<Pixels>,
+    advance: f32,
+}
+impl Phoenix {
+    fn launch(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|s| s.exit.lock().unwrap().is_none())
+        {
+            return;
+        }
+        let (name, program) = TOOLS[index];
+        self.session = None;
+        match Session::open(program, &self.directory, self.size) {
+            Ok(session) => {
+                let updates = session.updates.clone();
+                self.session = Some(session);
+                self.label = name.into();
+                cx.spawn(async move |this, cx| {
+                    while updates.recv().await.is_ok() {
+                        if this.update(cx, |_, cx| cx.notify()).is_err() {
+                            break;
+                        }
+                    }
+                })
+                .detach();
+            }
+            Err(error) => self.label = format!("{error:#}"),
+        }
+        cx.notify();
+    }
+    fn key(&mut self, event: &KeyDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let k = &event.keystroke;
+        if event.prefer_character_input && k.key_char.is_some() {
+            return;
+        }
+        if k.modifiers.control
+            && let Some(i) = ["1", "2", "3", "4"].iter().position(|v| *v == k.key)
+        {
+            self.launch(i, cx);
+            return;
+        }
+        let Some(s) = &self.session else {
+            return;
+        };
+        if k.modifiers.control && k.modifiers.shift && k.key == "c" {
+            if let Some(text) = s.grid.lock().unwrap().selection_to_string() {
+                cx.write_to_clipboard(ClipboardItem::new_string(text));
+            }
+            cx.stop_propagation();
+            return;
+        }
+        let mode = *s.grid.lock().unwrap().mode();
+        let text = if k.modifiers.control && k.key == "v" {
+            let Some(mut text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
+                return;
+            };
+            text = text.replace("\r\n", "\n");
+            if mode.contains(TermMode::BRACKETED_PASTE) {
+                format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
+            } else {
+                text.replace('\n', "\r")
+            }
+        } else if k.modifiers.control
+            && !k.modifiers.alt
+            && k.key.len() == 1
+            && k.key.as_bytes()[0].is_ascii_alphabetic()
+        {
+            char::from(k.key.as_bytes()[0].to_ascii_uppercase() - 64).to_string()
+        } else {
+            match k.key.as_str() {
+                "enter" => "\r".into(),
+                "backspace" => "\x7f".into(),
+                "escape" => "\x1b".into(),
+                "tab" => "\t".into(),
+                "delete" => "\x1b[3~".into(),
+                "home" => "\x1b[H".into(),
+                "end" => "\x1b[F".into(),
+                "pageup" => "\x1b[5~".into(),
+                "pagedown" => "\x1b[6~".into(),
+                "up" | "down" | "right" | "left" => format!(
+                    "\x1b{}{}",
+                    if mode.contains(TermMode::APP_CURSOR) {
+                        'O'
+                    } else {
+                        '['
+                    },
+                    match k.key.as_str() {
+                        "up" => 'A',
+                        "down" => 'B',
+                        "right" => 'C',
+                        _ => 'D',
+                    }
+                ),
+                _ => return,
+            }
+        };
+        s.send(text.into_bytes());
+        cx.stop_propagation();
+    }
+}
+impl Render for Phoenix {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = self.surface(cx);
+        let mut status = self.label.clone();
+        if let Some(s) = &self.session {
+            if let Some(exit) = &*s.exit.lock().unwrap() {
+                status.push_str(" · ");
+                status.push_str(exit);
+            }
+        }
+        let mut tools = div().flex().gap_3();
+        for (i, (name, _)) in TOOLS.iter().enumerate() {
+            tools = tools.child(
+                div()
+                    .id((*name).to_string())
+                    .px_2()
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(0x385363)))
+                    .on_click(cx.listener(move |v, _, _, cx| v.launch(i, cx)))
+                    .child(*name),
+            );
+        }
+        div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .bg(rgb(0x182733))
+            .text_color(rgb(0xe6eaf0))
+            .track_focus(&self.focus)
+            .on_key_down(cx.listener(Self::key))
+            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
+                if let Some(s) = &v.session {
+                    let y = f32::from(e.delta.pixel_delta(px(20.)).y);
+                    s.grid
+                        .lock()
+                        .unwrap()
+                        .scroll_display(Scroll::Delta((y / 20.).round() as i32));
+                    cx.notify();
+                }
+            }))
+            .child(tools)
+            .child(div().text_sm().child(format!(
+                "{}   {}   {}",
+                self.directory.display(),
+                status,
+                self.composing
+            )))
+            .child(body)
+    }
+}
+fn main() {
+    gpui_platform::application().run(|cx| {
+        cx.open_window(WindowOptions::default(), |window, cx| {
+            window.set_window_title("Phoenix IDE");
+            cx.new(|cx| {
+                let focus = cx.focus_handle();
+                window.focus(&focus, cx);
+                Phoenix {
+                    focus,
+                    directory: std::env::current_dir().expect("launch directory"),
+                    session: None,
+                    label: "Choose a terminal".into(),
+                    size: Size(80, 24),
+                    composing: String::new(),
+                    origin: Point::default(),
+                    advance: 8.,
+                }
+            })
+        })
+        .expect("open Phoenix window");
+        cx.activate(true);
+    });
+}
