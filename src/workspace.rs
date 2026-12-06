@@ -170,25 +170,33 @@ fn count(sessions: usize) -> Div {
         .child(sessions.to_string())
 }
 
-// Halftone dots across the rail, swelling into a soft iris bloom near its foot.
+// Halftone dots across the rail, swelling into a soft iris glow near its foot.
+// The glow fades with a smoothstep and blends its color, so it has no hard edge.
 fn dot_field() -> impl IntoElement {
     canvas(
         |_, _, _| (),
         |bounds, _, window, _| {
             const STEP: f32 = 8.;
+            const BASE: u32 = 0x9496a8;
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
-            let (bloom_x, bloom_y, reach) = (width * 0.15, height * 0.78, (height * 0.5).max(1.));
+            let (glow_x, glow_y) = (width * 0.5, height * 0.82);
+            let (reach_x, reach_y) = ((width * 0.75).max(1.), (height * 0.3).max(1.));
+            let channel = |shift: u32, t: f32| {
+                let a = (BASE >> shift & 0xff) as f32;
+                let b = (ACCENT >> shift & 0xff) as f32;
+                ((a + (b - a) * t) as u32) << shift
+            };
             let mut y = STEP / 2.;
             while y < height {
                 let mut x = STEP / 2.;
                 while x < width {
-                    let distance = (x - bloom_x).hypot(y - bloom_y) / reach;
-                    let wave = 0.75 + 0.25 * ((x * 0.9 + y * 0.6) / 37.).sin();
-                    let bloom = ((1. - distance).max(0.) * wave).min(1.);
-                    let side = 1.2 + 2.0 * bloom;
-                    let tone = if bloom > 0.25 { ACCENT } else { 0x9496a8 };
-                    let alpha = ((0.08 + 0.62 * bloom) * 255.) as u32;
+                    let distance = ((x - glow_x) / reach_x).hypot((y - glow_y) / reach_y);
+                    let t = (1. - distance).clamp(0., 1.);
+                    let glow = t * t * (3. - 2. * t);
+                    let side = 1.2 + 1.3 * glow;
+                    let tone = channel(16, glow) | channel(8, glow) | channel(0, glow);
+                    let alpha = ((0.08 + 0.55 * glow) * 255.) as u32;
                     window.paint_quad(
                         fill(
                             Bounds::new(

@@ -417,7 +417,7 @@ impl Render for Document {
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
-                .child(Editor::new(state).bordered(false).h_full())
+                .child(Editor::new(state).bordered(false).text_size(px(14.)).h_full())
                 .into_any_element(),
         };
         div()
