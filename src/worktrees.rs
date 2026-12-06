@@ -3,7 +3,8 @@ use crate::{
     repository::{run, text},
     review::Review,
     theme::{ACCENT, ACCENT_SOFT, LINE, MUTED},
-    workspace::{action, confirm},
+    modal::confirm,
+    workspace::action,
 };
 use anyhow::{Context as _, Result, ensure};
 use gpui::{prelude::*, *};
@@ -231,6 +232,8 @@ impl Review {
                     confirm(
                         "Criar worktree?",
                         &format!("{detail}\nDestino: {}", dest.display()),
+                        "Criar worktree",
+                        false,
                         w,
                         cx,
                         move |v, _, cx| {
@@ -348,6 +351,8 @@ impl Review {
                     confirm(
                         "Remover worktree sem alterações?",
                         &detail,
+                        "Remover",
+                        true,
                         w,
                         cx,
                         move |v, w, cx| {

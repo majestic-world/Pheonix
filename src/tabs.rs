@@ -3,7 +3,7 @@ use crate::{
     explorer::Document,
     patch_view::PatchView,
     repository::{Change, Snapshot},
-    workspace::confirm,
+    modal::confirm,
 };
 use gpui::{prelude::*, *};
 use std::path::{Path, PathBuf};
@@ -208,7 +208,9 @@ impl Phoenix {
         {
             confirm(
                 "Fechar a sessão em execução?",
-                &format!("Encerrar {tool} #{id} em {}?", self.directory.display()),
+                &format!("{tool} #{id} será encerrado em {}.", self.directory.display()),
+                "Encerrar sessão",
+                true,
                 w,
                 cx,
                 move |v, w, cx| v.remove_tab(id, w, cx),

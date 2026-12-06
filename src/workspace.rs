@@ -1,8 +1,8 @@
-use crate::{Phoenix, TOOLS, theme::*};
+use crate::{Phoenix, TOOLS, modal::confirm, theme::*};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_kit::{assets::IconName, component::tooltip::Tooltip};
-use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
+use rfd::AsyncFileDialog;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
@@ -52,26 +52,6 @@ impl Preferences {
         temp.persist(path)?;
         Ok(())
     }
-}
-pub fn confirm<T: 'static>(
-    title: &str,
-    detail: &str,
-    window: &mut Window,
-    cx: &mut Context<T>,
-    accepted: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
-) {
-    let dialog = AsyncMessageDialog::new()
-        .set_parent(window)
-        .set_level(MessageLevel::Warning)
-        .set_title(title)
-        .set_description(detail)
-        .set_buttons(MessageButtons::YesNo);
-    cx.spawn_in(window, async move |this, cx| {
-        if dialog.show().await == MessageDialogResult::Yes {
-            let _ = this.update_in(cx, accepted);
-        }
-    })
-    .detach();
 }
 fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
     let id = id.into();
@@ -240,8 +220,10 @@ impl Phoenix {
             return true;
         }
         confirm(
-            "Sair do Phoenix e encerrar estas sessões?",
-            &active.join("\n"),
+            "Sair do Phoenix?",
+            &format!("Estas sessões serão encerradas:\n{}", active.join("\n")),
+            "Sair e encerrar",
+            true,
             window,
             cx,
             |_, w, _| w.remove_window(),

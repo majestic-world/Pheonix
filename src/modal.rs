@@ -1,0 +1,203 @@
+//! In-app confirmation dialog: one pending question at a time, drawn over the workspace.
+//! Enter confirms and Escape cancels; the dialog holds keyboard focus so nothing behind it
+//! (terminal input, shortcuts) receives keys until it closes.
+use crate::theme::*;
+use gpui::{prelude::*, *};
+
+const DANGER: u32 = 0xc94a3f;
+const DANGER_HOVER: u32 = 0xd95b50;
+
+struct Pending {
+    title: SharedString,
+    detail: SharedString,
+    action: SharedString,
+    destructive: bool,
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+    accept: Box<dyn FnOnce(&mut Window, &mut App)>,
+}
+
+#[derive(Default)]
+pub struct Modal(Option<Pending>);
+
+impl Global for Modal {}
+
+/// Ask before `accepted` runs on the entity that asked. A new question replaces an unanswered one.
+pub fn confirm<T: 'static>(
+    title: &str,
+    detail: &str,
+    action: &str,
+    destructive: bool,
+    window: &mut Window,
+    cx: &mut Context<T>,
+    accepted: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+) {
+    let this = cx.weak_entity();
+    let focus = cx.focus_handle();
+    let previous = window.focused(cx);
+    cx.global_mut::<Modal>().0 = Some(Pending {
+        title: title.to_owned().into(),
+        detail: detail.to_owned().into(),
+        action: action.to_owned().into(),
+        destructive,
+        focus: focus.clone(),
+        previous,
+        accept: Box::new(move |w, cx| {
+            let _ = this.update(cx, |v, cx| accepted(v, w, cx));
+        }),
+    });
+    window.focus(&focus, cx);
+    window.refresh();
+}
+
+pub fn is_open(cx: &App) -> bool {
+    cx.global::<Modal>().0.is_some()
+}
+
+fn close(accept: bool, window: &mut Window, cx: &mut App) {
+    let Some(pending) = cx.global_mut::<Modal>().0.take() else {
+        return;
+    };
+    if let Some(previous) = &pending.previous {
+        window.focus(previous, cx);
+    }
+    window.refresh();
+    if accept {
+        (pending.accept)(window, cx);
+    }
+}
+
+fn button(id: &'static str, label: SharedString) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.clone())
+        .h(px(34.))
+        .px(px(14.))
+        .flex()
+        .items_center()
+        .rounded(px(8.))
+        .cursor_pointer()
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .child(label)
+}
+
+/// The scrim and dialog, when a question is pending.
+pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
+    let pending = cx.global::<Modal>().0.as_ref()?;
+    let (badge, glyph, tint) = if pending.destructive {
+        (0x3a1f1d, "icons/triangle-alert.svg", 0xf0907f)
+    } else {
+        (ACCENT_SOFT, "icons/info.svg", ACCENT)
+    };
+    let confirm = button("modal-confirm", pending.action.clone())
+        .on_click(|_, w, cx| close(true, w, cx))
+        .map(|b| {
+            if pending.destructive {
+                b.bg(rgb(DANGER))
+                    .text_color(rgb(0xffffff))
+                    .hover(|s| s.bg(rgb(DANGER_HOVER)))
+            } else {
+                b.bg(rgb(ACCENT))
+                    .text_color(rgb(PANEL))
+                    .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+            }
+        });
+    let cancel = button("modal-cancel", "Cancelar".into())
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(SELECTED))
+        .text_color(rgb(TEXT))
+        .hover(|s| s.bg(rgb(0x2f3038)))
+        .on_click(|_, w, cx| close(false, w, cx));
+    let dialog = div()
+        .id("modal")
+        .role(Role::AlertDialog)
+        .aria_label(pending.title.clone())
+        .aria_description(pending.detail.clone())
+        .track_focus(&pending.focus)
+        .on_key_down(|event: &KeyDownEvent, w, cx| {
+            let k = &event.keystroke;
+            if k.modifiers.control || k.modifiers.alt || k.modifiers.shift {
+                return;
+            }
+            match k.key.as_str() {
+                "escape" => close(false, w, cx),
+                "enter" => close(true, w, cx),
+                _ => return,
+            }
+            cx.stop_propagation();
+        })
+        .w_full()
+        .max_w(px(440.))
+        .flex()
+        .flex_col()
+        .rounded(px(14.))
+        .border_1()
+        .border_color(rgb(LINE))
+        .bg(rgb(RAISED))
+        .shadow_lg()
+        .child(
+            div()
+                .flex()
+                .gap(px(14.))
+                .p(px(20.))
+                .child(
+                    div()
+                        .size(px(36.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(10.))
+                        .bg(rgb(badge))
+                        .child(svg().path(glyph).size(px(18.)).text_color(rgb(tint))),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.))
+                        .child(
+                            div()
+                                .text_size(px(16.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .text_color(rgb(TEXT))
+                                .child(pending.title.clone()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(13.))
+                                .line_height(px(20.))
+                                .text_color(rgb(MUTED))
+                                .child(pending.detail.clone()),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .flex()
+                .justify_end()
+                .gap(px(8.))
+                .px(px(20.))
+                .pb(px(20.))
+                .child(cancel)
+                .child(confirm),
+        );
+    Some(
+        div()
+            .id("modal-scrim")
+            .absolute()
+            .inset_0()
+            .occlude()
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .bg(rgba(0x05050799))
+            .child(dialog),
+    )
+}

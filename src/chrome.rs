@@ -665,6 +665,6 @@ impl Phoenix {
         let frame = frame.child(self.title_bar(w));
         #[cfg(not(windows))]
         let frame = frame.pt_2();
-        frame.child(layout)
+        frame.child(layout.relative().children(crate::modal::overlay(cx)))
     }
 }

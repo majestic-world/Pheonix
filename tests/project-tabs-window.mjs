@@ -43,7 +43,6 @@ export async function verifyProjectTabs(computer, executable) {
     return 'Two isolated projects, Ctrl+T from the chooser, shell, document and filter, +, duplicate-file reuse, inactive close and live shell restoration';
   } finally {
     const [close]=await win.find({role:'button',title:'Fechar'});await close.press();
-    const dialog=await computer.window({app:executable,title:'Sair do Phoenix e encerrar estas sessões?',wait:2000}).catch(()=>null);
-    if(dialog){const [yes]=await dialog.find({role:'button',title:'Sim'});await yes.press();}
+    await pressButton(win,'Sair e encerrar');
   }
 }

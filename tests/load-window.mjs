@@ -25,5 +25,5 @@ export async function measureInteraction(computer, executable) {
     const timing=JSON.parse(execFileSync('pwsh',args,{encoding:'utf8',windowsHide:true}));assert.ok(timing.samples.length===40&&timing.switch_ms.length===40);
     const tree=JSON.parse(execFileSync('pwsh',['-NoProfile','-Command',`$all=@(Get-CimInstance Win32_Process);$ids=@(${app.pid});do{$more=@($all|Where-Object {$_.ParentProcessId -in $ids -and $_.ProcessId -notin $ids}|ForEach-Object ProcessId);$ids+=$more}while($more.Count);@(Get-Process -Id $ids|Select-Object ProcessName,PrivateMemorySize64)|ConvertTo-Json -Compress`],{encoding:'utf8',windowsHide:true}));
     return {timing,tree};
-  }finally{const [close]=await win.find({role:'button',title:'Fechar'});await close.press();const dialog=await computer.window({app:executable,title:'Sair do Phoenix e encerrar estas sessões?',wait:2500}).catch(()=>null);if(dialog){const [yes]=await dialog.find({role:'button',title:'Sim'});await yes.press();}}
+  }finally{const [close]=await win.find({role:'button',title:'Fechar'});await close.press();await pressButton(win,'Sair e encerrar');}
 }

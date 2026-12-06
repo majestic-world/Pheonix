@@ -4,6 +4,7 @@ mod chrome;
 mod explorer;
 mod input;
 mod patch_view;
+mod modal;
 mod repository;
 mod review;
 mod session;
@@ -195,6 +196,10 @@ impl Render for Phoenix {
                 }
             }))
             .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {
+                if modal::is_open(cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 v.launch(0, cx);
                 if v.session().is_some() && !v.launcher_open {
                     w.focus(&v.focus, cx);
@@ -208,6 +213,7 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            cx.set_global(modal::Modal::default());
             cx.text_system()
                 .add_fonts(UI_FONT_FILES.map(Cow::Borrowed).into())
                 .expect("register embedded Inter fonts");
