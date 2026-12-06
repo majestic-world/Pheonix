@@ -12,9 +12,8 @@ async function until(check, label, ms = 15000) {
   throw Error(`Not observed: ${label}`);
 }
 
-// By default no grant is accepted: seed only the isolated fixture profile while Phoenix is stopped.
-// With manualGrant:true a human must click the native confirmation in the fixture window.
-export async function verifyAgentAccess(computer, executable, {manualGrant = false} = {}) {
+// Every agent path resolves to the inert fixture in the disposable profile.
+export async function verifyAgentAccess(computer, executable) {
   assert.equal(process.platform, 'win32');
   executable = resolve(executable);
   const root = await mkdtemp(join(tmpdir(), 'Phoenix access '));
@@ -72,21 +71,19 @@ export async function verifyAgentAccess(computer, executable, {manualGrant = fal
     await observeChild(openOmp, []);
     await settingsPage();
     for (const name of ['Claude Code','Codex','Oh My Pi','OpenCode']) await get(`Acesso completo: ${name}`);
-    const original = await readFile(settings,'utf8');
     const children = await logged();
-    await toggle(); await get('Ativar acesso completo','button'); await click('Cancelar','button');
-    await until(async()=>!(await find('Ativar acesso completo','button')), 'grant dialog dismissed');
-    assert.equal(await readFile(settings,'utf8'), original, 'cancel must not write any preferences');
-    assert.deepEqual(await logged(), children, 'cancel must not launch another child');
+    await toggle();
+    await until(async () => (await prefs()).full_access_agents?.join(',') === 'omp', 'settings switch applied directly');
+    assert.deepEqual(await logged(), children, 'changing the preference must not start a session');
+    await toggle();
+    await until(async () => (await prefs()).full_access_agents?.length === 0, 'settings switch reset');
     await click('Chat'); await observeChild(openOmp,['acp']); await get('Acesso: padrão do agente');
+    await click('Acesso: padrão do agente');
+    await observeChild(()=>click('Acesso completo'),['acp',...full]);
+    await get('Acesso: completo');
+    assert.deepEqual((await prefs()).full_access_agents,['omp']);
     await settingsPage(); await click('Terminal');
-    if (manualGrant) {
-      await toggle(); await get('Ativar acesso completo','button');
-      // Intentionally no automated click, keystroke or callback to approve a grant.
-      await until(async()=> (await prefs()).full_access_agents?.join(',') === 'omp','human confirmation in fixture window',120000);
-    }
     await stop();
-    if (!manualGrant) await writeFile(settings,JSON.stringify({...await prefs(),full_access_agents:['omp']}));
     await start();
     assert.deepEqual((await prefs()).full_access_agents,['omp']);
     await observeChild(openOmp,full);
@@ -98,7 +95,7 @@ export async function verifyAgentAccess(computer, executable, {manualGrant = fal
     await click('Chat 2: Oh My Pi'); await get('Acesso: completo');
     await settingsPage(); await click('Terminal'); await observeChild(openOmp,[]);
     assert.deepEqual(await readdir(project),[]);
-    return {enable:manualGrant?'human-confirmed':'seeded while stopped',settingsCancel:true,terminal:true,chat:true,quickSwitch:true};
+    return {settingsSwitch:true,terminal:true,chat:true,quickSwitch:true};
   } catch (error) {
     if (win) error.message += `\n${await win.ax().catch(()=> 'Janela indisponível')}`;
     throw error;

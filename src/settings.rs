@@ -1,7 +1,7 @@
 //! The preferences page, shown in the center panel: PowerShell family, where new
 //! worktrees go, CLI paths and (later) the theme.
 use crate::{
-    Phoenix, TOOLS, modal::confirm,
+    Phoenix, TOOLS,
     shell::{self, Family},
     theme::*,
     workspace::action,
@@ -147,26 +147,12 @@ impl Phoenix {
         &mut self, index: usize, enabled: bool, open_chat: bool, w: &mut Window, cx: &mut Context<Self>,
     ) {
         let (name, command) = TOOLS[index];
-        let supports_chat = crate::chat::Agent::for_command(command).is_some_and(|a| a.supports_full_chat());
-        let apply = move |v: &mut Phoenix, w: &mut Window, cx: &mut Context<Phoenix>| {
-            match v.prefs.set_full_access(command, enabled) {
-                Ok(()) if open_chat => v.launch_mode(index, true, w, cx),
-                Ok(()) => {}
-                Err(error) => v.notice = format!("Não foi possível salvar as permissões de {name}: {error:#}"),
-            }
-            cx.notify();
-        };
-        if enabled {
-            let next = if open_chat { "Uma nova conversa será aberta. A atual não muda. " } else { "" };
-            let scope = if supports_chat { "no terminal e no chat" } else { "somente no terminal" };
-            confirm(
-                &format!("Ativar acesso completo para {name}?"),
-                &format!("{next}Novas sessões de {name} em qualquer projeto, {scope}, poderão executar comandos e acessar arquivos e rede com as permissões da sua conta, sem pedir aprovação. Use apenas em projetos de confiança."),
-                "Ativar acesso completo", true, w, cx, apply,
-            );
-        } else {
-            apply(self, w, cx);
+        match self.prefs.set_full_access(command, enabled) {
+            Ok(()) if open_chat => self.launch_mode(index, true, w, cx),
+            Ok(()) => {}
+            Err(error) => self.notice = format!("Não foi possível salvar as permissões de {name}: {error:#}"),
         }
+        cx.notify();
     }
 
     fn agent_access_card(&self, cx: &Context<Self>) -> Div {
