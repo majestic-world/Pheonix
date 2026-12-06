@@ -16,14 +16,15 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 /// Official marks, in TOOLS order.
-const TOOL_SVGS: [&str; 4] = [
+const TOOL_SVGS: [&str; TOOLS.len()] = [
     include_str!("../assets/icons/powershell.svg"),
     include_str!("../assets/icons/codex.svg"),
     include_str!("../assets/icons/claude.svg"),
     include_str!("../assets/icons/omp.svg"),
+    include_str!("../assets/icons/opencode.svg"),
 ];
 /// Launcher tiles, tinted toward each mark's brand color.
-const TOOL_TILES: [u32; 4] = [0x1b2536, 0x2b2c33, 0x30231e, 0x272a3d];
+const TOOL_TILES: [u32; TOOLS.len()] = [0x1b2536, 0x2b2c33, 0x30231e, 0x272a3d, 0x242424];
 
 thread_local! {
     static TOOL_LOGOS: RefCell<HashMap<(usize, u32), Arc<Image>>> = RefCell::default();
@@ -471,7 +472,7 @@ impl Phoenix {
                     "icons/chevron-down.svg",
                     launchpad,
                 )
-                .aria_description("Escolher PowerShell, Codex, Claude Code ou Oh My Pi")
+                .aria_description("Escolher PowerShell, Codex, Claude Code, Oh My Pi ou OpenCode")
                 .aria_expanded(launchpad)
                 .on_click(cx.listener(|v, _, w, cx| {
                     if v.launcher_open && v.active != 0 {

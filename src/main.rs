@@ -37,11 +37,12 @@ use std::{
 use theme::{ACCENT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT, UI_FONT_FILES};
 actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab, ToggleSettings]);
 
-const TOOLS: [(&str, &str); 4] = [
+const TOOLS: &[(&str, &str)] = &[
     ("PowerShell", "pwsh"),
     ("Codex", "codex"),
     ("Claude Code", "claude"),
     ("Oh My Pi", "omp"),
+    ("OpenCode", "opencode2"),
 ];
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -168,9 +169,10 @@ impl Phoenix {
         if m.control
             && !m.alt
             && !m.shift
-            && let Some(i) = ["1", "2", "3", "4"].iter().position(|v| *v == k.key)
+            && let Ok(number) = k.key.parse::<usize>()
+            && (1..=TOOLS.len()).contains(&number)
         {
-            self.launch(i, cx);
+            self.launch(number - 1, cx);
             return;
         }
         let Some(s) = self.session() else {

@@ -22,13 +22,23 @@ use std::{
 pub struct Preferences {
     pub folders: Vec<PathBuf>,
     pub current: Option<PathBuf>,
-    pub programs: [Option<PathBuf>; 4],
+    #[serde(deserialize_with = "read_programs")]
+    pub programs: [Option<PathBuf>; TOOLS.len()],
     /// Folder that holds new worktrees as `<folder>\<project>\<name>`; `None` is
     /// `%USERPROFILE%\phoenix`.
     pub worktree_root: Option<PathBuf>,
     /// The PowerShell family PowerShell tabs start; `None` prefers 7 when installed.
     pub powershell: Option<crate::shell::Family>,
 }
+
+// Tool slots are append-only: older profiles omit newer tools, which use PATH.
+fn read_programs<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<[Option<PathBuf>; TOOLS.len()], D::Error> {
+    let mut saved = Vec::<Option<PathBuf>>::deserialize(deserializer)?.into_iter();
+    Ok(std::array::from_fn(|_| saved.next().flatten()))
+}
+
 impl Preferences {
     pub fn worktree_base(&self) -> PathBuf {
         self.worktree_root.clone().unwrap_or_else(|| {
@@ -1002,5 +1012,28 @@ impl Phoenix {
                     .pb(px(0.))
                     .child(settings),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Preferences;
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn existing_cli_paths_survive_adding_opencode() {
+        let mut prefs: Preferences = serde_json::from_str(
+            r#"{"current":"project","programs":[null,"custom-codex",null,"custom-omp"]}"#,
+        )
+        .unwrap();
+        assert_eq!(prefs.current.as_deref(), Some(Path::new("project")));
+        assert_eq!(prefs.programs[1].as_deref(), Some(Path::new("custom-codex")));
+        assert_eq!(prefs.programs[3].as_deref(), Some(Path::new("custom-omp")));
+        assert!(prefs.programs[4].is_none());
+
+        prefs.programs[4] = Some(PathBuf::from("custom-opencode"));
+        let saved = serde_json::to_vec(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_slice(&saved).unwrap();
+        assert_eq!(restored.programs, prefs.programs);
     }
 }

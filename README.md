@@ -1,6 +1,6 @@
 # Phoenix IDE
 
-Ambiente desktop local para Windows 11 x64. O Phoenix hospeda as interfaces de terminal originais do PowerShell, Codex, Claude Code e Oh My Pi. A janela usa Rust e GPUI, sem Electron ou WebView.
+Ambiente desktop local para Windows 11 x64. O Phoenix hospeda as interfaces de terminal originais do PowerShell, Codex, Claude Code, Oh My Pi e OpenCode. A janela usa Rust e GPUI, sem Electron ou WebView.
 
 ## Executar
 
@@ -15,7 +15,7 @@ O Rustup usa a versão indicada em `rust-toolchain.toml`. Git for Windows é nec
 
 ## Usar
 
-- Em **Projetos**, use **+** para cadastrar uma pasta. Cada projeto mantém suas próprias abas e recupera a aba selecionada quando você volta a ele. `Ctrl+Shift+T` ou **+** na barra de abas abre um novo PowerShell na pasta do projeto (`Ctrl+T` também, fora do terminal). O seletor de agentes continua disponível no cabeçalho; `Ctrl+1` a `Ctrl+4`, com foco no terminal, abrem PowerShell, Codex, Claude Code e Oh My Pi.
+- Em **Projetos**, use **+** para cadastrar uma pasta. Cada projeto mantém suas próprias abas e recupera a aba selecionada quando você volta a ele. `Ctrl+Shift+T` ou **+** na barra de abas abre um novo PowerShell na pasta do projeto (`Ctrl+T` também, fora do terminal). Com foco no terminal, `Ctrl+1` a `Ctrl+5` abrem, na ordem, PowerShell, Codex, Claude Code, Oh My Pi e OpenCode. No seletor **Nova sessão**, **OpenCode** aparece logo após **Oh My Pi** e executa `opencode2` na pasta do projeto.
 - No terminal, as teclas chegam ao programa como no Windows Terminal, com todos os modificadores, então os atalhos de Codex, Claude Code e Oh My Pi funcionam (`Ctrl+T`, `Alt+V`, `Shift+Enter`, `Shift+Tab`, `Ctrl+←`…). `Ctrl+V` cola o texto da área de transferência. Se você copiar uma captura de tela, o Phoenix salva a imagem em um arquivo temporário e cola o caminho sem pressionar Enter. Assim, o Claude Code pode anexá-la mesmo quando iniciado pelo PowerShell. O arquivo é removido ao fechar a aba do terminal. `Ctrl+C` copia a seleção quando há uma e, sem seleção, interrompe; `Ctrl+Shift+C` sempre copia.
 - Com `Ctrl` pressionado, caminhos de pastas e arquivos que existem no disco ficam sublinhados no terminal, inclusive com espaços (como o do prompt) ou seguidos de `:linha:coluna`. `Ctrl+clique` abre a pasta no Explorador de Arquivos ou mostra o arquivo selecionado na pasta dele. Caminhos relativos partem da pasta do projeto.
 - **Preferências** (ou `Ctrl+,`) abre uma página no painel central:
