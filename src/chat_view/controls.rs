@@ -1,5 +1,5 @@
 use super::{
-    ChatView, Question,
+    ChatView, Question, effort,
     model_identity::ModelIdentity,
     model_palette::{self, ModelCatalog},
 };
@@ -11,7 +11,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    Icon, Sizable,
+    Icon, Side, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputState},
     list::{ListEvent, ListState},
@@ -351,37 +351,49 @@ impl ChatView {
         } else {
             let options = self.options.items.clone();
             let view = cx.weak_entity();
+            let reasoning = self.options.reasoning == Some(index);
             Button::new(("chat-setting", index))
                 .small()
                 .ghost()
                 .min_w_0()
                 .max_w(px(width))
+                .when(reasoning, |button| {
+                    button
+                        .rounded(px(8.))
+                        .border_1()
+                        .border_color(rgb(SELECTED))
+                        .icon(Icon::empty().path("icons/brain.svg"))
+                })
                 .label(label.clone())
                 .dropdown_caret(true)
                 .accessibility_label(format!("{}: {label}", setting.label))
                 .dropdown_menu_with_anchor(Anchor::BottomRight, move |menu, _, _| {
                     let (s, _) = &options[index];
                     let mut menu = menu
-                        .label(s.label.clone())
-                        .min_w(px(180.))
+                        .label(if reasoning {
+                            "Nível de pensamento".into()
+                        } else {
+                            s.label.clone()
+                        })
+                        .min_w(px(if reasoning { 292. } else { 180. }))
+                        .when(reasoning, |menu| menu.check_side(Side::Right).separator())
                         .max_h(px(310.))
                         .scrollable(true);
                     for c in &s.choices {
                         let (view, key, value) = (view.clone(), s.key.clone(), c.id.clone());
-                        // A standard PopupMenuItem exposes this exact label to accessibility,
-                        // including when checked. Some providers supply just a choice id.
                         let label = if c.label.trim().is_empty() {
                             &c.id
                         } else {
                             &c.label
                         };
-                        menu = menu.item(
-                            PopupMenuItem::new(label.clone())
-                                .checked(c.id == s.value)
-                                .on_click(move |_, _, cx| {
-                                    let _ = view.update(cx, |v, cx| v.set(&key, value.clone(), cx));
-                                }),
-                        );
+                        let entry = if reasoning {
+                            effort::option(&c.id, label, c.id == s.value)
+                        } else {
+                            PopupMenuItem::new(label.clone()).checked(c.id == s.value)
+                        };
+                        menu = menu.item(entry.on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |v, cx| v.set(&key, value.clone(), cx));
+                        }));
                     }
                     menu
                 })

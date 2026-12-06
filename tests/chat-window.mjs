@@ -152,8 +152,13 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     const selection = await until(async () => (await frames()).find(f => f.method==='session/set_config_option' && f.params.configId==='model'), 'model selection reached provider');
     assert.equal(selection.params.value, 'openrouter/deepseek/deepseek-v3', 'provider search must preserve the full ACP model ID');
     await get(selectedModel);
-    await click('Nível de pensamento: Baixo'); await click('Alto');
+    await click('Nível de pensamento: Baixo');
+    await get('Alto');
+    if (inspect) await inspect(win, 'effort-picker');
+    await click('Alto');
     await until(async () => (await frames()).some(f => f.method==='session/set_config_option' && f.params.value==='Alto'),'chosen effort reached provider');
+    await get('Nível de pensamento: Alto');
+    if (inspect) await inspect(win, 'effort-confirmed');
     await click('Mais opções'); await click('Modo: Leitura'); await click('Plano');
     await until(async () => (await frames()).some(f => f.method==='session/set_config_option' && f.params.value==='Plano'),'advanced option reached provider');
     await click('Fechar opções');
