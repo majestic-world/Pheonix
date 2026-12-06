@@ -355,7 +355,7 @@ impl ChatView {
             return;
         }
         let spans = self.composer.read(cx).tokens();
-        if text.trim().is_empty() || (!spans.is_empty() && self.image_support != Some(true)) {
+        if text.trim().is_empty() {
             return;
         }
         self.attachments.sync(spans);
@@ -567,6 +567,7 @@ impl Render for ChatView {
                     .pr(px(44.))
                     .child(
                         Textarea::new(&self.composer)
+                            .token(completion::draft_token)
                             .on_paste(move |item, w, cx| {
                                 paste_view
                                     .update(cx, |v, cx| v.paste_clipboard(item, w, cx))

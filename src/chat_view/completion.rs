@@ -1,7 +1,10 @@
 use super::{ChatView, mention_files::ProjectFiles};
-use crate::{chat::ChatCommand, theme::{ACCENT, FAINT, LINE, MUTED, SELECTED, TEXT}};
+use crate::{chat::ChatCommand, theme::{ACCENT, FAINT, GIT_MODIFIED, GIT_RENAMED, LINE, MUTED, SELECTED, TEXT}};
 use gpui::{prelude::*, *};
-use gpui_kit::component::input::{Enter, Escape, IndentInline, InlineTokenSpan, MoveDown, MoveUp, Rope, RopeExt};
+use gpui_kit::component::{
+    Icon,
+    input::{Enter, Escape, IndentInline, InlineToken, InlineTokenContext, InlineTokenSpan, InputToken, MoveDown, MoveUp, Rope},
+};
 use std::{collections::HashSet, ops::Range};
 
 const FILE_LIMIT: usize = 48;
@@ -79,6 +82,19 @@ fn mention(path: &str) -> String {
     }
     result.push('"');
     result
+}
+
+pub(super) fn draft_token(context: &InlineTokenContext, _: &mut Window, _: &mut App) -> InputToken {
+    let token = InputToken::new(context);
+    let (glyph, tint) = match context.token().id().as_bytes().first() {
+        Some(b'@') => ("icons/file-text.svg", GIT_RENAMED),
+        Some(b'/' | b'$') => ("icons/sparkles.svg", GIT_MODIFIED),
+        _ => return token, // Image attachments retain their native appearance.
+    };
+    token.icon(Icon::empty().path(glyph))
+        .text_color(rgb(tint))
+        .font_weight(FontWeight::MEDIUM)
+        .when(!context.is_selected(), |t| t.bg(rgb(tint).opacity(0.09)).border_color(rgb(tint).opacity(0.24)))
 }
 
 pub(super) struct Completion {
@@ -237,19 +253,26 @@ impl ChatView {
         if self.completion.revision != revision || self.completion.dismissed { return; }
         let Some(t) = &self.completion.target else { return; };
         let Some(entry) = self.completion.rows.get(ix) else { return; };
-        let mut value = match t.source {
-            Source::Files => mention(&entry.value),
-            Source::Commands => entry.value.to_string(),
+        let (literal, label) = match t.source {
+            Source::Files => (SharedString::from(mention(&entry.value)), entry.title.clone()),
+            Source::Commands => {
+                let label = entry.value.strip_prefix("/skill:").filter(|s| !s.is_empty())
+                    .map_or_else(|| entry.value.clone(), |name| name.to_owned().into());
+                (entry.value.clone(), label)
+            }
         };
+        let end = t.range.start + literal.len();
+        let token = InlineToken::new(literal.clone(), literal).with_label(label);
         let range = t.range.clone();
         self.composer.update(cx, |s, cx| {
-            let text = s.text();
-            let whitespace = text.chars_at(range.end).next().filter(|c| c.is_whitespace());
-            if whitespace.is_none() { value.push(' '); }
-            let end = range.start + value.len() + whitespace.map_or(0, char::len_utf8);
-            let utf16 = text.offset_to_offset_utf16(range.start)..text.offset_to_offset_utf16(range.end);
-            s.replace_text_in_range(Some(utf16), &value, w, cx);
-            s.set_selected_range(end..end, cx);
+            let whitespace = s.text().chars_at(range.end).next().filter(|c| c.is_whitespace());
+            if s.replace_range_with_token(range, token, w, cx).is_ok() {
+                if let Some(space) = whitespace {
+                    s.set_selected_range(end + space.len_utf8()..end + space.len_utf8(), cx);
+                } else {
+                    s.replace_text_in_range(None, " ", w, cx);
+                }
+            }
         });
         self.focus(w, cx);
         self.sync_completion(true, w, cx);

@@ -28,13 +28,13 @@ fn token(id: usize) -> InlineToken {
     InlineToken::new(id.to_string(), format!("[Imagem #{id}]"))
 }
 
-fn id(span: &InlineTokenSpan) -> usize {
-    span.token().id().parse().expect("chat image token ID")
+fn image_id(span: &InlineTokenSpan) -> Option<usize> {
+    span.token().id().parse().ok()
 }
 
 impl Attachments {
     pub(super) fn sync(&mut self, spans: &[InlineTokenSpan]) -> bool {
-        let ids = spans.iter().map(id);
+        let ids = spans.iter().filter_map(image_id);
         if ids.clone().eq(self.visible.iter().copied()) {
             return false;
         }
@@ -52,8 +52,12 @@ impl Attachments {
     }
 
     pub(super) fn problem(&self, support: Option<bool>) -> Option<&'static str> {
-        if !self.visible.is_empty() && support == Some(false) {
-            return Some("O agente não aceita imagens. Remova os anexos.");
+        if !self.visible.is_empty() {
+            match support {
+                Some(false) => return Some("O agente não aceita imagens. Remova os anexos."),
+                None => return Some("Aguarde a conexão para enviar imagens."),
+                Some(true) => {}
+            }
         }
         self.visible.iter().find_map(|&id| self.image(id).err())
     }
@@ -63,12 +67,13 @@ impl Attachments {
         text: &str,
         spans: &[InlineTokenSpan],
     ) -> Result<Prompt, &'static str> {
-        let mut parts = Vec::with_capacity(spans.len() * 2 + 1);
+        let mut parts = Vec::with_capacity(self.visible.len() * 2 + 1);
         let mut start = 0;
         let mut remaining = MAX_PROMPT_IMAGE_BYTES;
         for span in spans {
+            let Some(id) = image_id(span) else { continue };
             let range = span.range();
-            let image = self.image(id(span))?;
+            let image = self.image(id)?;
             remaining = remaining.checked_sub(image.bytes.len()).ok_or(
                 "As imagens da mensagem ultrapassam 5 MiB. Remova uma imagem e tente novamente.",
             )?;
@@ -210,7 +215,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) -> bool {
         self.composer.update(cx, |s, cx| {
-            let Some(span) = s.tokens().iter().find(|span| id(span) == target) else {
+            let Some(span) = s.tokens().iter().find(|span| image_id(span) == Some(target)) else {
                 return false;
             };
             let range = span.range();
@@ -252,12 +257,16 @@ mod tests {
             slots: vec![ready(first.clone()), ready(second.clone())],
             ..Default::default()
         };
-        let text = "📎 [Imagem #1]: [Imagem #2] e [Imagem #1]!";
+        let text = "/skill:teste @arquivo 📎 [Imagem #1]: [Imagem #2] e [Imagem #1]!";
         let one = token(1);
         let two = token(2);
         let a = text.rfind(one.text().as_ref()).unwrap();
         let b = text.find(two.text().as_ref()).unwrap();
         let content = InputContent::new(text)
+            .with_token(0..12, InlineToken::new("/skill:teste", "/skill:teste").with_label("teste"))
+            .unwrap()
+            .with_token(13..21, InlineToken::new("@arquivo", "@arquivo"))
+            .unwrap()
             .with_token(a..a + one.text().len(), one)
             .unwrap()
             .with_token(b..b + two.text().len(), two)
@@ -268,7 +277,7 @@ mod tests {
         assert!(matches!(parts.as_slice(),
             [PromptPart::Text(before), PromptPart::Image { bytes: b, .. }, PromptPart::Text(between),
              PromptPart::Image { bytes: a, .. }, PromptPart::Text(after)]
-                if before == "📎 [Imagem #1]: " && Arc::ptr_eq(b, &second) && between == " e "
+                if before == "/skill:teste @arquivo 📎 [Imagem #1]: " && Arc::ptr_eq(b, &second) && between == " e "
                     && Arc::ptr_eq(a, &first) && after == "!"
         ));
         assert!(draft.take_previews().iter().map(|(id, _)| *id).eq([2, 1]));
