@@ -131,6 +131,11 @@ pub struct Review {
     commit_waiting: bool,
     revision: u64,
     watcher: Option<notify::RecommendedWatcher>,
+    /// While the folder has no repository: watches for `.git` appearing, as `git init`
+    /// creates it from any terminal.
+    awaiting: Option<notify::RecommendedWatcher>,
+    /// The last read found no repository in the folder or its parents.
+    uninitialized: bool,
     /// Activity arrived during a run; one trailing run follows it.
     pending: bool,
     /// A nudge is armed and will request a run when it fires.
@@ -198,6 +203,8 @@ impl Review {
             commit_waiting: false,
             revision: 0,
             watcher: None,
+            awaiting: None,
+            uninitialized: false,
             pending: false,
             armed: false,
             scheduled: false,
@@ -219,6 +226,7 @@ impl Review {
         } else {
             self.revision += 1;
             self.watcher = None;
+            self.awaiting = None;
             self.pending = false;
         }
         cx.notify();
@@ -283,13 +291,17 @@ impl Review {
         let watch = self.watcher.is_none();
         let previous = self.repo.clone();
         let task = cx.background_spawn(async move {
-            let repo = Snapshot::load(&folder, previous.as_deref())?;
+            let repo = match Snapshot::load(&folder, previous.as_deref()) {
+                Ok(repo) => repo,
+                // Git finds a repository through a `.git` here or in a parent folder.
+                Err(e) => return Err((e, folder.ancestors().all(|f| !f.join(".git").exists()))),
+            };
             let watcher = if watch {
                 Some(crate::changes::observe(&repo.root))
             } else {
                 None
             };
-            Ok::<_, anyhow::Error>((repo, watcher))
+            Ok((repo, watcher))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -311,17 +323,14 @@ impl Review {
                         if v.repo.is_none() {
                             v.info.clear();
                         }
+                        // A repository created since the last read also gives the
+                        // project its worktrees in the rail.
+                        let born = std::mem::take(&mut v.uninitialized);
+                        v.awaiting = None;
                         match watcher {
                             Some(Ok((watcher, events))) => {
                                 v.watcher = Some(watcher);
-                                cx.spawn(async move |this, cx| {
-                                    while events.recv().await.is_ok() {
-                                        if this.update(cx, |v, cx| v.nudge(cx)).is_err() {
-                                            break;
-                                        }
-                                    }
-                                })
-                                .detach();
+                                v.listen(events, cx);
                             }
                             Some(Err(e)) => {
                                 v.info = format!("Atualização automática indisponível: {e}")
@@ -339,15 +348,31 @@ impl Review {
                             }
                         }
                         let repo = Arc::new(repo);
-                        sync = Some((v.owner.clone(), v.folder.clone(), Arc::clone(&repo)));
+                        sync = Some((v.owner.clone(), v.folder.clone(), Arc::clone(&repo), born));
                         v.predicted = false;
                         v.repo = Some(repo);
                     }
-                    Err(e) => {
+                    Err((e, missing)) => {
                         v.repo = None;
                         v.predicted = false;
                         v.selected = None;
-                        v.info = format!("Não foi possível ler o repositório.\n{e}");
+                        v.uninitialized = missing;
+                        v.info = if missing {
+                            String::new()
+                        } else {
+                            format!("Não foi possível ler o repositório.\n{e}")
+                        };
+                        if v.awaiting.is_none() {
+                            match crate::changes::await_repository(&v.folder) {
+                                Ok((watcher, events)) => {
+                                    v.awaiting = Some(watcher);
+                                    v.listen(events, cx);
+                                }
+                                Err(e) => {
+                                    v.info = format!("Atualização automática indisponível: {e}")
+                                }
+                            }
+                        }
                     }
                 }
                 if std::mem::take(&mut v.pending) {
@@ -355,16 +380,40 @@ impl Review {
                 }
                 cx.notify()
             });
-            if let Some((owner, folder, repo)) = sync {
+            if let Some((owner, folder, repo, born)) = sync {
                 let _ = owner.update(cx, |p, cx| {
                     if p.directory == folder {
                         p.sync_diff(&repo, cx);
+                    }
+                    if born && p.prefs.folders.contains(&folder) {
+                        p.load_trees(folder, cx);
                     }
                 });
             }
         })
         .detach();
         cx.notify();
+    }
+
+    /// Nudge a read for every batch of watcher events, until the watcher is dropped.
+    fn listen(&self, events: async_channel::Receiver<()>, cx: &mut Context<Self>) {
+        cx.spawn(async move |this, cx| {
+            while events.recv().await.is_ok() {
+                if this.update(cx, |v, cx| v.nudge(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+    }
+
+    /// Create the folder's repository with `main` as its first branch.
+    fn init_repository(&mut self, cx: &mut Context<Self>) {
+        let folder = self.folder.clone();
+        self.modify(cx, move || {
+            repository::init(&folder)?;
+            Ok(String::new())
+        });
     }
 
     pub(crate) fn select_comparison(&mut self, change: Option<&Change>, cx: &mut Context<Self>) {
@@ -1189,6 +1238,37 @@ impl Render for Review {
             .bg(rgb(PANEL))
             .text_color(rgb(TEXT));
         let Some(repo) = self.repo.clone() else {
+            if self.uninitialized {
+                return panel.child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .items_start()
+                        .gap(px(10.))
+                        .p_3()
+                        .child(
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child("Esta pasta ainda não é um repositório Git."),
+                        )
+                        .child(if self.busy {
+                            div()
+                                .text_color(rgb(MUTED))
+                                .child("Iniciando repositório…")
+                                .into_any_element()
+                        } else {
+                            primary_action(
+                                "git-init",
+                                "Iniciar repositório",
+                                cx.listener(|v, _, _, cx| v.init_repository(cx)),
+                            )
+                            .tooltip(|w, cx| {
+                                Tooltip::new("git init e git branch -M main").build(w, cx)
+                            })
+                            .into_any_element()
+                        }),
+                );
+            }
             return panel.child(
                 div()
                     .id("git-notice")

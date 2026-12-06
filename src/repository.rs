@@ -34,6 +34,12 @@ pub fn text(dir: &Path, args: &[&str]) -> Result<String> {
         .trim_end_matches(['\r', '\n'])
         .into())
 }
+/// Create a repository in `dir` whose first branch is `main`, whatever Git's default.
+pub fn init(dir: &Path) -> Result<()> {
+    run(dir, &["init"])?;
+    run(dir, &["branch", "-M", "main"])?;
+    Ok(())
+}
 /// Which comparison a change belongs to.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Side {

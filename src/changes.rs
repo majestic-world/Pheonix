@@ -45,3 +45,20 @@ pub fn observe(root: &Path) -> Result<(RecommendedWatcher, async_channel::Receiv
     }
     Ok((watcher, recv))
 }
+
+/// Watch `folder` for a repository appearing in it: `git init` writes `.git`, and the
+/// files inside it, from any terminal.
+pub fn await_repository(folder: &Path) -> Result<(RecommendedWatcher, async_channel::Receiver<()>)> {
+    let git = folder.join(".git");
+    let (send, recv) = async_channel::bounded(1);
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<Event>| {
+        let relevant = event.map_or(true, |e| {
+            !matches!(e.kind, EventKind::Access(_)) && e.paths.iter().any(|p| p.starts_with(&git))
+        });
+        if relevant {
+            let _ = send.try_send(());
+        }
+    })?;
+    watcher.watch(folder, RecursiveMode::Recursive)?;
+    Ok((watcher, recv))
+}
