@@ -4,7 +4,7 @@ use crate::{
     review::Review,
     tabs::{Closing, Content, Tab},
     theme::*,
-    workspace::{Entry, menu_entry},
+    workspace::{Entry, folder_name, menu_entry},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -377,6 +377,45 @@ impl Phoenix {
             )
     }
 
+    fn workspace_status(&self, cx: &Context<Self>) -> Stateful<Div> {
+        let directory = self.directory.clone();
+        let parent = directory.parent().and_then(|p| p.file_name());
+        let folder = div().id("footer-path").min_w_0().flex().items_center().gap(px(5.))
+            .child(icon("icons/folder.svg", MUTED, 14.))
+            .when_some(parent, |d, parent| d
+                .child(div().min_w_0().max_w(px(94.)).truncate().text_color(rgb(MUTED))
+                    .child(parent.to_string_lossy().into_owned()))
+                .child(icon("icons/chevron-right.svg", FAINT, 11.)))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
+                .text_color(rgb(TEXT)).child(folder_name(&directory)))
+            .tooltip(move |w, cx| Tooltip::new(directory.display().to_string()).build(w, cx));
+        let repo = self.review.as_ref().and_then(|review| review.read(cx).repo.as_ref());
+        div().id("workspace-status").role(Role::Group).aria_label("Status do projeto")
+            .flex_none().flex().items_center().h(px(34.)).px(px(9.)).gap(px(10.))
+            .border_t_1().border_color(rgb(LINE)).bg(rgb(RAISED)).text_size(px(12.))
+            .child(div().flex_1().min_w_0().flex().items_center().gap(px(9.)).overflow_hidden()
+                .child(folder)
+                .when_some(repo, |d, repo| {
+                    let branch = SharedString::from(repo.branch.clone());
+                    d.child(div().id("footer-branch").min_w_0().max_w(px(208.)).h(px(21.))
+                        .flex().items_center().gap(px(4.)).px(px(7.)).rounded(px(6.))
+                        .bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT)).text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(icon("icons/git-branch.svg", ACCENT, 12.))
+                        .child(div().min_w_0().truncate().child(branch.clone()))
+                        .tooltip(move |w, cx| Tooltip::new(branch.clone()).build(w, cx)))
+                }))
+            .child(div().w(px(1.)).h(px(14.)).flex_none().bg(rgb(SELECTED)))
+            .child(div().id("resources").role(Role::Button).aria_label("Gerenciador de recursos")
+                .tab_index(0).cursor_pointer().flex_none().flex().items_center()
+                .gap(px(6.)).h(px(25.)).px(px(6.)).rounded(px(6.))
+                .text_color(rgb(TEXT)).font_weight(FontWeight::MEDIUM)
+                .hover(|d| d.bg(rgb(SELECTED))).focus_visible(|d| d.bg(rgb(FOCUS)))
+                .on_click(cx.listener(|v, _, w, cx| v.open_resources(w, cx)))
+                .child(icon("icons/activity.svg", MUTED, 14.)).child("Recursos")
+                .child(icon("icons/chevron-up.svg", MUTED, 11.)))
+    }
+
     pub(crate) fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let width = f32::from(w.viewport_size().width);
         let nav = self.show_nav.unwrap_or(width >= 780.);
@@ -536,60 +575,6 @@ impl Phoenix {
                 .p_2()
                 .child(self.surface(cx))
         };
-        let branch = self
-            .review
-            .as_ref()
-            .and_then(|r| r.read(cx).repo.as_ref().map(|repo| repo.branch.clone()));
-        let full_path = self.directory.display().to_string();
-        let path = std::env::var("USERPROFILE")
-            .ok()
-            .and_then(|home| {
-                let rest = full_path.strip_prefix(home.as_str())?;
-                (rest.is_empty() || rest.starts_with('\\')).then(|| format!("~{rest}"))
-            })
-            .unwrap_or_else(|| full_path.clone());
-        let footer = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .h(px(28.))
-            .px(px(10.))
-            .gap(px(10.))
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .text_size(px(12.))
-            // Brighter than MUTED so the branch and path read at a glance.
-            .text_color(rgb(0xc4c5ce))
-            .child(
-                div().flex_1().min_w_0().flex().items_center().gap(px(5.))
-                    .when_some(branch, |d, branch| {
-                        d.child(icon("icons/git-branch.svg", MUTED, 13.))
-                            .child(div().min_w_0().truncate().child(branch))
-                    }),
-            )
-            .child(
-                div().id("resources").role(Role::Button).aria_label("Gerenciador de recursos")
-                    .tab_index(0).focus_visible(|d| d.bg(rgb(FOCUS))).cursor_pointer()
-                    .flex_none().flex().items_center().gap(px(5.)).px(px(6.)).h(px(22.))
-                    .rounded(px(5.)).hover(|d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-                    .on_click(cx.listener(|v, _, w, cx| v.open_resources(w, cx)))
-                    .child(icon("icons/activity.svg", MUTED, 13.))
-                    .child("Recursos"),
-            )
-            .child(
-                div()
-                    .id("footer-path")
-                    .flex_1()
-                    .justify_end()
-                    .min_w_0()
-                    .flex()
-                    .items_center()
-                    .gap(px(5.))
-                    .text_color(rgb(0xb3b4be))
-                    .tooltip(move |w, cx| Tooltip::new(full_path.clone()).build(w, cx))
-                    .child(icon("icons/folder.svg", MUTED, 13.))
-                    .child(div().min_w_0().truncate().child(path)),
-            );
         let center = div()
             .h_full()
             .min_w_0()
@@ -618,7 +603,7 @@ impl Phoenix {
                 d.child(div().px_3().child(self.composing.clone()))
             })
             .child(body)
-            .child(footer);
+            .child(self.workspace_status(cx));
         let mut layout = div()
             .flex_1()
             .min_h_0()
