@@ -693,14 +693,18 @@ impl Phoenix {
                 .border_color(rgb(LINE))
                 .overflow_hidden()
                 .child(bar)
+                // Cached: terminal output re-renders the window every frame, and these
+                // panels only change when they notify themselves.
                 .when(show_files, |d| {
-                    d.child(section().child(self.explorer.as_ref().unwrap().clone()))
+                    let explorer = self.explorer.as_ref().unwrap().clone();
+                    d.child(section().child(explorer.cached(StyleRefinement::default().size_full())))
                 })
                 .when(self.inspector_mode == InspectorMode::Split, |d| {
                     d.child(div().h(px(1.)).flex_none().bg(rgb(LINE)))
                 })
                 .when(show_git, |d| {
-                    d.child(section().child(self.review.as_ref().unwrap().clone()))
+                    let review = self.review.as_ref().unwrap().clone();
+                    d.child(section().child(review.cached(StyleRefinement::default().size_full())))
                 });
             layout = layout.child(pane);
         }

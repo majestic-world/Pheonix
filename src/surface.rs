@@ -210,7 +210,19 @@ impl Phoenix {
     }
 
     fn hover_link(&mut self, p: Point<Pixels>, held: bool, cx: &mut Context<Self>) {
-        let link = held.then(|| self.link_at(p)).flatten();
+        // Finding a link tests candidate paths on disk, and only another cell (or tab) can
+        // change the answer, so moves within one cell skip the search.
+        let cell = held
+            .then(|| {
+                let s = self.session()?;
+                Some((self.active, self.cell_at(p, &s.grid.lock().unwrap())))
+            })
+            .flatten();
+        if cell == self.link_cell {
+            return;
+        }
+        self.link_cell = cell;
+        let link = cell.and_then(|_| self.link_at(p));
         if link != self.link {
             self.link = link;
             cx.notify();

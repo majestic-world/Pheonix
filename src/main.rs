@@ -61,6 +61,8 @@ struct Phoenix {
     advance: f32,
     /// The file or folder path under the pointer while Ctrl is held.
     link: Option<surface::Link>,
+    /// The tab and cell `link` was last looked up for.
+    link_cell: Option<(u64, alacritty_terminal::index::Point)>,
     prefs: workspace::Preferences,
     tabs: Vec<tabs::Tab>,
     parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
@@ -382,6 +384,7 @@ fn main() {
                         origin: Point::default(),
                         advance: 8.,
                         link: None,
+                        link_cell: None,
                     };
                     phoenix.load_all_trees(cx);
                     phoenix
