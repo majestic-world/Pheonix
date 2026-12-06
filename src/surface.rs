@@ -33,6 +33,34 @@ fn color(c: Color) -> u32 {
 }
 const HEIGHT: f32 = 20.;
 
+/// Emit the solid parts of a Unicode block element in eighths of a terminal cell.
+/// Shaded blocks and ordinary text still use the font renderer.
+fn block_rects(c: char, mut rect: impl FnMut(u8, u8, u8, u8)) -> bool {
+    match c {
+        '▀' => rect(0, 0, 8, 4),
+        '▁'..='█' => rect(0, ('█' as u32 - c as u32) as u8, 8, 8),
+        '▉'..='▏' => rect(0, 0, ('▏' as u32 + 1 - c as u32) as u8, 8),
+        '▐' => rect(4, 0, 8, 8),
+        '▔' => rect(0, 0, 8, 1),
+        '▕' => rect(7, 0, 8, 8),
+        '▖'..='▟' => {
+            // Left/right masks for the top and bottom halves, in Unicode order.
+            const HALVES: [(u8, u8); 10] = [
+                (0, 1), (0, 2), (1, 0), (1, 3), (1, 2),
+                (3, 1), (3, 2), (2, 0), (2, 1), (2, 3),
+            ];
+            let (top, bottom) = HALVES[c as usize - '▖' as usize];
+            for (y, mask) in [(0, top), (4, bottom)] {
+                if mask != 0 {
+                    rect(if mask == 2 { 4 } else { 0 }, y, if mask == 1 { 4 } else { 8 }, y + 4);
+                }
+            }
+        }
+        _ => return false,
+    }
+    true
+}
+
 /// A file or folder path shown in the terminal, as a run of cells on one grid line.
 #[derive(PartialEq)]
 pub struct Link {
@@ -226,6 +254,8 @@ impl Phoenix {
                             let Some(s) = v.session() else { return };
                             let t = s.grid.lock().unwrap();
                             let content = t.renderable_content();
+                            let scale = w.scale_factor();
+                            let snap = |p: Pixels| px((f32::from(p) * scale).round() / scale);
                             for it in content.display_iter {
                                 let cell = it.cell;
                                 let col = it.point.column.0;
@@ -247,9 +277,14 @@ impl Phoenix {
                                     fg = 0x16151b;
                                     bg = 0xd0c8ea;
                                 }
+                                // Adjacent rectangles must share a physical pixel edge, even at fractional DPI.
+                                let corner = |x: u8, y: u8| point(
+                                    snap(b.origin.x + cw * (col as f32 + f32::from(x) / 8.)),
+                                    snap(b.origin.y + px(HEIGHT) * (row as f32 + f32::from(y) / 8.)),
+                                );
                                 if bg != color(Color::Named(NamedColor::Background)) {
                                     w.paint_quad(fill(
-                                        Bounds::new(origin, gpui::size(cw, px(HEIGHT))),
+                                        Bounds::from_corners(corner(0, 0), corner(8, 8)),
                                         rgb(bg),
                                     ));
                                 }
@@ -270,6 +305,14 @@ impl Phoenix {
                                         .flags
                                         .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
                                 {
+                                    continue;
+                                }
+                                if cell.zerowidth().is_none() && block_rects(cell.c, |x, y, right, bottom| {
+                                    w.paint_quad(fill(
+                                        Bounds::from_corners(corner(x, y), corner(right, bottom)),
+                                        rgb(fg),
+                                    ));
+                                }) {
                                     continue;
                                 }
                                 let mut text = cell.c.to_string();
