@@ -1,5 +1,5 @@
 use crate::{
-    repository::{self, Change, Patch},
+    repository::{self, Change, Patch, Side},
     theme::{LINE, MUTED, PANEL, RAISED, TEXT},
 };
 use gpui::{prelude::*, *};
@@ -46,11 +46,13 @@ enum Columns {
 
 impl Columns {
     fn new(change: &Change) -> Self {
-        let old_source = if change.staged { "HEAD" } else { "Índice" };
-        let new_source = if change.staged {
-            "Índice"
-        } else {
-            "Cópia de trabalho"
+        let (old_source, new_source): (String, String) = match &change.side {
+            Side::Index => ("HEAD".into(), "Índice".into()),
+            Side::Worktree => ("Índice".into(), "Cópia de trabalho".into()),
+            Side::Branch(fork) => (
+                format!("Base {}", fork.get(..7).unwrap_or(fork)),
+                "HEAD".into(),
+            ),
         };
         let old_path = change.previous.as_ref().unwrap_or(&change.path);
         match change.code {

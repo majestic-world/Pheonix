@@ -3,7 +3,8 @@
 use crate::{
     files::{self, Kind, guard_folders, invalid_name, kind, reason},
     modal::confirm,
-    theme::{ACCENT, FAINT, FOCUS, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT},
+    repository::{Side, Snapshot},
+    theme::{ACCENT, FAINT, FOCUS, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT, git_status},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -62,6 +63,18 @@ enum Listing {
     Loading,
     Ready(Vec<Arc<Entry>>),
     Failed(&'static str),
+}
+
+/// Whether a re-read folder shows the same entries, so an unchanged tree is not redrawn.
+fn same_listing(old: Option<&Listing>, new: &Listing) -> bool {
+    match (old, new) {
+        (Some(Listing::Ready(a)), Listing::Ready(b)) => {
+            a.len() == b.len()
+                && a.iter().zip(b).all(|(a, b)| a.path == b.path && a.kind == b.kind)
+        }
+        (Some(Listing::Failed(a)), Listing::Failed(b)) => a == b,
+        _ => false,
+    }
 }
 
 enum Row {
@@ -145,6 +158,8 @@ pub struct Explorer {
     revision: u64,
     edit: Option<Edit>,
     error: Option<SharedString>,
+    /// Git status code per changed file, and the strongest code below each changed folder.
+    git: HashMap<PathBuf, char>,
     owner: WeakEntity<crate::Phoenix>,
 }
 
@@ -181,6 +196,7 @@ impl Explorer {
             revision: 0,
             edit: None,
             error: None,
+            git: HashMap::new(),
             owner,
         };
         view.refresh(cx);
@@ -213,6 +229,90 @@ impl Explorer {
         self.folders.clear();
         self.load(self.root.clone(), cx);
         self.rebuild(cx);
+    }
+
+    /// Re-read the folders already shown, keeping the tree in place while it updates.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        let revision = self.revision;
+        let root = self.root.clone();
+        let paths: Vec<PathBuf> = self
+            .folders
+            .iter()
+            .filter(|(_, listing)| !matches!(listing, Listing::Loading))
+            .map(|(path, _)| path.clone())
+            .collect();
+        let task = cx.background_spawn(async move {
+            paths
+                .into_iter()
+                .map(|path| {
+                    let result = read_folder(&root, &path);
+                    (path, result)
+                })
+                .collect::<Vec<_>>()
+        });
+        cx.spawn(async move |this, cx| {
+            let results = task.await;
+            let _ = this.update(cx, |view, cx| {
+                if view.revision != revision {
+                    return;
+                }
+                let mut changed = false;
+                for (path, result) in results {
+                    let listing = match result {
+                        Ok(entries) => Listing::Ready(entries),
+                        Err(e) => Listing::Failed(reason(e)),
+                    };
+                    if !same_listing(view.folders.get(&path), &listing) {
+                        view.folders.insert(path, listing);
+                        changed = true;
+                    }
+                }
+                if changed {
+                    view.rebuild(cx);
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Take the repository's uncommitted changes as tree colors, and pick up files the
+    /// change that triggered this refresh may have added or removed.
+    pub fn sync_git(&mut self, repo: &Snapshot, cx: &mut Context<Self>) {
+        // Conflicts outrank modifications, which outrank deletions, additions and renames.
+        let rank = |code: char| match code {
+            'U' => 5,
+            'M' | 'T' => 4,
+            'D' => 3,
+            'A' | '?' => 2,
+            _ => 1,
+        };
+        let mut git: HashMap<PathBuf, char> = HashMap::new();
+        let mut mark = |path: PathBuf, code: char| {
+            let slot = git.entry(path).or_insert(code);
+            if rank(code) > rank(*slot) {
+                *slot = code;
+            }
+        };
+        for change in repo.files.iter().filter(|c| !matches!(c.side, Side::Branch(_))) {
+            // Rebuild the path from components so Git's slashes compare like Windows paths.
+            let path: PathBuf = repo
+                .root
+                .components()
+                .chain(Path::new(&change.path).components())
+                .collect();
+            for folder in path.ancestors().skip(1) {
+                if !folder.starts_with(&self.root) || folder == self.root {
+                    break;
+                }
+                mark(folder.to_owned(), change.code);
+            }
+            mark(path, change.code);
+        }
+        if git != self.git {
+            self.git = git;
+            cx.notify();
+        }
+        self.reload(cx);
     }
 
     fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
@@ -601,6 +701,7 @@ impl Explorer {
             return field.into_any_element();
         }
         let target = entry.clone();
+        let status = self.git.get(&entry.path).map(|&code| git_status(code));
         line.id(("explorer-row", index))
             .role(Role::Button)
             .aria_label(entry.name.clone())
@@ -637,7 +738,31 @@ impl Explorer {
                         MUTED
                     })),
             )
-            .child(div().min_w_0().truncate().child(entry.name.clone()))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when_some(status, |d, (tint, _)| d.text_color(rgb(tint)))
+                    .child(entry.name.clone()),
+            )
+            .when_some(status, |d, (tint, letter)| {
+                d.child(if entry.kind == Kind::Folder {
+                    div()
+                        .flex_none()
+                        .size(px(6.))
+                        .mr(px(3.))
+                        .rounded_full()
+                        .bg(rgb(tint))
+                } else {
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(tint))
+                        .child(letter.to_string())
+                })
+            })
             .on_click(cx.listener(move |view, _, window, cx| view.select(&target, window, cx)))
             .context_menu(Self::menu(
                 cx.weak_entity(),

@@ -1,29 +1,130 @@
+//! The Git panel: branch state, prepared and working-tree changes with line counts,
+//! the changes committed on the branch, commit and publish.
+//!
+//! Refreshing follows file-system activity the way Orca's source control does: a change
+//! arms one short nudge (a burst of writes never postpones it), runs are spaced by a
+//! minimum gap that grows with slow repositories, one trailing run follows activity
+//! during a run, and a slow safety poll covers events the watcher missed. Nothing runs
+//! while no Git consumer is shown.
 use crate::{
     Phoenix,
-    repository::{self, Change, Snapshot},
-    theme::{ACCENT, ACCENT_SOFT, FAINT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT},
+    modal::confirm,
+    repository::{self, Change, Snapshot, Stat},
+    theme::{
+        ACCENT, ACCENT_SOFT, FAINT, GIT_ADDED, GIT_DELETED, LINE, MUTED, PANEL, RAISED, SELECTED,
+        TEXT, UI_FONT, git_status,
+    },
     workspace::{action, primary_action},
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
-use gpui_kit::component::input::{Input, InputState};
-use std::{ops::Range, path::PathBuf, rc::Rc};
+use gpui_kit::component::{
+    Icon, IconName, Sizable,
+    button::{Button, ButtonVariants},
+    input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    tooltip::Tooltip,
+};
+use std::{
+    collections::HashSet,
+    ops::Range,
+    path::{Path, PathBuf},
+    sync::Arc,
+    time::{Duration, Instant},
+};
+
+/// Coalesce one burst of writes (an editor's atomic save, a formatter) into one nudge.
+const NUDGE_DELAY: Duration = Duration::from_millis(125);
+/// Sustained activity never runs Git back to back.
+const MIN_GAP: Duration = Duration::from_millis(1000);
+/// Catch changes the watcher missed, such as an overflowed event queue.
+const SAFETY_POLL: Duration = Duration::from_secs(60);
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum Section {
+    Staged,
+    Changes,
+    Branch,
+}
+
+impl Section {
+    fn title(self) -> &'static str {
+        match self {
+            Self::Staged => "Preparadas",
+            Self::Changes => "Alterações",
+            Self::Branch => "Commitado na branch",
+        }
+    }
+    fn row_label(self) -> &'static str {
+        match self {
+            Self::Staged => "Preparada",
+            Self::Changes => "Alteração",
+            Self::Branch => "Na branch",
+        }
+    }
+}
+
+enum Row {
+    Header(Section, usize),
+    Change(Section, usize),
+}
+
+/// Thousands grouped the Brazilian way: 2.449.
+fn grouped(n: u32) -> String {
+    let digits = n.to_string();
+    let mut out = String::new();
+    for (i, ch) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i) % 3 == 0 {
+            out.push('.');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn stat_label(stat: Stat) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .gap(px(4.))
+        .text_size(px(12.))
+        .when(stat.added > 0, |d| {
+            d.child(div().text_color(rgb(GIT_ADDED)).child(format!("+{}", grouped(stat.added))))
+        })
+        .when(stat.deleted > 0, |d| {
+            d.child(
+                div()
+                    .text_color(rgb(GIT_DELETED))
+                    .child(format!("-{}", grouped(stat.deleted))),
+            )
+        })
+}
 
 pub struct Review {
     pub folder: PathBuf,
-    pub(crate) repo: Option<Rc<Snapshot>>,
+    pub(crate) repo: Option<Arc<Snapshot>>,
     pub(crate) trees: crate::worktrees::Trees,
     owner: WeakEntity<Phoenix>,
     message: Entity<InputState>,
     selected: Option<Change>,
     pub(crate) info: String,
     visible: bool,
+    window_active: bool,
     pub(crate) busy: bool,
     reading: bool,
     revision: u64,
     watcher: Option<notify::RecommendedWatcher>,
+    /// Activity arrived during a run; one trailing run follows it.
     pending: bool,
+    /// A nudge is armed and will request a run when it fires.
+    armed: bool,
+    /// A paced run is waiting for the minimum gap.
+    scheduled: bool,
+    last_finish: Option<Instant>,
+    last_duration: Duration,
+    collapsed: HashSet<Section>,
 }
+
 impl Review {
     pub fn new(
         folder: PathBuf,
@@ -31,10 +132,32 @@ impl Review {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let message = cx.new(|cx| InputState::new(w, cx).placeholder("Mensagem do commit"));
+        let message = cx.new(|cx| {
+            InputState::new(w, cx).placeholder("Mensagem do commit (Enter para commitar)")
+        });
+        cx.subscribe_in(&message, w, |v, _, event: &InputEvent, w, cx| {
+            if matches!(event, InputEvent::PressEnter { .. }) {
+                v.commit(w, cx);
+            }
+        })
+        .detach();
         cx.observe_window_activation(w, |v, w, cx| {
-            if w.is_window_active() && v.visible && !v.busy {
+            v.window_active = w.is_window_active();
+            if v.window_active && v.visible && !v.busy {
                 v.refresh(cx)
+            }
+        })
+        .detach();
+        cx.spawn(async move |this, cx| {
+            loop {
+                cx.background_executor().timer(SAFETY_POLL).await;
+                let Ok(()) = this.update(cx, |v, cx| {
+                    if v.visible && v.window_active {
+                        v.request(cx);
+                    }
+                }) else {
+                    break;
+                };
             }
         })
         .detach();
@@ -47,13 +170,20 @@ impl Review {
             selected: None,
             info: String::new(),
             visible: false,
+            window_active: w.is_window_active(),
             busy: false,
             reading: false,
             revision: 0,
             watcher: None,
             pending: false,
+            armed: false,
+            scheduled: false,
+            last_finish: None,
+            last_duration: Duration::ZERO,
+            collapsed: HashSet::new(),
         }
     }
+
     pub fn set_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
         if self.visible == visible {
             return;
@@ -68,6 +198,50 @@ impl Review {
         }
         cx.notify();
     }
+
+    /// A file changed: arm one nudge unless one is already armed, so continuous writes
+    /// cannot keep postponing the refresh.
+    fn nudge(&mut self, cx: &mut Context<Self>) {
+        if self.armed || !self.visible || !self.window_active {
+            return;
+        }
+        self.armed = true;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(NUDGE_DELAY).await;
+            let _ = this.update(cx, |v, cx| {
+                v.armed = false;
+                v.request(cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Run when the minimum gap since the last run allows, or once the current run ends.
+    fn request(&mut self, cx: &mut Context<Self>) {
+        if self.busy || self.reading {
+            self.pending = true;
+            return;
+        }
+        let gap = MIN_GAP.max(self.last_duration);
+        let wait = self
+            .last_finish
+            .map_or(Duration::ZERO, |finish| (finish + gap).saturating_duration_since(Instant::now()));
+        if wait.is_zero() {
+            self.refresh(cx);
+        } else if !self.scheduled {
+            self.scheduled = true;
+            cx.spawn(async move |this, cx| {
+                cx.background_executor().timer(wait).await;
+                let _ = this.update(cx, |v, cx| {
+                    v.scheduled = false;
+                    v.request(cx);
+                });
+            })
+            .detach();
+        }
+    }
+
+    /// Read the repository now; user actions and newly shown panels do not wait.
     pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if !self.visible {
             return;
@@ -78,14 +252,14 @@ impl Review {
         }
         self.pending = false;
         self.reading = true;
+        let started = Instant::now();
         let revision = self.revision;
         let folder = self.folder.clone();
         let open = self.trees.open;
         let watch = self.watcher.is_none();
+        let previous = self.repo.clone();
         let task = cx.background_spawn(async move {
-            let mut repo = Snapshot::load(&folder)?;
-            // Keep Git's path order within each section of the virtual list.
-            repo.files.sort_by_key(|change| !change.staged);
+            let repo = Snapshot::load(&folder, previous.as_deref())?;
             let rows = if open {
                 crate::worktrees::list(&repo.root)?
             } else {
@@ -103,6 +277,8 @@ impl Review {
             let mut sync = None;
             let _ = this.update(cx, |v, cx| {
                 v.reading = false;
+                v.last_finish = Some(Instant::now());
+                v.last_duration = started.elapsed();
                 if !v.visible {
                     return;
                 }
@@ -121,16 +297,7 @@ impl Review {
                                 v.watcher = Some(watcher);
                                 cx.spawn(async move |this, cx| {
                                     while events.recv().await.is_ok() {
-                                        cx.background_executor()
-                                            .timer(std::time::Duration::from_millis(180))
-                                            .await;
-                                        while events.try_recv().is_ok() {}
-                                        if this
-                                            .update(cx, |v, cx| {
-                                                v.refresh(cx);
-                                            })
-                                            .is_err()
-                                        {
+                                        if this.update(cx, |v, cx| v.nudge(cx)).is_err() {
                                             break;
                                         }
                                     }
@@ -147,13 +314,14 @@ impl Review {
                             let current = repo
                                 .files
                                 .iter()
-                                .find(|c| c.path == selected.path && c.staged == selected.staged);
+                                .chain(&repo.committed)
+                                .find(|c| c.path == selected.path && c.side == selected.side);
                             if current != Some(selected) {
                                 v.selected = current.cloned();
                             }
                         }
-                        let repo = Rc::new(repo);
-                        sync = Some((v.owner.clone(), v.folder.clone(), Rc::clone(&repo)));
+                        let repo = Arc::new(repo);
+                        sync = Some((v.owner.clone(), v.folder.clone(), Arc::clone(&repo)));
                         v.repo = Some(repo);
                     }
                     Err(e) => {
@@ -163,7 +331,7 @@ impl Review {
                     }
                 }
                 if std::mem::take(&mut v.pending) {
-                    v.refresh(cx);
+                    v.request(cx);
                 }
                 cx.notify()
             });
@@ -178,50 +346,145 @@ impl Review {
         .detach();
         cx.notify();
     }
+
     pub(crate) fn select_comparison(&mut self, change: Option<&Change>, cx: &mut Context<Self>) {
         if self.selected.as_ref() != change {
             self.selected = change.cloned();
             cx.notify();
         }
     }
-    fn open_change(
-        this: &WeakEntity<Self>,
-        index: usize,
-        change: &Change,
-        w: &mut Window,
-        cx: &mut App,
-    ) {
-        let Ok(Some((owner, root))) = this.update(cx, |v, cx| {
-            let repo = v.repo.as_ref()?;
-            let owner = v.owner.upgrade()?;
-            if repo.files.get(index) != Some(change) || owner.read(cx).directory != v.folder {
-                return None;
-            }
-            v.selected = Some(change.clone());
-            cx.notify();
-            Some((owner, repo.root.clone()))
-        }) else {
+
+    fn open_change(&mut self, change: &Change, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let Some(owner) = self.owner.upgrade() else {
             return;
         };
-        owner.update(cx, |p, cx| p.open_diff(root, change.clone(), w, cx));
-    }
-    fn toggle_staged(&mut self, target: &Change, cx: &mut Context<Self>) {
-        let Some(repo) = &self.repo else { return };
-        if self.selected.as_ref() != Some(target) {
+        if owner.read(cx).directory != self.folder {
             return;
         }
+        self.selected = Some(change.clone());
+        let root = repo.root.clone();
+        let change = change.clone();
+        cx.notify();
+        owner.update(cx, |p, cx| p.open_diff(root, change, w, cx));
+    }
+
+    fn open_file(&mut self, change: &Change, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let path = repo.root.join(&change.path);
+        let _ = self
+            .owner
+            .update(cx, |p, cx| p.open_document(path, w, cx));
+    }
+
+    fn toggle_staged(&mut self, target: &Change, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
         let change = target.clone();
         self.modify(cx, move || {
             repository::stage(&root, &change)?;
-            Ok(if change.staged {
-                "Alteração retirada da preparação."
-            } else {
-                "Alteração preparada."
-            }
-            .into())
+            Ok(String::new())
         });
     }
+
+    fn stage_all(&mut self, staged: bool, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        self.modify(cx, move || {
+            if staged {
+                repository::unstage_all(&root)?;
+            } else {
+                repository::stage_all(&root)?;
+            }
+            Ok(String::new())
+        });
+    }
+
+    fn discard(&mut self, change: Change, w: &mut Window, cx: &mut Context<Self>) {
+        let detail = if change.code == '?' {
+            format!("{} é um arquivo novo e irá para a Lixeira.", change.path)
+        } else {
+            format!(
+                "As alterações não preparadas de {} serão perdidas.",
+                change.path
+            )
+        };
+        confirm(
+            "Descartar alterações?",
+            &detail,
+            "Descartar",
+            true,
+            w,
+            cx,
+            move |v, _, cx| {
+                let Some(repo) = &v.repo else { return };
+                let root = repo.root.clone();
+                v.modify(cx, move || {
+                    repository::discard(&root, &change)?;
+                    Ok("Alterações descartadas.".into())
+                });
+            },
+        );
+    }
+
+    fn commit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        if self.busy || !repo.files.iter().any(Change::staged) {
+            return;
+        }
+        let message = self.message.read(cx).value().to_string();
+        if message.trim().is_empty() {
+            self.info = "Escreva uma mensagem para criar o commit.".into();
+            cx.notify();
+            return;
+        }
+        let root = repo.root.clone();
+        let guard = repo.commit_guard();
+        self.busy = true;
+        self.revision += 1;
+        let task = cx.background_spawn(async move {
+            repository::commit_index(&root, guard?, &message)
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |v, w, cx| {
+                v.busy = false;
+                v.info = match result {
+                    Ok(()) => {
+                        // A failed commit keeps its message for another try.
+                        v.message.update(cx, |input, cx| input.set_value("", w, cx));
+                        "Commit criado.".into()
+                    }
+                    Err(e) => format!("Falha na operação do Git: {e}"),
+                };
+                v.refresh(cx);
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    fn push(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        let branch = repo.branch.clone();
+        let publish = repo.upstream.is_none().then(|| repo.remote.clone()).flatten();
+        let published = publish.is_some();
+        self.info = if published {
+            "Publicando branch…".into()
+        } else {
+            "Enviando commits…".into()
+        };
+        self.modify(cx, move || {
+            repository::push(&root, &branch, publish.as_deref())?;
+            Ok(if published {
+                "Branch publicada.".into()
+            } else {
+                "Commits enviados.".into()
+            })
+        });
+    }
+
     pub(crate) fn modify(
         &mut self,
         cx: &mut Context<Self>,
@@ -247,146 +510,433 @@ impl Review {
         cx.notify();
     }
 }
+
 impl Review {
-    fn change_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn rows(&self) -> Vec<Row> {
         let Some(repo) = &self.repo else {
             return Vec::new();
         };
-        let staged = repo.files.partition_point(|change| change.staged);
-        range
-            .filter_map(|row| {
-                let section = if row == 0 {
-                    Some(("Preparadas", staged))
-                } else if row == staged + 1 {
-                    Some(("Não preparadas", repo.files.len() - staged))
-                } else {
-                    None
-                };
-                if let Some((label, count)) = section {
-                    return Some(
-                        div()
-                            .w_full()
-                            .h(px(30.))
-                            .px_3()
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .justify_between()
-                            .text_xs()
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(rgb(FAINT))
-                            .bg(rgb(PANEL))
-                            .child(label)
-                            .child(count.to_string())
-                            .into_any_element(),
-                    );
+        let staged = repo.files.partition_point(Change::staged);
+        let sections = [
+            (Section::Staged, 0..staged),
+            (Section::Changes, staged..repo.files.len()),
+            (Section::Branch, 0..repo.committed.len()),
+        ];
+        let mut rows = Vec::new();
+        for (section, range) in sections {
+            if range.is_empty() {
+                continue;
+            }
+            rows.push(Row::Header(section, range.len()));
+            if !self.collapsed.contains(&section) {
+                rows.extend(range.map(|i| Row::Change(section, i)));
+            }
+        }
+        rows
+    }
+
+    fn change(&self, section: Section, index: usize) -> Option<&Change> {
+        let repo = self.repo.as_ref()?;
+        match section {
+            Section::Branch => repo.committed.get(index),
+            _ => repo.files.get(index),
+        }
+    }
+
+    fn header_row(&self, section: Section, count: usize, cx: &Context<Self>) -> AnyElement {
+        let collapsed = self.collapsed.contains(&section);
+        let bulk = match section {
+            Section::Staged => Some(("Despreparar tudo", "icons/minus.svg", true)),
+            Section::Changes => Some(("Preparar tudo", "icons/plus.svg", false)),
+            Section::Branch => None,
+        };
+        let base = (section == Section::Branch)
+            .then(|| self.repo.as_ref()?.base.as_ref().map(|b| b.name.clone()))
+            .flatten();
+        div()
+            .id(("git-section", section as usize))
+            .role(Role::Button)
+            .aria_label(format!("{} ({count})", section.title()))
+            .aria_expanded(!collapsed)
+            .w_full()
+            .h(px(32.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(RAISED)))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if !v.collapsed.remove(&section) {
+                    v.collapsed.insert(section);
                 }
-                let index = if row <= staged { row - 1 } else { row - 2 };
-                let change = repo.files.get(index)?;
-                let side = if change.staged {
-                    "Preparada"
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
                 } else {
-                    "Alteração"
-                };
-                let item = change.clone();
-                let review = cx.weak_entity();
-                let selected = self.selected.as_ref() == Some(change);
-                let file = div()
-                    .id(("git-file", index))
-                    .role(Role::Button)
-                    .aria_label(format!("{side}: {}", change.path))
-                    .h(px(32.))
+                    IconName::ChevronDown
+                })
+                .size(px(13.))
+                .text_color(rgb(MUTED)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child(section.title()),
+            )
+            .child(
+                div()
+                    .px(px(6.))
+                    .rounded_full()
+                    .bg(rgb(SELECTED))
+                    .text_size(px(11.))
+                    .text_color(rgb(MUTED))
+                    .child(count.to_string()),
+            )
+            .child(div().flex_1())
+            .when_some(base, |d, base| {
+                d.child(
+                    div()
+                        .text_size(px(11.))
+                        .text_color(rgb(FAINT))
+                        .child(format!("desde {base}")),
+                )
+            })
+            .when_some(bulk.filter(|_| !self.busy), |d, (label, glyph, staged)| {
+                d.child(
+                    Button::new(("git-bulk", section as usize))
+                        .ghost()
+                        .xsmall()
+                        .icon(Icon::empty().path(glyph))
+                        .tooltip(label)
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            cx.stop_propagation();
+                            v.stage_all(staged, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn change_row(
+        &self,
+        row: usize,
+        section: Section,
+        change: &Change,
+        cx: &Context<Self>,
+    ) -> AnyElement {
+        let (tint, letter) = git_status(change.code);
+        let path = Path::new(&change.path);
+        let name = path
+            .file_name()
+            .map_or_else(|| change.path.clone(), |n| n.to_string_lossy().into_owned());
+        let folder = path
+            .parent()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .filter(|p| !p.is_empty());
+        let selected = self.selected.as_ref() == Some(change);
+        let group: SharedString = format!("git-row-{row}").into();
+        let open = change.clone();
+        let mut tip = change.path.clone();
+        if let Some(previous) = &change.previous {
+            tip = format!("{previous} → {tip}");
+        }
+        let toggle = (section != Section::Branch && !self.busy).then(|| {
+            let target = change.clone();
+            let (label, glyph) = if section == Section::Staged {
+                ("Despreparar", "icons/minus.svg")
+            } else {
+                ("Preparar", "icons/plus.svg")
+            };
+            div()
+                .id(("git-toggle", row))
+                .role(Role::Button)
+                .aria_label(format!("{label}: {}", change.path))
+                .size(px(22.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(5.))
+                .opacity(if selected { 1. } else { 0. })
+                .group_hover(group.clone(), |s| s.opacity(1.))
+                .hover(|s| s.bg(rgb(LINE)))
+                .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    cx.stop_propagation();
+                    v.toggle_staged(&target, cx);
+                }))
+                .child(svg().path(glyph).size(px(14.)).text_color(rgb(TEXT)))
+        });
+        div()
+            .id(("git-file", row))
+            .group(group)
+            .role(Role::Button)
+            .aria_label(format!("{}: {}", section.row_label(), change.path))
+            .aria_selected(selected)
+            .w_full()
+            .h(px(30.))
+            .pl(px(28.))
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(selected, |d| d.bg(rgb(ACCENT_SOFT)))
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(RAISED))))
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .on_click(cx.listener(move |v, _, w, cx| v.open_change(&open, w, cx)))
+            .child(
+                Icon::new(IconName::File)
+                    .size(px(14.))
+                    .text_color(rgb(tint)),
+            )
+            .child(
+                div()
+                    .flex_none()
+                    .max_w(relative(0.6))
+                    .truncate()
+                    .text_color(rgb(if change.code == 'D' { MUTED } else { TEXT }))
+                    .when(change.code == 'D', |d| d.line_through())
+                    .child(name),
+            )
+            .child(
+                div()
                     .flex_1()
                     .min_w_0()
-                    .flex()
-                    .items_center()
-                    .px_3()
-                    .gap_2()
-                    .cursor_pointer()
-                    .hover(|s| s.bg(rgb(RAISED)))
-                    .on_click(move |_, w, cx| Self::open_change(&review, index, &item, w, cx))
-                    .child(
-                        div()
-                            .w(px(18.))
-                            .flex_shrink_0()
-                            .text_color(rgb(ACCENT))
-                            .child(change.code.to_string()),
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(FAINT))
+                    .children(folder),
+            )
+            .children(change.stat.map(stat_label))
+            .children(toggle)
+            .child(
+                div()
+                    .flex_none()
+                    .w(px(12.))
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(tint))
+                    .child(letter.to_string()),
+            )
+            .context_menu(Self::menu(cx.weak_entity(), section, change.clone()))
+            .into_any_element()
+    }
+
+    fn menu(
+        this: WeakEntity<Self>,
+        section: Section,
+        change: Change,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        move |menu, _, _| {
+            let item = |label: &'static str,
+                        icon: &'static str,
+                        run: Box<dyn Fn(&mut Review, &mut Window, &mut Context<Review>)>| {
+                let this = this.clone();
+                PopupMenuItem::new(label)
+                    .icon(Icon::empty().path(icon))
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |view, cx| run(view, window, cx));
+                    })
+            };
+            let (diff, file, toggle, discard, copy, reveal) = (
+                change.clone(),
+                change.clone(),
+                change.clone(),
+                change.clone(),
+                change.clone(),
+                change.clone(),
+            );
+            let mut menu = menu.item(item(
+                "Abrir comparação",
+                "icons/git-compare.svg",
+                Box::new(move |v, w, cx| v.open_change(&diff, w, cx)),
+            ));
+            if change.code != 'D' {
+                menu = menu.item(item(
+                    "Abrir arquivo",
+                    "icons/file-pen.svg",
+                    Box::new(move |v, w, cx| v.open_file(&file, w, cx)),
+                ));
+            }
+            if section != Section::Branch {
+                menu = menu.separator().item(item(
+                    if section == Section::Staged {
+                        "Despreparar"
+                    } else {
+                        "Preparar"
+                    },
+                    if section == Section::Staged {
+                        "icons/minus.svg"
+                    } else {
+                        "icons/plus.svg"
+                    },
+                    Box::new(move |v, _, cx| v.toggle_staged(&toggle, cx)),
+                ));
+            }
+            if section == Section::Changes && change.code != 'U' {
+                menu = menu.item(
+                    item(
+                        "Descartar alterações",
+                        "icons/undo-2.svg",
+                        Box::new(move |v, w, cx| v.discard(discard.clone(), w, cx)),
                     )
-                    .child(div().min_w_0().truncate().child(change.path.clone()));
-                Some(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .min_w_0()
-                        .h(px(32.))
-                        .when(selected, |row| {
-                            row.bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT))
-                        })
-                        .child(file)
-                        .when(selected && !self.busy, |row| {
-                            let target = change.clone();
-                            let label = if change.staged {
-                                "Despreparar"
-                            } else {
-                                "Preparar"
-                            };
-                            row.child(
-                                action(
-                                    "change-index",
-                                    label,
-                                    cx.listener(move |v, _, _, cx| v.toggle_staged(&target, cx)),
-                                )
-                                .flex_shrink_0(),
-                            )
-                        })
-                        .into_any_element(),
-                )
+                    .danger(),
+                );
+            }
+            menu.separator()
+                .item(item(
+                    "Copiar caminho relativo",
+                    "icons/copy.svg",
+                    Box::new(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(copy.path.clone()))
+                    }),
+                ))
+                .item(item(
+                    "Mostrar no Explorador de Arquivos",
+                    "icons/folder-search.svg",
+                    Box::new(move |v, _, cx| {
+                        let Some(repo) = &v.repo else { return };
+                        if let Err(e) = crate::files::reveal(&repo.root.join(&reveal.path), true) {
+                            v.info = format!("Não foi possível abrir o Explorador: {e}");
+                            cx.notify();
+                        }
+                    }),
+                ))
+        }
+    }
+
+    fn list_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+        let rows = self.rows();
+        range
+            .filter_map(|i| match rows.get(i)? {
+                Row::Header(section, count) => Some(self.header_row(*section, *count, cx)),
+                Row::Change(section, index) => {
+                    let change = self.change(*section, *index)?;
+                    Some(self.change_row(i, *section, change, cx))
+                }
             })
             .collect()
     }
 
-    fn commit_view(&self, cx: &Context<Self>, staged: bool) -> Div {
-        let footer = div()
+    fn summary(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
+        let totals = repo.totals();
+        let sync: Option<SharedString> = match (&repo.upstream, repo.ahead, repo.behind) {
+            (None, _, _) => Some("Sem upstream".into()),
+            (Some(_), 0, 0) => None,
+            (Some(_), ahead, behind) => Some(
+                [(ahead, "↑"), (behind, "↓")]
+                    .into_iter()
+                    .filter(|(n, _)| *n > 0)
+                    .map(|(n, arrow)| format!("{arrow}{n}"))
+                    .collect::<Vec<_>>()
+                    .join(" ")
+                    .into(),
+            ),
+        };
+        let root: SharedString = repo.root.display().to_string().into();
+        div()
+            .flex_none()
             .flex()
             .flex_col()
-            .flex_shrink_0()
-            .min_w_0()
-            .p_3()
-            .gap_2()
-            .border_t_1()
-            .border_color(rgb(LINE))
-            .child(Input::new(&self.message));
-        let button = if staged && !self.busy {
-            primary_action(
-                "commit",
-                "Criar commit",
-                cx.listener(|v, _, _, cx| {
-                    let Some(repo) = &v.repo else { return };
-                    let message = v.message.read(cx).value().to_string();
-                    if message.trim().is_empty() {
-                        v.info = "Escreva uma mensagem para criar o commit.".into();
-                        cx.notify();
-                        return;
-                    }
-                    let root = repo.root.clone();
-                    let guard = repo.commit_guard();
-                    v.modify(cx, move || {
-                        repository::commit_index(&root, guard?, &message)?;
-                        Ok("Commit criado.".into())
-                    });
-                }),
+            .gap(px(4.))
+            .px(px(12.))
+            .pt(px(10.))
+            .pb(px(8.))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(6.))
+                    .child(
+                        svg()
+                            .path("icons/git-branch.svg")
+                            .size(px(14.))
+                            .text_color(rgb(ACCENT)),
+                    )
+                    .child(
+                        div()
+                            .id("git-branch")
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .tooltip(move |w, cx| Tooltip::new(root.clone()).build(w, cx))
+                            .child(repo.branch.clone()),
+                    )
+                    .child(
+                        Button::new("refresh")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::RefreshCw)
+                            .tooltip("Atualizar")
+                            .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
+                    ),
             )
-            .into_any_element()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .text_size(px(12.))
+                    .text_color(rgb(FAINT))
+                    .children(sync)
+                    .child(div().flex_1())
+                    .child(stat_label(totals)),
+            )
+    }
+
+    fn commit_box(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
+        let staged = repo.files.iter().any(Change::staged);
+        let commit = if staged && !self.busy {
+            primary_action("commit", "Commit", cx.listener(|v, _, w, cx| v.commit(w, cx)))
+                .flex_1()
+                .into_any_element()
         } else {
             div()
-                .px_2()
-                .py_1()
+                .flex_1()
+                .flex()
+                .justify_center()
+                .py(px(4.))
+                .rounded(px(7.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .text_size(px(13.))
                 .text_color(rgb(FAINT))
-                .child("Criar commit")
+                .child(if repo.files.is_empty() {
+                    "Nada para commitar"
+                } else {
+                    "Prepare alterações para commitar"
+                })
                 .into_any_element()
         };
-        footer.child(div().flex().justify_end().child(button))
+        let push_label = match (&repo.upstream, &repo.remote) {
+            (None, Some(_)) => Some("Publicar branch".to_owned()),
+            (Some(_), _) if repo.ahead > 0 => Some(format!("Enviar ↑{}", repo.ahead)),
+            _ => None,
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(12.))
+            .pb(px(10.))
+            .child(Input::new(&self.message))
+            .child(
+                div()
+                    .flex()
+                    .gap(px(6.))
+                    .child(commit)
+                    .when_some(push_label.filter(|_| !self.busy), |d, label| {
+                        d.child(action("push", label, cx.listener(|v, _, _, cx| v.push(cx))))
+                    }),
+            )
     }
 }
 
@@ -400,72 +950,30 @@ impl Render for Review {
             .flex()
             .flex_col()
             .font_family(UI_FONT)
-            .text_sm()
+            .text_size(px(13.))
             .bg(rgb(PANEL))
             .text_color(rgb(TEXT));
-        let branch = self
-            .repo
-            .as_ref()
-            .map(|r| r.branch.as_str())
-            .unwrap_or(if self.reading {
-                "Lendo repositório…"
-            } else {
-                "Repositório"
-            });
-        panel = panel.child(
-            div()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap_2()
-                .p_3()
-                .flex_shrink_0()
-                .border_b_1()
-                .border_color(rgb(LINE))
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .min_w_0()
-                        .child(
-                            div()
-                                .text_xs()
-                                .text_color(rgb(FAINT))
-                                .child("Branch atual"),
-                        )
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_color(rgb(ACCENT))
-                                .child(branch.to_owned()),
-                        )
-                        .when_some(self.repo.as_ref(), |d, repo| {
-                            let root: SharedString = repo.root.display().to_string().into();
-                            let tip = root.clone();
-                            d.child(
-                                div()
-                                    .id("worktree-root")
-                                    .truncate()
-                                    .text_xs()
-                                    .text_color(rgb(MUTED))
-                                    .tooltip(move |w, cx| {
-                                        gpui_kit::component::tooltip::Tooltip::new(tip.clone())
-                                            .build(w, cx)
-                                    })
-                                    .child(root),
-                            )
-                        }),
-                )
-                .child(
-                    action(
-                        "refresh",
-                        "Atualizar",
-                        cx.listener(|v, _, _, cx| v.refresh(cx)),
-                    )
-                    .flex_shrink_0(),
-                ),
-        );
+        let Some(repo) = self.repo.clone() else {
+            return panel.child(
+                div()
+                    .id("git-notice")
+                    .p_3()
+                    .text_color(rgb(MUTED))
+                    .child(if self.info.is_empty() {
+                        if self.reading {
+                            "Lendo repositório…".to_owned()
+                        } else {
+                            "Repositório".to_owned()
+                        }
+                    } else {
+                        self.info.clone()
+                    }),
+            );
+        };
+        panel = panel.child(self.summary(&repo, cx));
+        if !self.trees.open {
+            panel = panel.child(self.commit_box(&repo, cx));
+        }
         if !self.info.is_empty() {
             panel = panel.child(
                 div()
@@ -473,15 +981,21 @@ impl Render for Review {
                     .max_h(px(84.))
                     .overflow_y_scroll()
                     .flex_shrink_0()
-                    .px_3()
-                    .py_2()
-                    .text_sm()
+                    .px(px(12.))
+                    .pb(px(8.))
+                    .text_size(px(12.))
                     .text_color(rgb(MUTED))
                     .child(self.info.clone()),
             );
         }
-        let Some(repo) = &self.repo else { return panel };
-        let mut tabs = div().flex().flex_shrink_0().gap_1().px_3().py_2();
+        let mut tabs = div()
+            .flex()
+            .flex_shrink_0()
+            .gap_1()
+            .px(px(12.))
+            .py(px(6.))
+            .border_t_1()
+            .border_color(rgb(LINE));
         for (id, label, trees) in [
             ("changes", "Alterações", false),
             ("trees", "Worktrees", true),
@@ -505,27 +1019,26 @@ impl Render for Review {
         if self.trees.open {
             return panel.child(self.trees_view(cx));
         }
-        if repo.files.is_empty() {
-            panel = panel.child(
+        let count = self.rows().len();
+        if count == 0 {
+            return panel.child(
                 div()
                     .flex_1()
                     .p_3()
                     .text_color(rgb(MUTED))
                     .child("Nenhuma alteração local."),
             );
-        } else {
-            panel = panel.child(
-                uniform_list(
-                    "git-changes",
-                    repo.files.len() + 2,
-                    cx.processor(|v, range, _, cx| v.change_rows(range, cx)),
-                )
-                .w_full()
-                .min_w_0()
-                .min_h_0()
-                .flex_1(),
-            );
         }
-        panel.child(self.commit_view(cx, repo.files.first().is_some_and(|c| c.staged)))
+        panel.child(
+            uniform_list(
+                "git-changes",
+                count,
+                cx.processor(|v, range, _, cx| v.list_rows(range, cx)),
+            )
+            .w_full()
+            .min_w_0()
+            .min_h_0()
+            .flex_1(),
+        )
     }
 }

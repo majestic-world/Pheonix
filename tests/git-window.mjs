@@ -35,11 +35,11 @@ export async function verifyIndex(computer, executable) {
     await pressButton(window,'Alteração: old.js');
     const tabs=(await window.find({role:'button',title:'Comparação: old.js'})).map(e=>e.title);
     assert.deepEqual(tabs.sort(),['Comparação: old.js (diff do índice)','Comparação: old.js (diff)'].sort());
-    await pressButton(window,'Preparada: old.js');await pressButton(window,'Despreparar');
+    await pressButton(window,'Preparada: old.js');await pressButton(window,'Despreparar: old.js');
     await waitTree(t=>t.includes('Alteração: old.js')&&!t.includes('Preparada: old.js'),'unstaged row');assert.equal(git('ls-files'),'');assert.equal(await readFile(original,'utf8'),second+'\n');
     await pressButton(window,'Alteração: old.js');await waitTree(t=>comparison(t,null,'second'),'untracked addition must show one column');
     git('add','old.js');git('commit','-m','initial');git('mv','old.js','renamed.js');await writeFile(renamed,third+'\n');
-    await pressButton(window,'Alteração: renamed.js');await waitTree(t=>comparison(t,'second','third'),'renamed worktree diff');await pressButton(window,'Preparar');
+    await pressButton(window,'Alteração: renamed.js');await waitTree(t=>comparison(t,'second','third'),'renamed worktree diff');await pressButton(window,'Preparar: renamed.js');
     await waitTree(t=>t.includes('Preparada: renamed.js')&&!t.includes('Alteração: renamed.js'),'stage renamed.js');assert.equal(git('show',':renamed.js'),third);assert.equal(git('diff','--name-only'),'');
     await writeFile(join(root,'bin.dat'),Buffer.from([0,1,2,3]));await waitTree(t=>t.includes('Alteração: bin.dat'),'automatic working-tree refresh');
     return {verified:['unborn index unstage preserves newer edits','RM worktree side stages new content','external index and working-tree refresh'],fixture:root};

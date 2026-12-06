@@ -397,7 +397,8 @@ impl Phoenix {
         }
         let git_visible = inspect && self.git_tab;
         let diff = self.active_diff().cloned();
-        let git_observed = git_visible || (diff.is_some() && !self.launcher_open);
+        // The file tree colors files by Git status, so it observes the repository too.
+        let git_observed = inspect || (diff.is_some() && !self.launcher_open);
         if git_observed && self.review.is_none() {
             let owner = cx.weak_entity();
             self.review = Some(cx.new(|cx| Review::new(self.directory.clone(), owner, w, cx)));
@@ -407,7 +408,11 @@ impl Phoenix {
         }
         if inspect && !self.git_tab && self.explorer.is_none() {
             let owner = cx.weak_entity();
-            self.explorer = Some(cx.new(|cx| Explorer::new(self.directory.clone(), owner, w, cx)));
+            let explorer = cx.new(|cx| Explorer::new(self.directory.clone(), owner, w, cx));
+            if let Some(repo) = self.review.as_ref().and_then(|r| r.read(cx).repo.clone()) {
+                explorer.update(cx, |e, cx| e.sync_git(&repo, cx));
+            }
+            self.explorer = Some(explorer);
         }
         let document = self.active_document();
         let launchpad = self.launcher_open || self.tabs.is_empty();

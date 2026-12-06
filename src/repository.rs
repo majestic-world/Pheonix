@@ -1,6 +1,7 @@
 use anyhow::{Context, Result, bail, ensure};
 use gpui_kit::component::diff::DiffFile;
 use std::{
+    collections::HashMap,
     io::Read,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -33,13 +34,45 @@ pub fn text(dir: &Path, args: &[&str]) -> Result<String> {
         .trim_end_matches(['\r', '\n'])
         .into())
 }
-#[derive(Clone, PartialEq, Eq)]
+/// Which comparison a change belongs to.
+#[derive(Clone, PartialEq, Eq, Debug)]
+pub enum Side {
+    /// HEAD → index: prepared for the next commit.
+    Index,
+    /// Index → working tree.
+    Worktree,
+    /// Committed on this branch since it left its base: merge-base → HEAD.
+    Branch(String),
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Stat {
+    pub added: u32,
+    pub deleted: u32,
+}
+
+#[derive(Clone, Debug)]
 pub struct Change {
     pub code: char,
     pub path: String,
     pub previous: Option<String>,
-    pub staged: bool,
+    pub side: Side,
+    /// Changed lines; `None` for binary files and files too large to count.
+    pub stat: Option<Stat>,
 }
+
+// A change keeps its identity while its line counts move, so an open comparison
+// refreshes in place instead of starting over.
+impl PartialEq for Change {
+    fn eq(&self, other: &Self) -> bool {
+        self.code == other.code
+            && self.path == other.path
+            && self.previous == other.previous
+            && self.side == other.side
+    }
+}
+impl Eq for Change {}
+
 impl Change {
     fn paths(&self) -> Vec<&str> {
         self.previous
@@ -48,54 +81,267 @@ impl Change {
             .chain(Some(self.path.as_str()))
             .collect()
     }
+    pub fn staged(&self) -> bool {
+        self.side == Side::Index
+    }
 }
+
+/// The branch this one is compared against, e.g. `origin/main`.
+#[derive(Clone)]
+pub struct Base {
+    pub name: String,
+    pub fork: String,
+}
+
 pub struct Snapshot {
     pub root: PathBuf,
     pub branch: String,
+    pub upstream: Option<String>,
+    pub ahead: u32,
+    pub behind: u32,
+    /// A remote to publish to when the branch has no upstream yet.
+    pub remote: Option<String>,
+    /// Index changes first, then working-tree changes, each in Git's path order.
     pub files: Vec<Change>,
+    pub base: Option<Base>,
+    pub committed: Vec<Change>,
     index: Option<Vec<u8>>,
     head: Option<String>,
 }
+
+/// One record of `git status --porcelain=v2 -z`, before it becomes changes.
+fn status_changes(raw: &[u8]) -> Result<(BranchInfo, Vec<Change>)> {
+    let mut info = BranchInfo::default();
+    let mut records = raw.split(|&c| c == 0);
+    let mut index = Vec::new();
+    let mut worktree = Vec::new();
+    while let Some(record) = records.next().filter(|r| !r.is_empty()) {
+        let record = std::str::from_utf8(record)?;
+        let change = |code: u8, path: &str, previous: Option<&str>, side: Side| Change {
+            code: code as char,
+            path: path.to_owned(),
+            previous: previous
+                .filter(|_| matches!(code, b'R' | b'C'))
+                .map(str::to_owned),
+            side,
+            stat: None,
+        };
+        let mut push = |xy: &[u8], path: &str, previous: Option<&str>| {
+            if xy[0] != b'.' {
+                index.push(change(xy[0], path, previous, Side::Index));
+            }
+            if xy[1] != b'.' {
+                worktree.push(change(xy[1], path, previous, Side::Worktree));
+            }
+        };
+        match record.as_bytes()[0] {
+            b'#' => info.read(record),
+            b'1' => {
+                let fields: Vec<_> = record.splitn(9, ' ').collect();
+                ensure!(fields.len() == 9, "Malformed git status");
+                push(fields[1].as_bytes(), fields[8], None);
+            }
+            b'2' => {
+                let fields: Vec<_> = record.splitn(10, ' ').collect();
+                ensure!(fields.len() == 10, "Malformed git status");
+                let previous = std::str::from_utf8(records.next().context("Missing rename source")?)?;
+                push(fields[1].as_bytes(), fields[9], Some(previous));
+            }
+            b'u' => {
+                let fields: Vec<_> = record.splitn(11, ' ').collect();
+                ensure!(fields.len() == 11, "Malformed git status");
+                worktree.push(change(b'U', fields[10], None, Side::Worktree));
+            }
+            b'?' => worktree.push(change(b'?', &record[2..], None, Side::Worktree)),
+            _ => {}
+        }
+    }
+    index.append(&mut worktree);
+    Ok((info, index))
+}
+
+#[derive(Default)]
+struct BranchInfo {
+    oid: Option<String>,
+    head: Option<String>,
+    upstream: Option<String>,
+    ahead: u32,
+    behind: u32,
+}
+impl BranchInfo {
+    fn read(&mut self, line: &str) {
+        let Some((key, value)) = line.strip_prefix("# ").and_then(|l| l.split_once(' ')) else {
+            return;
+        };
+        match key {
+            "branch.oid" if value != "(initial)" => self.oid = Some(value.to_owned()),
+            "branch.head" if value != "(detached)" => self.head = Some(value.to_owned()),
+            "branch.upstream" => self.upstream = Some(value.to_owned()),
+            "branch.ab" => {
+                for part in value.split(' ') {
+                    let count = |s: &str| s.parse().unwrap_or(0);
+                    if let Some(n) = part.strip_prefix('+') {
+                        self.ahead = count(n);
+                    } else if let Some(n) = part.strip_prefix('-') {
+                        self.behind = count(n);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Line counts from `git diff --numstat -z`, keyed by the new path.
+fn numstat(raw: &[u8]) -> Result<HashMap<String, Stat>> {
+    let mut stats = HashMap::new();
+    let mut records = raw.split(|&c| c == 0);
+    while let Some(record) = records.next().filter(|r| !r.is_empty()) {
+        let record = std::str::from_utf8(record)?;
+        let mut fields = record.splitn(3, '\t');
+        let (added, deleted, path) = (fields.next(), fields.next(), fields.next());
+        let path = match path {
+            // A rename lists its source and destination as the next two records.
+            Some("") => {
+                records.next();
+                std::str::from_utf8(records.next().context("Missing rename target")?)?
+            }
+            Some(path) => path,
+            None => continue,
+        };
+        // Binary files report "-" for both counts.
+        if let (Some(Ok(added)), Some(Ok(deleted))) =
+            (added.map(str::parse), deleted.map(str::parse))
+        {
+            stats.insert(path.to_owned(), Stat { added, deleted });
+        }
+    }
+    Ok(stats)
+}
+
+/// Lines in an untracked file, as Git would count them; binary and large files have none.
+fn untracked_stat(root: &Path, path: &str) -> Option<Stat> {
+    const LIMIT: u64 = 1024 * 1024;
+    let file = std::fs::File::open(root.join(path)).ok()?;
+    if file.metadata().ok()?.len() > LIMIT {
+        return None;
+    }
+    let mut bytes = Vec::new();
+    file.take(LIMIT).read_to_end(&mut bytes).ok()?;
+    if bytes.contains(&0) {
+        return None;
+    }
+    let breaks = bytes.iter().filter(|&&b| b == b'\n').count();
+    let open_tail = bytes.last().is_some_and(|&b| b != b'\n');
+    Some(Stat {
+        added: (breaks + usize::from(open_tail)) as u32,
+        deleted: 0,
+    })
+}
+
+/// The first of the usual default branches that exists, other than the current branch.
+fn find_base(root: &Path, branch: &str) -> Option<String> {
+    let remote_head = text(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
+    remote_head
+        .into_iter()
+        .chain(["origin/main", "origin/master", "main", "master"].map(String::from))
+        .filter(|name| name != branch)
+        .find(|name| {
+            run(root, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]).is_ok()
+        })
+}
+
+/// Changes committed on this branch since it forked from `base`.
+fn committed_changes(root: &Path, fork: &str) -> Result<Vec<Change>> {
+    let range = [fork, "HEAD"];
+    let names = run(root, &[&["diff", "-z", "--name-status", "--find-renames"][..], &range].concat())?;
+    let stats = numstat(&run(root, &[&["diff", "-z", "--numstat", "--find-renames"][..], &range].concat())?)?;
+    let mut records = names.split(|&c| c == 0);
+    let mut changes = Vec::new();
+    while let Some(status) = records.next().filter(|r| !r.is_empty()) {
+        let code = status[0];
+        let first = std::str::from_utf8(records.next().context("Missing path")?)?.to_owned();
+        let (path, previous) = if matches!(code, b'R' | b'C') {
+            let target = std::str::from_utf8(records.next().context("Missing rename target")?)?;
+            (target.to_owned(), Some(first))
+        } else {
+            (first, None)
+        };
+        changes.push(Change {
+            code: code as char,
+            stat: stats.get(&path).copied(),
+            path,
+            previous,
+            side: Side::Branch(fork.to_owned()),
+        });
+    }
+    Ok(changes)
+}
+
 impl Snapshot {
-    pub fn load(folder: &Path) -> Result<Self> {
+    /// Read the repository holding `folder`. Branch changes are reused from `previous`
+    /// while HEAD and the base have not moved.
+    pub fn load(folder: &Path, previous: Option<&Snapshot>) -> Result<Self> {
         let root = PathBuf::from(text(folder, &["rev-parse", "--show-toplevel"])?);
         let raw = run(
             &root,
-            &["status", "--porcelain=v1", "-z", "--untracked-files=all"],
+            &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
         )?;
-        let mut records = raw.split(|&c| c == 0);
-        let mut files = Vec::new();
-        while let Some(record) = records.next().filter(|r| !r.is_empty()) {
-            ensure!(record.len() >= 4, "Malformed git status");
-            let path = std::str::from_utf8(&record[3..])?.to_owned();
-            let previous = if record[..2].iter().any(|c| b"RC".contains(c)) {
-                Some(
-                    std::str::from_utf8(records.next().context("Missing rename source")?)?
-                        .to_owned(),
-                )
-            } else {
-                None
+        let (info, mut files) = status_changes(&raw)?;
+        let tracked = |side: Side| files.iter().any(|c| c.side == side && c.code != '?');
+        let staged_stats = if tracked(Side::Index) {
+            numstat(&run(&root, &["diff", "--cached", "--numstat", "-z"])?)?
+        } else {
+            HashMap::new()
+        };
+        let working_stats = if tracked(Side::Worktree) {
+            numstat(&run(&root, &["diff", "--numstat", "-z"])?)?
+        } else {
+            HashMap::new()
+        };
+        for change in &mut files {
+            change.stat = match (&change.side, change.code) {
+                (Side::Worktree, '?') => untracked_stat(&root, &change.path),
+                (Side::Index, _) => staged_stats.get(&change.path).copied(),
+                _ => working_stats.get(&change.path).copied(),
             };
-            for (i, &code) in record[..2].iter().enumerate() {
-                if code == b' ' || (code == b'?' && i == 0) {
-                    continue;
-                }
-                files.push(Change {
-                    code: code as char,
-                    path: path.clone(),
-                    previous: if matches!(code, b'R' | b'C') {
-                        previous.clone()
-                    } else {
-                        None
-                    },
-                    staged: i == 0,
-                });
-            }
         }
-        let head = text(&root, &["rev-parse", "--verify", "HEAD"]).ok();
-        let branch = text(&root, &["symbolic-ref", "--quiet", "--short", "HEAD"])
-            .or_else(|_| text(&root, &["rev-parse", "--short", "HEAD"]))?;
-        let index = if files.iter().any(|f| f.staged) {
+        let head = info.oid.clone();
+        let branch = match &info.head {
+            Some(name) => name.clone(),
+            None => text(&root, &["rev-parse", "--short", "HEAD"])?,
+        };
+        let (base, committed) = match (&head, find_base(&root, &branch)) {
+            (Some(_), Some(name)) => {
+                let fork = text(&root, &["merge-base", "HEAD", &name]).ok();
+                match fork {
+                    Some(fork) => {
+                        let reuse = previous.filter(|p| {
+                            p.head == head && p.base.as_ref().is_some_and(|b| b.fork == fork)
+                        });
+                        let committed = match reuse {
+                            Some(p) => p.committed.clone(),
+                            None => committed_changes(&root, &fork)?,
+                        };
+                        (Some(Base { name, fork }), committed)
+                    }
+                    None => (None, Vec::new()),
+                }
+            }
+            _ => (None, Vec::new()),
+        };
+        let remote = if info.upstream.is_none() && info.head.is_some() {
+            let remotes = text(&root, &["remote"])?;
+            let names: Vec<&str> = remotes.lines().collect();
+            names
+                .iter()
+                .find(|&&r| r == "origin")
+                .or(names.first())
+                .map(|r| r.to_string())
+        } else {
+            None
+        };
+        let index = if files.iter().any(Change::staged) {
             Some(index_signature(&root)?)
         } else {
             None
@@ -103,7 +349,13 @@ impl Snapshot {
         Ok(Self {
             root,
             branch,
+            upstream: info.upstream,
+            ahead: info.ahead,
+            behind: info.behind,
+            remote,
             files,
+            base,
+            committed,
             index,
             head,
         })
@@ -115,6 +367,16 @@ impl Snapshot {
                 .context("No committable index; stage changes or resolve conflicts")?,
             self.head.clone(),
         ))
+    }
+    /// Lines added and removed across the uncommitted changes.
+    pub fn totals(&self) -> Stat {
+        self.files
+            .iter()
+            .filter_map(|c| c.stat)
+            .fold(Stat { added: 0, deleted: 0 }, |t, s| Stat {
+                added: t.added + s.added,
+                deleted: t.deleted + s.deleted,
+            })
     }
 }
 fn index_signature(dir: &Path) -> Result<Vec<u8>> {
@@ -186,8 +448,14 @@ fn patch_bytes(dir: &Path, change: &Change, context: &str) -> Result<Option<Vec<
         } else {
             "--find-renames"
         });
-        if change.staged {
-            command.arg("--cached");
+        match &change.side {
+            Side::Index => {
+                command.arg("--cached");
+            }
+            Side::Branch(fork) => {
+                command.args([fork.as_str(), "HEAD"]);
+            }
+            Side::Worktree => {}
         }
         command.arg("--").args(change.paths());
     }
@@ -228,13 +496,44 @@ fn patch_bytes(dir: &Path, change: &Change, context: &str) -> Result<Option<Vec<
 }
 
 pub fn stage(dir: &Path, c: &Change) -> Result<()> {
-    let mut args = if !c.staged {
-        vec!["add", "-A", "--"]
-    } else {
-        vec!["reset", "-q", "--"]
+    let mut args = match c.side {
+        Side::Worktree => vec!["add", "-A", "--"],
+        Side::Index => vec!["reset", "-q", "--"],
+        Side::Branch(_) => bail!("Alterações já commitadas não podem ser preparadas."),
     };
     args.extend(c.paths());
     run(dir, &args)?;
+    Ok(())
+}
+/// Prepare every working-tree change, including new and deleted files.
+pub fn stage_all(dir: &Path) -> Result<()> {
+    run(dir, &["add", "-A"])?;
+    Ok(())
+}
+/// Return every prepared change to the working tree, which keeps its content.
+pub fn unstage_all(dir: &Path) -> Result<()> {
+    run(dir, &["reset", "-q", "--", "."])?;
+    Ok(())
+}
+/// Drop a working-tree change: tracked files return to their prepared or committed
+/// content; new files go to the Recycle Bin, where they can still be recovered.
+pub fn discard(dir: &Path, c: &Change) -> Result<()> {
+    ensure!(c.side == Side::Worktree, "Só alterações não preparadas podem ser descartadas.");
+    match c.code {
+        '?' => crate::files::recycle(dir, &dir.join(&c.path))?,
+        'U' => bail!("Resolva o conflito antes de descartar a alteração."),
+        _ => {
+            run(dir, &["checkout", "--", &c.path])?;
+        }
+    }
+    Ok(())
+}
+/// Send the branch to its upstream, or publish it to `remote` and track it there.
+pub fn push(dir: &Path, branch: &str, publish_to: Option<&str>) -> Result<()> {
+    match publish_to {
+        Some(remote) => run(dir, &["push", "--set-upstream", remote, branch])?,
+        None => run(dir, &["push"])?,
+    };
     Ok(())
 }
 pub fn commit_index(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str) -> Result<()> {
@@ -265,8 +564,9 @@ mod tests {
         let mut change = Change {
             path: path.into(),
             code: '?',
-            staged: false,
+            side: Side::Worktree,
             previous: None,
+            stat: None,
         };
         for quote in ["true", "false"] {
             run(root, &["config", "core.quotePath", quote])?;
@@ -281,18 +581,68 @@ mod tests {
         }
         run(root, &["add", "--", path])?;
         change.code = 'A';
-        change.staged = true;
+        change.side = Side::Index;
         let staged = patch(root, &change, None)?.unwrap();
         fs::write(root.join(path), "editada depois\n")?;
         assert!(patch(root, &change, Some(&staged.bytes))?.is_none());
         change.code = 'M';
-        change.staged = false;
+        change.side = Side::Worktree;
         let working = patch(root, &change, None)?.unwrap();
         let lines: Vec<_> = working.files[0]
             .source_lines()
             .map(|(_, text)| &**text)
             .collect();
         assert_eq!(lines, ["preparada", "editada depois"]);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_reads_sides_line_counts_and_branch_changes() -> Result<()> {
+        let repo = tempdir()?;
+        let root = repo.path();
+        let git = |args: &[&str]| run(root, args).map(drop);
+        git(&["init", "-b", "main"])?;
+        git(&["config", "user.name", "Phoenix"])?;
+        git(&["config", "user.email", "phoenix@example.invalid"])?;
+        git(&["config", "commit.gpgsign", "false"])?;
+        fs::write(root.join("base.txt"), "um\ndois\n")?;
+        fs::write(root.join("old name.txt"), "a\nb\nc\n")?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-qm", "base"])?;
+        git(&["switch", "-qc", "feature"])?;
+        fs::write(root.join("feature.rs"), "fn a() {}\nfn b() {}\n")?;
+        git(&["add", "feature.rs"])?;
+        git(&["commit", "-qm", "feature"])?;
+        git(&["mv", "old name.txt", "new name.txt"])?;
+        fs::write(root.join("base.txt"), "um\nDOIS\ntrês\n")?;
+        fs::write(root.join("novo arquivo.md"), "x\ny")?;
+
+        let snapshot = Snapshot::load(root, None)?;
+        assert_eq!(snapshot.branch, "feature");
+        let find = |path: &str, side: Side| {
+            snapshot.files.iter().find(|c| c.path == path && c.side == side).cloned()
+        };
+        let renamed = find("new name.txt", Side::Index).expect("staged rename");
+        assert_eq!((renamed.code, renamed.previous.as_deref()), ('R', Some("old name.txt")));
+        let edited = find("base.txt", Side::Worktree).expect("working-tree edit");
+        assert_eq!(edited.stat, Some(Stat { added: 2, deleted: 1 }));
+        let new = find("novo arquivo.md", Side::Worktree).expect("untracked file");
+        assert_eq!((new.code, new.stat), ('?', Some(Stat { added: 2, deleted: 0 })));
+        assert_eq!(snapshot.totals(), Stat { added: 4, deleted: 1 });
+
+        let base = snapshot.base.as_ref().expect("main is the base");
+        assert_eq!(base.name, "main");
+        let [committed] = snapshot.committed.as_slice() else {
+            panic!("one file committed on the branch");
+        };
+        assert_eq!((committed.code, committed.path.as_str()), ('A', "feature.rs"));
+        assert_eq!(committed.stat, Some(Stat { added: 2, deleted: 0 }));
+        let patch = patch(root, committed, None)?.unwrap();
+        assert_eq!(&**patch.files[0].path(), "feature.rs");
+
+        // Unchanged HEAD and base reuse the branch comparison.
+        let again = Snapshot::load(root, Some(&snapshot))?;
+        assert_eq!(again.committed, snapshot.committed);
         Ok(())
     }
 }

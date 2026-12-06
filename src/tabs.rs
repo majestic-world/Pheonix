@@ -3,7 +3,7 @@ use crate::{
     document::{Document, DocumentChanged},
     modal::confirm,
     patch_view::PatchView,
-    repository::{Change, Snapshot},
+    repository::{Change, Side, Snapshot},
 };
 use gpui::{prelude::*, *};
 use std::path::{Path, PathBuf};
@@ -26,7 +26,7 @@ pub(crate) enum Content {
     Diff {
         root: PathBuf,
         path: String,
-        staged: bool,
+        side: Side,
         title: SharedString,
         view: Entity<PatchView>,
     },
@@ -92,19 +92,24 @@ impl Phoenix {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let id = if let Some(tab) = self.tabs.iter().find(|t| matches!(&t.content, Content::Diff { root: dir, path, staged, .. } if dir == &root && path == &change.path && *staged == change.staged)) {
+        let id = if let Some(tab) = self.tabs.iter().find(|t| matches!(&t.content, Content::Diff { root: dir, path, side, .. } if dir == &root && path == &change.path && *side == change.side)) {
             if let Content::Diff { view, .. } = &tab.content {
                 view.update(cx, |v,cx|v.reload(Some(change),cx));
             }
             tab.id
         } else {
             let title = Path::new(&change.path).file_name().unwrap_or(change.path.as_ref()).to_string_lossy();
-            let title: SharedString = format!("{title} ({})", if change.staged { "diff do índice" } else { "diff" }).into();
+            let kind = match change.side {
+                Side::Index => "diff do índice",
+                Side::Worktree => "diff",
+                Side::Branch(_) => "diff da branch",
+            };
+            let title: SharedString = format!("{title} ({kind})").into();
             let path = change.path.clone();
-            let staged = change.staged;
+            let side = change.side.clone();
             let view = cx.new(|cx| PatchView::new(root.clone(), change, cx));
             self.next += 1;
-            self.tabs.push(Tab { id: self.next, content: Content::Diff { root, path, staged, title, view } });
+            self.tabs.push(Tab { id: self.next, content: Content::Diff { root, path, side, title, view } });
             self.next
         };
         self.focus_tab(id, w, cx);
@@ -116,7 +121,7 @@ impl Phoenix {
                 Content::Diff {
                     root,
                     path,
-                    staged,
+                    side,
                     view,
                     ..
                 },
@@ -127,11 +132,15 @@ impl Phoenix {
             let change = repo
                 .files
                 .iter()
-                .find(|c| c.path == *path && c.staged == *staged);
+                .chain(&repo.committed)
+                .find(|c| c.path == *path && c.side == *side);
             if let Some(review) = &self.review {
                 review.update(cx, |r, cx| r.select_comparison(change, cx));
             }
             view.update(cx, |v, cx| v.reload(change.cloned(), cx));
+        }
+        if let Some(explorer) = &self.explorer {
+            explorer.update(cx, |e, cx| e.sync_git(repo, cx));
         }
     }
 
