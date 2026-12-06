@@ -59,9 +59,11 @@ struct Phoenix {
     git_tab: bool,
     show_nav: Option<bool>,
     show_inspector: Option<bool>,
-    /// Projects whose worktrees are listed in the rail.
-    expanded_projects: HashSet<PathBuf>,
-    /// Last worktree listing per expanded project, or why Git could not list it.
+    /// Projects whose worktrees are hidden in the rail; the rest show them.
+    collapsed_projects: HashSet<PathBuf>,
+    /// The open "Criar worktree" dialog.
+    creator: Option<worktrees::Creator>,
+    /// Last worktree listing per project, or why Git could not list it.
     project_trees: HashMap<PathBuf, Result<Vec<worktrees::Tree>, String>>,
     launcher_open: bool,
     removing: Option<PathBuf>,
@@ -194,7 +196,7 @@ impl Render for Phoenix {
                 }
             }))
             .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {
-                if modal::is_open(cx) {
+                if modal::is_open(cx) || v.creator.is_some() {
                     cx.stop_propagation();
                     return;
                 }
@@ -277,7 +279,14 @@ fn main() {
                         weak.upgrade()
                             .is_none_or(|e| e.update(cx, |v, cx| v.may_exit(w, cx)))
                     });
-                    Phoenix {
+                    // Worktrees created or removed outside the IDE show up on return.
+                    cx.observe_window_activation(window, |v: &mut Phoenix, w, cx| {
+                        if w.is_window_active() {
+                            v.load_all_trees(cx);
+                        }
+                    })
+                    .detach();
+                    let mut phoenix = Phoenix {
                         focus,
                         workspace_focus,
                         removing: None,
@@ -292,7 +301,8 @@ fn main() {
                         git_tab: false,
                         show_nav: None,
                         show_inspector: None,
-                        expanded_projects: HashSet::new(),
+                        collapsed_projects: HashSet::new(),
+                        creator: None,
                         project_trees: HashMap::new(),
                         launcher_open: false,
                         tabs: Vec::new(),
@@ -306,7 +316,9 @@ fn main() {
                         origin: Point::default(),
                         advance: 8.,
                         link: None,
-                    }
+                    };
+                    phoenix.load_all_trees(cx);
+                    phoenix
                 })
             })
             .expect("open Phoenix window");

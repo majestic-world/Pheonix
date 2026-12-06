@@ -1,32 +1,43 @@
+//! Git worktrees of the projects in the rail: listing, the "Criar worktree" dialog and
+//! removal. Naming follows Orca: the name becomes the folder and the branch, and a new
+//! branch starts from a base that defaults to the remote's default branch.
 use crate::{
     Phoenix,
-    repository::{run, text},
-    review::Review,
-    theme::{ACCENT, ACCENT_SOFT, LINE, MUTED},
     modal::confirm,
-    workspace::action,
+    repository::{run, text},
+    theme::*,
+    workspace::{action, folder_name, primary_action},
 };
-use anyhow::{Context as _, Result, ensure};
+use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{prelude::*, *};
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::{
+    IndexPath,
+    input::{Input, InputEvent, InputState},
+    searchable_list::SearchableVec,
+    select::{Select, SelectState},
+};
+use rfd::AsyncFileDialog;
 use std::{
-    ops::Range,
+    env, fs,
     path::{Path, PathBuf},
 };
+
 #[derive(Clone)]
 pub struct Tree {
     pub(crate) path: PathBuf,
     pub(crate) branch: Option<String>,
     pub(crate) primary: bool,
-    locked: bool,
+    pub(crate) locked: bool,
 }
+
 pub fn list(root: &Path) -> Result<Vec<Tree>> {
     let raw = run(root, &["worktree", "list", "--porcelain", "-z"])?;
     let mut trees: Vec<Tree> = Vec::new();
     for field in std::str::from_utf8(&raw)?.split('\0') {
         if let Some(path) = field.strip_prefix("worktree ") {
             trees.push(Tree {
-                path: path.into(),
+                // Git prints forward slashes; the rest of the IDE shows Windows paths.
+                path: path.replace('/', "\\").into(),
                 branch: None,
                 primary: trees.is_empty(),
                 locked: false,
@@ -41,41 +52,142 @@ pub fn list(root: &Path) -> Result<Vec<Tree>> {
     }
     Ok(trees)
 }
-fn create(root: &Path, branch: &str, base: &str, dest: &Path, existing: bool) -> Result<()> {
+
+/// Letters, digits, `.`, `_` and `-` survive; any other run becomes one `-`, as in Orca.
+fn sanitize(segment: &str) -> String {
+    let mut out = String::new();
+    for c in segment.trim().chars() {
+        let c = if c.is_alphanumeric() || matches!(c, '.' | '_' | '-') {
+            c
+        } else {
+            '-'
+        };
+        if (c == '-' || c == '.') && out.ends_with(c) {
+            continue;
+        }
+        out.push(c);
+    }
+    out.trim_matches(['.', '-']).to_owned()
+}
+
+/// The folder and branch a worktree name produces. Branches keep `/` groups.
+fn names(name: &str) -> Result<(String, String)> {
+    let folder = sanitize(name);
+    ensure!(!folder.is_empty(), "Use letras ou números no nome da worktree.");
+    let stem = folder.split('.').next().unwrap_or_default().to_ascii_uppercase();
+    let device = matches!(stem.as_str(), "CON" | "PRN" | "AUX" | "NUL")
+        || (stem.len() == 4
+            && (stem.starts_with("COM") || stem.starts_with("LPT"))
+            && stem.as_bytes()[3].is_ascii_digit());
+    ensure!(!device, "{folder} é um nome reservado do Windows.");
+    let branch = name
+        .split('/')
+        .map(sanitize)
+        .filter(|s| !s.is_empty())
+        .collect::<Vec<_>>()
+        .join("/");
+    Ok((folder, branch))
+}
+
+/// `%USERPROFILE%\phoenix\<project>\<worktree>`; configurable later.
+pub fn default_location(project: &Path, folder: &str) -> PathBuf {
+    env::var_os("USERPROFILE")
+        .map(PathBuf::from)
+        .unwrap_or_default()
+        .join("phoenix")
+        .join(folder_name(project))
+        .join(folder)
+}
+
+/// Branches a worktree may start from, and the one Orca would pick: the remote's
+/// default branch, then main or master, then the current branch.
+fn bases(root: &Path) -> Result<(Vec<String>, Option<String>)> {
+    let raw = text(
+        root,
+        &[
+            "for-each-ref",
+            "--format=%(refname)%00%(symref)",
+            "refs/heads",
+            "refs/remotes",
+        ],
+    )?;
+    let mut refs = Vec::new();
+    let mut origin_head = None;
+    for line in raw.lines() {
+        let Some((name, target)) = line.split_once('\0') else {
+            continue;
+        };
+        if !target.is_empty() {
+            if name == "refs/remotes/origin/HEAD" {
+                origin_head = target.strip_prefix("refs/remotes/").map(str::to_owned);
+            }
+            continue;
+        }
+        if let Some(short) = name
+            .strip_prefix("refs/heads/")
+            .or_else(|| name.strip_prefix("refs/remotes/"))
+        {
+            refs.push(short.to_owned());
+        }
+    }
+    let present = |name: &str| refs.iter().any(|r| r == name);
+    let default = origin_head
+        .filter(|r| present(r))
+        .or_else(|| {
+            ["origin/main", "origin/master", "main", "master"]
+                .into_iter()
+                .find(|r| present(r))
+                .map(str::to_owned)
+        })
+        .or_else(|| text(root, &["symbolic-ref", "--quiet", "--short", "HEAD"]).ok())
+        .or_else(|| refs.first().cloned());
+    Ok((refs, default))
+}
+
+fn create(root: &Path, name: &str, base: &str, dest: &Path) -> Result<()> {
+    let (_, branch) = names(name)?;
     ensure!(
         dest.is_absolute(),
-        "O destino deve ser um caminho absoluto."
+        "Informe o local com o caminho completo, como C:\\pasta."
     );
+    ensure!(!dest.exists(), "{} já existe.", dest.display());
     ensure!(
-        !branch.starts_with('-')
-            && !branch.is_empty()
-            && text(root, &["check-ref-format", "--branch", branch])? == branch,
-        "Nome de branch inválido."
+        text(root, &["check-ref-format", "--branch", &branch]).is_ok_and(|b| b == branch),
+        "Nome de branch inválido: {branch}"
     );
-    let path = dest.to_str().context("Destino inválido.")?;
-    if existing {
-        run(
-            root,
-            &["show-ref", "--verify", &format!("refs/heads/{branch}")],
-        )?;
-        run(root, &["worktree", "add", "--", path, branch])?;
-    } else {
-        let commit = text(
-            root,
-            &[
-                "rev-parse",
-                "--verify",
-                "--end-of-options",
-                &format!("{base}^{{commit}}"),
-            ],
-        )?;
-        run(
-            root,
-            &["worktree", "add", "-b", branch, "--", path, &commit],
-        )?;
+    if run(
+        root,
+        &["show-ref", "--verify", "--quiet", &format!("refs/heads/{branch}")],
+    )
+    .is_ok()
+    {
+        bail!("A branch {branch} já existe. Escolha outro nome.");
     }
+    // Like Orca, a remote base starts from the remote's latest state when it is reachable.
+    if let Some((remote, remote_branch)) = base.split_once('/')
+        && text(root, &["remote"])?.lines().any(|r| r == remote)
+    {
+        let _ = run(root, &["fetch", "--no-tags", "--quiet", remote, remote_branch]);
+    }
+    let commit = text(
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{base}^{{commit}}"),
+        ],
+    )
+    .with_context(|| format!("Base inválida: {base}"))?;
+    if let Some(parent) = dest.parent() {
+        fs::create_dir_all(parent)
+            .with_context(|| format!("Não foi possível criar {}", parent.display()))?;
+    }
+    let path = dest.to_str().context("Local inválido.")?;
+    run(root, &["worktree", "add", "-b", &branch, "--", path, &commit])?;
     Ok(())
 }
+
 fn remove(root: &Path, target: &Tree) -> Result<()> {
     let current = list(root)?
         .into_iter()
@@ -104,308 +216,456 @@ fn remove(root: &Path, target: &Tree) -> Result<()> {
     )?;
     Ok(())
 }
-pub struct Trees {
-    pub open: bool,
-    creating: bool,
-    pub rows: Vec<Tree>,
-    branch: Entity<InputState>,
-    base: Entity<InputState>,
-    dest: Entity<InputState>,
-    existing: bool,
-    owner: WeakEntity<Phoenix>,
-}
-impl Trees {
-    pub fn new(owner: WeakEntity<Phoenix>, w: &mut Window, cx: &mut App) -> Self {
-        Self {
-            open: false,
-            creating: false,
-            rows: Vec::new(),
-            branch: cx.new(|cx| InputState::new(w, cx).placeholder("Nome da branch")),
-            base: cx.new(|cx| InputState::new(w, cx).placeholder("Base (HEAD)")),
-            dest: cx.new(|cx| InputState::new(w, cx).placeholder("Destino (opcional)")),
-            existing: false,
-            owner,
-        }
-    }
-}
-impl Review {
-    pub fn trees_view(&self, cx: &Context<Self>) -> Div {
-        let ts = &self.trees;
-        let mut view = div().flex().flex_col().flex_1().min_w_0().min_h_0();
-        let toggle = action(
-            "worktree-form",
-            if ts.creating {
-                "Voltar à lista"
-            } else {
-                "Nova worktree…"
-            },
-            cx.listener(|v, _, _, cx| {
-                v.trees.creating = !v.trees.creating;
-                cx.notify();
-            }),
-        );
-        view = view.child(div().flex().flex_shrink_0().px_3().py_2().child(toggle));
-        if !ts.creating {
-            return view.child(
-                uniform_list(
-                    "tree-list",
-                    ts.rows.len(),
-                    cx.processor(|v, range: Range<usize>, _, cx| {
-                        range.map(|i| v.tree_row(i, cx)).collect()
-                    }),
-                )
-                .min_h_0()
-                .min_w_0()
-                .flex_1(),
-            );
-        }
-        let mut modes = div().flex().flex_wrap().gap_1();
-        for (id, label, existing) in [
-            ("new-branch", "Nova branch", false),
-            ("existing-branch", "Branch existente", true),
-        ] {
-            modes = modes.child(
-                action(
-                    id,
-                    label,
-                    cx.listener(move |v, _, _, cx| {
-                        v.trees.existing = existing;
-                        cx.notify();
-                    }),
-                )
-                .when(ts.existing == existing, |b| {
-                    b.bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT))
-                }),
-            );
-        }
-        let mut form = div()
-            .flex()
-            .flex_col()
-            .px_3()
-            .py_2()
-            .gap_2()
-            .child(modes)
-            .child(Input::new(&ts.branch));
-        if !ts.existing {
-            form = form.child(Input::new(&ts.base));
-        }
-        form = form
-            .child(Input::new(&ts.dest))
-            .child(
-                div()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child("Sem destino, a nova pasta fica ao lado do repositório."),
-            )
-            .child(div().flex().child(action(
-                "create-tree",
-                "Criar worktree…",
-                cx.listener(|v, _, w, cx| {
-                    if v.busy {
-                        return;
-                    }
-                    let Some(repo) = &v.repo else { return };
-                    let root = repo.root.clone();
-                    let branch = v.trees.branch.read(cx).value().to_string();
-                    let base = v.trees.base.read(cx).value().to_string();
-                    let base = if base.trim().is_empty() {
-                        "HEAD".into()
-                    } else {
-                        base
-                    };
-                    let d = v.trees.dest.read(cx).value();
-                    let dest = if d.trim().is_empty() {
-                        root.with_file_name(format!(
-                            "{}-{}",
-                            root.file_name().unwrap_or_default().to_string_lossy(),
-                            branch.replace(['/', '\\'], "-")
-                        ))
-                    } else {
-                        PathBuf::from(d.as_str())
-                    };
-                    let existing = v.trees.existing;
-                    let detail = if existing {
-                        format!("Branch existente: {branch}")
-                    } else {
-                        format!("Nova branch: {branch}\nBase: {base}")
-                    };
-                    confirm(
-                        "Criar worktree?",
-                        &format!("{detail}\nDestino: {}", dest.display()),
-                        "Criar worktree",
-                        false,
-                        w,
-                        cx,
-                        move |v, _, cx| {
-                            v.modify(cx, move || {
-                                create(&root, &branch, &base, &dest, existing)?;
-                                Ok(format!("Worktree criada: {}", dest.display()))
-                            });
-                        },
-                    );
-                }),
-            )));
-        view.child(
-            div()
-                .id("worktree-fields")
-                .overflow_y_scroll()
-                .flex_1()
-                .min_h_0()
-                .child(form),
-        )
-    }
 
-    fn tree_row(&self, i: usize, cx: &Context<Self>) -> Div {
-        let tree = &self.trees.rows[i];
-        let detail = if tree.primary && tree.locked {
-            "Principal · Bloqueada"
-        } else if tree.primary {
-            "Principal"
-        } else if tree.locked {
-            "Bloqueada"
-        } else {
-            ""
-        };
-        let row = div()
-            .h(px(96.))
-            .w_full()
-            .min_w_0()
-            .overflow_hidden()
-            .px_3()
-            .py_1()
-            .flex()
-            .flex_col()
-            .justify_center()
-            .gap_1()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .child(
-                div()
-                    .flex()
-                    .min_w_0()
-                    .items_center()
-                    .gap_2()
-                    .child(
-                        div().min_w_0().flex_1().truncate().child(
-                            tree.branch
-                                .as_deref()
-                                .unwrap_or("HEAD destacado")
-                                .to_owned(),
-                        ),
-                    )
-                    .when(!detail.is_empty(), |b| {
-                        b.child(
-                            div()
-                                .flex_shrink_0()
-                                .text_xs()
-                                .text_color(rgb(ACCENT))
-                                .child(detail),
-                        )
-                    }),
-            )
-            .child(
-                div()
-                    .min_w_0()
-                    .truncate()
-                    .text_xs()
-                    .text_color(rgb(MUTED))
-                    .child(tree.path.display().to_string()),
-            );
-        let path = tree.path.clone();
-        let mut controls = div().flex().gap_2().child(action(
-            format!("open-tree-{i}"),
-            "Abrir",
-            cx.listener(move |v, _, w, cx| {
-                if !v.busy {
-                    let _ = v
-                        .trees
-                        .owner
-                        .update(cx, |p, cx| p.choose(path.clone(), w, cx));
-                }
-            }),
-        ));
-        if !tree.primary && !tree.locked {
-            let target = tree.clone();
-            controls = controls.child(action(
-                format!("remove-tree-{i}"),
-                "Remover…",
-                cx.listener(move |v, _, w, cx| {
-                    if v.busy {
-                        return;
-                    }
-                    let owner = v.trees.owner.clone();
-                    let Some(p) = owner.upgrade() else { return };
-                    let in_use = p.read(cx).uses_folder(&target.path);
-                    if in_use {
-                        v.info = "Encerre as sessões desta worktree antes de removê-la.".into();
-                        cx.notify();
-                        return;
-                    }
-                    let Some(repo) = &v.repo else { return };
-                    let root = repo.root.clone();
-                    let mut detail = format!("Remover {}?", target.path.display());
-                    if let Some(branch) = &target.branch {
-                        detail.push_str(&format!("\nA branch {branch} será mantida."));
-                    }
-                    let target = target.clone();
-                    confirm(
-                        "Remover worktree sem alterações?",
-                        &detail,
-                        "Remover",
-                        true,
-                        w,
-                        cx,
-                        move |v, w, cx| {
-                            if p.read(cx).uses_folder(&target.path) {
-                                v.info =
-                                    "Encerre as sessões desta worktree antes de removê-la.".into();
-                                cx.notify();
-                                return;
-                            }
-                            p.update(cx, |p, _| p.removing = Some(target.path.clone()));
-                            let original = v.trees.rows.first().map(|t| t.path.clone());
-                            let path = target.path.clone();
-                            v.busy = true;
-                            let task = cx.background_spawn(async move { remove(&root, &target) });
-                            cx.spawn_in(w, async move |this, cx| {
-                                let result = task.await;
-                                let ok = result.is_ok();
-                                let _ = owner.update_in(cx, |p, w, cx| {
-                                    p.removing = None;
-                                    if ok && p.directory.starts_with(&path) {
-                                        if let Some(orig) = original {
-                                            p.choose(orig, w, cx);
-                                        }
-                                    }
-                                    if ok {
-                                        p.parked.retain(|dir, _| !dir.starts_with(&path));
-                                    }
-                                });
-                                let _ = this.update(cx, |v, cx| {
-                                    v.info = result
-                                        .map(|_| "Worktree removida.".to_string())
-                                        .unwrap_or_else(|e| e.to_string());
-                                    v.busy = false;
-                                    v.refresh(cx);
-                                });
-                            })
-                            .detach();
-                            cx.notify();
-                        },
-                    );
-                }),
-            ));
-        }
-        row.child(controls)
-    }
+/// The open "Criar worktree" dialog.
+pub struct Creator {
+    project: PathBuf,
+    name: Entity<InputState>,
+    location: Entity<InputState>,
+    base: Entity<SelectState<SearchableVec<SharedString>>>,
+    /// The location follows the name until the user edits or picks it.
+    custom_location: bool,
+    loading: bool,
+    busy: bool,
+    error: Option<String>,
+    _events: Vec<Subscription>,
 }
+
 impl Phoenix {
     pub fn uses_folder(&self, path: &Path) -> bool {
         let inside = |p: &Path| {
             p.ancestors()
                 .any(|a| same_file::is_same_file(a, path).unwrap_or(true))
         };
-        self.terminals()
-            .any(|(dir, _, s)| s.running() && inside(dir))
+        self.terminals().any(|(dir, _, s)| s.running() && inside(dir))
+    }
+
+    /// Read a project's worktrees in the background; the rail keeps the last listing meanwhile.
+    pub fn load_trees(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        let task = cx.background_spawn({
+            let root = root.clone();
+            async move { list(&root).map_err(|e| e.to_string()) }
+        });
+        cx.spawn(async move |this, cx| {
+            let listing = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.project_trees.insert(root, listing);
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    pub fn load_all_trees(&mut self, cx: &mut Context<Self>) {
+        for root in self.prefs.folders.clone() {
+            self.load_trees(root, cx);
+        }
+    }
+
+    pub fn open_creator(&mut self, project: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let name = cx.new(|cx| InputState::new(w, cx).placeholder("Nome da worktree"));
+        let location = cx.new(|cx| {
+            let mut s = InputState::new(w, cx);
+            s.set_value(default_location(&project, "").display().to_string(), w, cx);
+            s
+        });
+        let base = cx.new(|cx| {
+            SelectState::new(SearchableVec::new(Vec::<SharedString>::new()), None, w, cx)
+                .searchable(true)
+        });
+        let events = vec![
+            cx.subscribe_in(&name, w, |v, _, e: &InputEvent, w, cx| match e {
+                InputEvent::Change => v.follow_name(w, cx),
+                InputEvent::PressEnter { .. } => v.create_tree(w, cx),
+                _ => {}
+            }),
+            cx.subscribe_in(&location, w, |v, _, e: &InputEvent, w, cx| match e {
+                // set_value never reports a change, so this is the user typing.
+                InputEvent::Change => {
+                    if let Some(c) = &mut v.creator {
+                        c.custom_location = true;
+                    }
+                }
+                InputEvent::PressEnter { .. } => v.create_tree(w, cx),
+                _ => {}
+            }),
+        ];
+        let task = cx.background_spawn({
+            let root = project.clone();
+            async move { bases(&root) }
+        });
+        let asked = project.clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |v, w, cx| {
+                let Some(c) = v.creator.as_mut().filter(|c| c.project == asked) else {
+                    return;
+                };
+                c.loading = false;
+                match result {
+                    Ok((refs, default)) => {
+                        let selected = default
+                            .and_then(|d| refs.iter().position(|r| *r == d))
+                            .map(IndexPath::new);
+                        let items: Vec<SharedString> = refs.into_iter().map(Into::into).collect();
+                        c.base.update(cx, |s, cx| {
+                            s.set_items(SearchableVec::new(items), w, cx);
+                            s.set_selected_index(selected, w, cx);
+                        });
+                    }
+                    Err(e) => c.error = Some(format!("Não foi possível listar as branches: {e:#}")),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        name.update(cx, |s, cx| s.focus(w, cx));
+        self.creator = Some(Creator {
+            project,
+            name,
+            location,
+            base,
+            custom_location: false,
+            loading: true,
+            busy: false,
+            error: None,
+            _events: events,
+        });
+        cx.notify();
+    }
+
+    fn close_creator(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.creator.take().is_some() {
+            w.focus(&self.workspace_focus, cx);
+            cx.notify();
+        }
+    }
+
+    fn follow_name(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = &self.creator else { return };
+        if c.custom_location {
+            return;
+        }
+        let folder = names(&c.name.read(cx).value())
+            .map(|(folder, _)| folder)
+            .unwrap_or_default();
+        let path = default_location(&c.project, &folder).display().to_string();
+        c.location.update(cx, |s, cx| s.set_value(path, w, cx));
+    }
+
+    fn pick_location(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let picker = AsyncFileDialog::new()
+            .set_parent(w)
+            .set_title("Onde salvar a worktree");
+        cx.spawn_in(w, async move |this, cx| {
+            let Some(folder) = picker.pick_folder().await else {
+                return;
+            };
+            let _ = this.update_in(cx, |v, w, cx| {
+                let Some(c) = &mut v.creator else { return };
+                let name = names(&c.name.read(cx).value()).map(|(folder, _)| folder);
+                let path = match name {
+                    Ok(name) => folder.path().join(name),
+                    Err(_) => folder.path().to_path_buf(),
+                };
+                c.custom_location = true;
+                c.location
+                    .update(cx, |s, cx| s.set_value(path.display().to_string(), w, cx));
+            });
+        })
+        .detach();
+    }
+
+    fn create_tree(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(c) = &mut self.creator else { return };
+        if c.busy {
+            return;
+        }
+        let name = c.name.read(cx).value().to_string();
+        let dest = PathBuf::from(c.location.read(cx).value().trim());
+        let base = c.base.read(cx).selected_value().cloned();
+        let problem = if name.trim().is_empty() {
+            Some("Dê um nome à worktree.")
+        } else if base.is_none() {
+            Some("Escolha a branch base.")
+        } else {
+            None
+        };
+        if let Some(problem) = problem {
+            c.error = Some(problem.into());
+            cx.notify();
+            return;
+        }
+        let base = base.unwrap_or_default();
+        c.busy = true;
+        c.error = None;
+        let root = c.project.clone();
+        let task = cx.background_spawn({
+            let root = root.clone();
+            async move { create(&root, &name, &base, &dest).map(|_| dest) }
+        });
+        cx.spawn_in(w, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |v, w, cx| {
+                match result {
+                    Ok(path) => {
+                        v.close_creator(w, cx);
+                        v.collapsed_projects.remove(&root);
+                        v.load_trees(root, cx);
+                        v.choose(path, w, cx);
+                    }
+                    Err(e) => {
+                        if let Some(c) = &mut v.creator {
+                            c.busy = false;
+                            c.error = Some(format!("{e:#}"));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// Ask, then remove a clean linked worktree; its branch stays.
+    pub fn remove_tree(&mut self, root: PathBuf, tree: Tree, w: &mut Window, cx: &mut Context<Self>) {
+        const BUSY: &str = "Encerre as sessões desta worktree antes de removê-la.";
+        if self.uses_folder(&tree.path) {
+            self.notice = BUSY.into();
+            cx.notify();
+            return;
+        }
+        let mut detail = tree.path.display().to_string();
+        if let Some(branch) = &tree.branch {
+            detail.push_str(&format!("\nA branch {branch} será mantida."));
+        }
+        confirm(
+            "Remover worktree?",
+            &detail,
+            "Remover",
+            true,
+            w,
+            cx,
+            move |v, w, cx| {
+                if v.uses_folder(&tree.path) {
+                    v.notice = BUSY.into();
+                    cx.notify();
+                    return;
+                }
+                let path = tree.path.clone();
+                v.removing = Some(path.clone());
+                let task = cx.background_spawn({
+                    let root = root.clone();
+                    async move { remove(&root, &tree) }
+                });
+                cx.spawn_in(w, async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update_in(cx, |v, w, cx| {
+                        v.removing = None;
+                        match result {
+                            Ok(()) => {
+                                if v.directory.starts_with(&path) {
+                                    v.choose(root.clone(), w, cx);
+                                }
+                                v.parked.retain(|dir, _| !dir.starts_with(&path));
+                            }
+                            Err(e) => {
+                                v.notice = format!("Não foi possível remover a worktree: {e:#}")
+                            }
+                        }
+                        v.load_trees(root, cx);
+                        cx.notify();
+                    });
+                })
+                .detach();
+            },
+        );
+    }
+
+    /// The scrim and "Criar worktree" dialog while it is open.
+    pub fn creator_overlay(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let c = self.creator.as_ref()?;
+        let field = |label: &'static str, control: AnyElement| {
+            div()
+                .flex()
+                .flex_col()
+                .gap(px(6.))
+                .child(
+                    div()
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(rgb(MUTED))
+                        .child(label),
+                )
+                .child(control)
+        };
+        let close = div()
+            .id("worktree-dialog-close")
+            .role(Role::Button)
+            .aria_label("Fechar")
+            .size(px(28.))
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(SELECTED)))
+            .on_click(cx.listener(|v, _, w, cx| v.close_creator(w, cx)))
+            .child(svg().path("icons/x.svg").size(px(16.)).text_color(rgb(MUTED)));
+        let header = div()
+            .flex()
+            .items_start()
+            .justify_between()
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.))
+                    .child(
+                        div()
+                            .text_size(px(16.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child("Criar worktree"),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(rgb(FAINT))
+                            .child(format!("Projeto: {}", folder_name(&c.project))),
+                    ),
+            )
+            .child(close);
+        let base = Select::new(&c.base)
+            .placeholder(if c.loading {
+                "Carregando branches…"
+            } else {
+                "Escolha uma branch"
+            })
+            .search_placeholder("Filtrar branches")
+            .menu_max_h(px(260.))
+            .accessibility_label("Branch base");
+        let pick = div()
+            .id("worktree-location-pick")
+            .role(Role::Button)
+            .aria_label("Escolher pasta")
+            .size(px(34.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .justify_center()
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(SELECTED)))
+            .on_click(cx.listener(|v, _, w, cx| v.pick_location(w, cx)))
+            .child(
+                svg()
+                    .path("icons/folder-open.svg")
+                    .size(px(15.))
+                    .text_color(rgb(MUTED)),
+            );
+        let location = div()
+            .flex()
+            .items_center()
+            .gap(px(8.))
+            .child(div().flex_1().min_w_0().child(Input::new(&c.location)))
+            .child(pick);
+        let footer = div()
+            .flex()
+            .items_center()
+            .justify_end()
+            .gap(px(8.))
+            .child(action(
+                "worktree-cancel",
+                "Cancelar",
+                cx.listener(|v, _, w, cx| v.close_creator(w, cx)),
+            ))
+            .child(
+                primary_action(
+                    "worktree-create",
+                    if c.busy { "Criando…" } else { "Criar" },
+                    cx.listener(|v, _, w, cx| v.create_tree(w, cx)),
+                )
+                .aria_description("Atalho: Ctrl+Enter"),
+            );
+        let dialog = div()
+            .id("worktree-dialog")
+            .role(Role::Dialog)
+            .aria_label("Criar worktree")
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                let k = &e.keystroke;
+                let m = &k.modifiers;
+                if k.key == "escape" && !m.control && !m.alt && !m.shift {
+                    v.close_creator(w, cx);
+                } else if k.key == "enter" && m.control {
+                    v.create_tree(w, cx);
+                } else {
+                    return;
+                }
+                cx.stop_propagation();
+            }))
+            .w_full()
+            .max_w(px(480.))
+            .flex()
+            .flex_col()
+            .gap(px(16.))
+            .p(px(20.))
+            .rounded(px(14.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(RAISED))
+            .shadow_lg()
+            .text_size(px(13.))
+            .child(header)
+            .child(field("Nome", Input::new(&c.name).into_any_element()))
+            .child(field("Criar a partir de", base.into_any_element()))
+            .child(field("Local", location.into_any_element()))
+            .when_some(c.error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .text_color(rgb(GIT_DELETED))
+                        .child(error),
+                )
+            })
+            .child(footer);
+        Some(
+            div()
+                .id("worktree-scrim")
+                .absolute()
+                .inset_0()
+                .occlude()
+                .flex()
+                .items_center()
+                .justify_center()
+                .p_4()
+                .bg(rgba(0x05050799))
+                .child(dialog),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::names;
+
+    #[test]
+    fn names_become_folders_and_branches_like_orca() {
+        assert_eq!(
+            names("  Fix login: tela nova!  ").unwrap(),
+            ("Fix-login-tela-nova".into(), "Fix-login-tela-nova".into())
+        );
+        assert_eq!(
+            names("feat/Ação rápida").unwrap(),
+            ("feat-Ação-rápida".into(), "feat/Ação-rápida".into())
+        );
+        assert_eq!(names("..a..b..").unwrap().0, "a.b");
+        assert!(names("  ?! ").is_err());
+        assert!(names("con").is_err());
+        assert!(names("com1.txt").is_err());
+        assert_eq!(names("console").unwrap().0, "console");
     }
 }

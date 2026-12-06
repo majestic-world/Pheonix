@@ -32,13 +32,13 @@ export async function verifyProjectTabs(computer, executable) {
     await click('notes.txt');await until(()=>win.expect('Alpha document contents is visible in the main center panel, separate from the right file tree'),'File did not open in the center');
     await click('notes.txt');assert.equal(await count('Arquivo: notes.txt'),1);
     await win.press('ctrl+t');await prompt();await command("[IO.File]::WriteAllText('second.txt',(Get-Location).Path)");await marker(a,'second.txt',a);
-    await click('Arquivo: notes.txt');await click('Projeto: Beta');await until(async()=>await count('Arquivo: notes.txt')===0,'File tab leaked to Beta');assert.equal(await count('Sessão 1: PowerShell'),0);
+    await click('Arquivo: notes.txt');await click('Abrir: Beta');await until(async()=>await count('Arquivo: notes.txt')===0,'File tab leaked to Beta');assert.equal(await count('Sessão 1: PowerShell'),0);
     await click('notes.txt');await until(()=>win.expect('Beta document contents is visible in the main center panel'),'Wrong document in Beta');
     const [filter] = await win.find({role:'textfield',title:'Filtrar nas pastas abertas'});await filter.click();await win.press('ctrl+t');await prompt();await command("[IO.File]::WriteAllText('cwd.txt',(Get-Location).Path)");await marker(b,'cwd.txt',b);
-    await click('Projeto: Alpha');await until(()=>win.expect('Alpha document contents is visible in the main center panel'),'Active file tab not restored');
+    await click('Abrir: Alpha');await until(()=>win.expect('Alpha document contents is visible in the main center panel'),'Active file tab not restored');
     await click('Sessão 2: PowerShell');await command("[IO.File]::WriteAllText('restored.txt',$tabMarker)");await marker(a,'restored.txt','original');
     await click('Fechar aba 3');await until(async()=>await count('Arquivo: notes.txt')===0,'Closing the inactive document did not remove it');
-    await click('Projeto: Beta');await prompt();assert.equal(await count('Arquivo: notes.txt'),1);
+    await click('Abrir: Beta');await prompt();assert.equal(await count('Arquivo: notes.txt'),1);
     await click('Nova aba PowerShell');await prompt();await command("[IO.File]::WriteAllText('plus.txt',(Get-Location).Path)");await marker(b,'plus.txt',b);
     return 'Two isolated projects, Ctrl+T from the chooser, document and filter, Ctrl+Shift+T from the shell, +, duplicate-file reuse, inactive close and live shell restoration';
   } finally {

@@ -130,11 +130,28 @@ fn section_title(label: &'static str) -> Div {
         .child(label)
 }
 
-fn folder_name(path: &Path) -> String {
+pub(crate) fn folder_name(path: &Path) -> String {
     path.file_name()
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+/// A square icon button inside a rail row.
+fn small_button(id: String, label: String, glyph: &'static str) -> Stateful<Div> {
+    div()
+        .id(ElementId::Name(id.into()))
+        .role(Role::Button)
+        .aria_label(label)
+        .size(px(22.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(LINE)))
+        .child(svg().path(glyph).size(px(14.)).text_color(rgb(MUTED)))
 }
 
 fn project_icon() -> Div {
@@ -280,19 +297,20 @@ impl Phoenix {
                             if !v.prefs.folders.contains(&path) {
                                 v.prefs.folders.push(path.clone());
                             }
+                            v.load_trees(path.clone(), cx);
                             v.choose(path, w, cx);
                         });
                     }
                 })
                 .detach();
             }));
-        let mut projects = div().flex().flex_col().gap(px(2.)).child(
+        let mut projects = div().flex().flex_col().gap(px(6.)).child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
                 .pl(px(8.))
-                .pb(px(4.))
+                .pb(px(2.))
                 .child(section_title("Projetos"))
                 .child(add),
         );
@@ -302,144 +320,183 @@ impl Phoenix {
                 *running.entry(dir).or_default() += 1;
             }
         }
-        // A worktree already listed under its expanded project needs no row of its own.
-        let nested: Vec<&Path> = self
+        for (i, root) in self.prefs.folders.iter().enumerate() {
+            projects = projects.child(self.project_group(i, root, &running, cx));
+        }
+        // Open folders outside every project's worktrees still get a row.
+        let listed: Vec<&Path> = self
             .prefs
             .folders
             .iter()
-            .filter(|root| self.expanded_projects.contains(*root))
             .filter_map(|root| self.project_trees.get(root)?.as_ref().ok())
             .flatten()
             .map(|tree| tree.path.as_path())
             .collect();
         let extra = |path: &&PathBuf| {
-            !self.prefs.folders.contains(path) && !nested.contains(&path.as_path())
+            !self.prefs.folders.contains(path) && !listed.contains(&path.as_path())
         };
         let current_only = Some(&self.directory).filter(extra);
         let other_open = self.parked.keys().filter(extra);
-        for (i, path) in self
-            .prefs
-            .folders
-            .iter()
-            .chain(current_only)
-            .chain(other_open)
-            .enumerate()
-        {
-            let selected = *path == self.directory;
-            let name = folder_name(path);
-            let full: SharedString = path.display().to_string().into();
-            let sessions = running.get(path.as_path()).copied().unwrap_or(0);
-            let open = self.expanded_projects.contains(path);
-            let root = path.clone();
-            let toggle_path = path.clone();
-            let path = path.clone();
-            projects = projects.child(
-                nav_row(format!("folder-{i}"), format!("Projeto: {name}"), selected)
-                    .aria_description(described(&full, sessions))
-                    .aria_selected(selected)
-                    .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
-                    .on_click(cx.listener(move |v, _, w, cx| v.choose(path.clone(), w, cx)))
-                    .child(project_icon())
-                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
-                    .when(sessions > 0, |r| r.child(count(sessions)))
-                    .child(
-                        div()
-                            .id(("trees-toggle", i))
-                            .role(Role::Button)
-                            .aria_label(format!("Worktrees de {name}"))
-                            .aria_expanded(open)
-                            .size(px(22.))
-                            .flex_none()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(6.))
-                            .hover(|s| s.bg(rgb(LINE)))
-                            .on_click(cx.listener(move |v, _, _, cx| {
-                                cx.stop_propagation();
-                                v.toggle_trees(toggle_path.clone(), cx);
-                            }))
-                            .child(
-                                svg()
-                                    .path(if open {
-                                        "icons/chevron-up.svg"
-                                    } else {
-                                        "icons/chevron-down.svg"
-                                    })
-                                    .size(px(14.))
-                                    .text_color(rgb(if selected { MUTED } else { FAINT })),
-                            ),
-                    ),
-            );
-            if open {
-                projects = projects.child(self.tree_rows(i, &root, &running, cx));
-            }
+        for (j, path) in current_only.into_iter().chain(other_open).enumerate() {
+            projects = projects.child(self.place_row(
+                format!("folder-{j}"),
+                path,
+                folder_name(path),
+                None,
+                "icons/folder.svg",
+                &running,
+                cx,
+            ));
         }
         projects
     }
 
-    fn toggle_trees(&mut self, root: PathBuf, cx: &mut Context<Self>) {
-        if self.expanded_projects.remove(&root) {
-            cx.notify();
-            return;
-        }
-        self.expanded_projects.insert(root.clone());
-        let task = cx.background_spawn({
-            let root = root.clone();
-            async move { crate::worktrees::list(&root).map_err(|e| e.to_string()) }
-        });
-        cx.spawn(async move |this, cx| {
-            let listing = task.await;
-            let _ = this.update(cx, |v, cx| {
-                v.project_trees.insert(root, listing);
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
-    }
-
-    /// The worktrees of an expanded project, each opening its own folder as the context.
-    fn tree_rows(
+    /// A project header (collapses its rows; `+` creates a worktree) and its worktrees,
+    /// each opening its own folder. A folder without Git is its single row.
+    fn project_group(
         &self,
-        project: usize,
+        i: usize,
         root: &Path,
         running: &HashMap<&Path, usize>,
         cx: &Context<Self>,
     ) -> Div {
-        let list = div().flex().flex_col().gap(px(1.)).pl(px(20.));
-        let note = |text: &'static str| {
-            div()
-                .h(px(28.))
-                .flex()
-                .items_center()
-                .pl(px(26.))
-                .text_size(px(12.))
-                .text_color(rgb(FAINT))
-                .child(text)
-        };
-        let trees = match self.project_trees.get(root) {
-            None => return list.child(note("Carregando worktrees…")),
-            Some(Err(_)) => return list.child(note("Sem repositório Git")),
-            Some(Ok(trees)) => trees,
-        };
-        list.children(trees.iter().enumerate().map(|(j, tree)| {
-            let selected = tree.path == self.directory;
-            let branch = tree.branch.clone().unwrap_or_else(|| "HEAD destacado".into());
-            let full: SharedString = tree.path.display().to_string().into();
-            let sessions = running
-                .iter()
-                .filter(|(dir, _)| **dir == tree.path)
-                .map(|(_, n)| n)
-                .sum();
-            let path = tree.path.clone();
-            button(
-                format!("tree-{project}-{j}"),
-                format!("Worktree: {branch}"),
-                RAISED,
+        let name = folder_name(root);
+        let open = !self.collapsed_projects.contains(root);
+        let trees = self.project_trees.get(root).and_then(|t| t.as_ref().ok());
+        let toggle = root.to_path_buf();
+        let header = button(format!("project-{i}"), format!("Projeto: {name}"), RAISED)
+            .aria_expanded(open)
+            .w_full()
+            .h(px(34.))
+            .flex_shrink_0()
+            .gap(px(8.))
+            .px(px(8.))
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if !v.collapsed_projects.remove(&toggle) {
+                    v.collapsed_projects.insert(toggle.clone());
+                }
+                cx.notify();
+            }))
+            .child(project_icon())
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .child(name.clone()),
             )
+            .child(
+                svg()
+                    .path(if open {
+                        "icons/chevron-down.svg"
+                    } else {
+                        "icons/chevron-right.svg"
+                    })
+                    .size(px(14.))
+                    .flex_none()
+                    .text_color(rgb(FAINT)),
+            )
+            .when(trees.is_some(), |r| {
+                let project = root.to_path_buf();
+                r.child(
+                    small_button(
+                        format!("new-tree-{i}"),
+                        format!("Nova worktree em {name}"),
+                        "icons/plus.svg",
+                    )
+                    .tooltip(|w, cx| Tooltip::new("Nova worktree").build(w, cx))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        cx.stop_propagation();
+                        v.open_creator(project.clone(), w, cx);
+                    })),
+                )
+            });
+        let group = div().flex().flex_col().gap(px(2.)).child(header);
+        if !open {
+            return group;
+        }
+        let mut rows = div().flex().flex_col().gap(px(2.)).pl(px(12.));
+        let Some(trees) = trees else {
+            let row = self.place_row(
+                format!("tree-{i}-0"),
+                root,
+                name,
+                None,
+                "icons/house.svg",
+                running,
+                cx,
+            );
+            return group.child(rows.child(row));
+        };
+        for (j, tree) in trees.iter().enumerate() {
+            let title = if tree.primary {
+                name.clone()
+            } else {
+                folder_name(&tree.path)
+            };
+            let id = format!("tree-{i}-{j}");
+            let mut row = self.place_row(
+                id.clone(),
+                &tree.path,
+                title.clone(),
+                Some(tree.branch.clone().unwrap_or_else(|| "HEAD destacado".into())),
+                if tree.primary {
+                    "icons/house.svg"
+                } else {
+                    "icons/git-branch.svg"
+                },
+                running,
+                cx,
+            );
+            if !tree.primary && !tree.locked {
+                let (root, tree) = (root.to_path_buf(), tree.clone());
+                row = row.child(
+                    small_button(
+                        format!("remove-tree-{i}-{j}"),
+                        format!("Remover worktree: {title}"),
+                        "icons/trash.svg",
+                    )
+                    .invisible()
+                    .group_hover(id, |s| s.visible())
+                    .tooltip(|w, cx| Tooltip::new("Remover worktree").build(w, cx))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        cx.stop_propagation();
+                        v.remove_tree(root.clone(), tree.clone(), w, cx);
+                    })),
+                );
+            }
+            rows = rows.child(row);
+        }
+        group.child(rows)
+    }
+
+    /// A folder to open: a worktree, or an open folder outside every project.
+    #[allow(clippy::too_many_arguments)]
+    fn place_row(
+        &self,
+        id: String,
+        path: &Path,
+        title: String,
+        branch: Option<String>,
+        glyph: &'static str,
+        running: &HashMap<&Path, usize>,
+        cx: &Context<Self>,
+    ) -> Stateful<Div> {
+        let selected = path == self.directory;
+        let sessions = running.get(path).copied().unwrap_or(0);
+        let full: SharedString = match &branch {
+            Some(branch) => format!("{}\nBranch: {branch}", path.display()),
+            None => path.display().to_string(),
+        }
+        .into();
+        let branch = branch.filter(|b| *b != title);
+        let target = path.to_path_buf();
+        button(id.clone(), format!("Abrir: {title}"), RAISED)
+            .group(id)
             .w_full()
             .h(px(30.))
+            .flex_shrink_0()
             .gap(px(8.))
             .px(px(8.))
             .text_size(px(13.))
@@ -448,26 +505,27 @@ impl Phoenix {
             .aria_description(described(&full, sessions))
             .aria_selected(selected)
             .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
-            .on_click(cx.listener(move |v, _, w, cx| v.choose(path.clone(), w, cx)))
+            .on_click(cx.listener(move |v, _, w, cx| v.choose(target.clone(), w, cx)))
             .child(
                 svg()
-                    .path("icons/git-branch.svg")
+                    .path(glyph)
                     .size(px(13.))
                     .flex_none()
                     .text_color(rgb(if selected { ACCENT } else { FAINT })),
             )
-            .child(div().flex_1().min_w_0().truncate().child(branch))
-            .when(tree.primary, |r| {
+            .child(div().flex_1().min_w_0().truncate().child(title))
+            .when_some(branch, |r, branch| {
                 r.child(
                     div()
-                        .flex_none()
+                        .min_w_0()
+                        .max_w(relative(0.45))
+                        .truncate()
                         .text_size(px(11.))
                         .text_color(rgb(FAINT))
-                        .child("principal"),
+                        .child(branch),
                 )
             })
             .when(sessions > 0, |r| r.child(count(sessions)))
-        }))
     }
 
     fn cli_paths(&self, cx: &Context<Self>) -> Stateful<Div> {

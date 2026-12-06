@@ -107,7 +107,6 @@ fn stat_label(stat: Stat) -> Div {
 pub struct Review {
     pub folder: PathBuf,
     pub(crate) repo: Option<Arc<Snapshot>>,
-    pub(crate) trees: crate::worktrees::Trees,
     owner: WeakEntity<Phoenix>,
     message: Entity<InputState>,
     selected: Option<Change>,
@@ -173,7 +172,6 @@ impl Review {
         .detach();
         Self {
             folder,
-            trees: crate::worktrees::Trees::new(owner.clone(), w, cx),
             owner,
             repo: None,
             message,
@@ -268,22 +266,16 @@ impl Review {
         let started = Instant::now();
         let revision = self.revision;
         let folder = self.folder.clone();
-        let open = self.trees.open;
         let watch = self.watcher.is_none();
         let previous = self.repo.clone();
         let task = cx.background_spawn(async move {
             let repo = Snapshot::load(&folder, previous.as_deref())?;
-            let rows = if open {
-                crate::worktrees::list(&repo.root)?
-            } else {
-                Vec::new()
-            };
             let watcher = if watch {
                 Some(crate::changes::observe(&repo.root))
             } else {
                 None
             };
-            Ok::<_, anyhow::Error>((repo, rows, watcher))
+            Ok::<_, anyhow::Error>((repo, watcher))
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -295,13 +287,13 @@ impl Review {
                 if !v.visible {
                     return;
                 }
-                if v.busy || v.revision != revision || v.trees.open != open {
+                if v.busy || v.revision != revision {
                     v.pending = false;
                     v.refresh(cx);
                     return;
                 }
                 match result {
-                    Ok((repo, rows, watcher)) => {
+                    Ok((repo, watcher)) => {
                         if v.repo.is_none() {
                             v.info.clear();
                         }
@@ -322,7 +314,6 @@ impl Review {
                             }
                             None => {}
                         }
-                        v.trees.rows = rows;
                         if let Some(selected) = &v.selected {
                             let current = repo
                                 .files
@@ -1036,9 +1027,7 @@ impl Render for Review {
             );
         };
         panel = panel.child(self.summary(&repo, cx));
-        if !self.trees.open {
-            panel = panel.child(self.commit_box(&repo, cx));
-        }
+        panel = panel.child(self.commit_box(&repo, cx));
         if !self.info.is_empty() {
             panel = panel.child(
                 div()
@@ -1053,43 +1042,14 @@ impl Render for Review {
                     .child(self.info.clone()),
             );
         }
-        let mut tabs = div()
-            .flex()
-            .flex_shrink_0()
-            .gap_1()
-            .px(px(12.))
-            .py(px(6.))
-            .border_t_1()
-            .border_color(rgb(LINE));
-        for (id, label, trees) in [
-            ("changes", "Alterações", false),
-            ("trees", "Worktrees", true),
-        ] {
-            let selected = self.trees.open == trees;
-            tabs = tabs.child(
-                action(
-                    id,
-                    label,
-                    cx.listener(move |v, _, _, cx| {
-                        if v.trees.open != trees {
-                            v.trees.open = trees;
-                            v.refresh(cx);
-                        }
-                    }),
-                )
-                .when(selected, |b| b.bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT))),
-            );
-        }
-        panel = panel.child(tabs);
-        if self.trees.open {
-            return panel.child(self.trees_view(cx));
-        }
         let count = self.rows().len();
         if count == 0 {
             return panel.child(
                 div()
                     .flex_1()
                     .p_3()
+                    .border_t_1()
+                    .border_color(rgb(LINE))
                     .text_color(rgb(MUTED))
                     .child("Nenhuma alteração local."),
             );
@@ -1101,6 +1061,8 @@ impl Render for Review {
                 cx.processor(|v, range, _, cx| v.list_rows(range, cx)),
             )
             .w_full()
+            .border_t_1()
+            .border_color(rgb(LINE))
             .min_w_0()
             .min_h_0()
             .flex_1(),
