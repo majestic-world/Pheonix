@@ -32,7 +32,7 @@ async function clipboardFixture(args, action) {
   }
 }
 
-function pasteFixture(win, color, visible) {
+export function pasteFixture(win, color, visible) {
   return clipboardFixture([],async command => {
     await command(color,'image');
     await win.press('ctrl+v'); await visible();
@@ -110,7 +110,7 @@ function chatHover(win, find, get, marker, pid) {
 }
 
 // Replay a real ACP handshake offline, including a burst, a declined permission and cancellation.
-export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false}={}) {
+export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false, burstCancel=false}={}) {
   const root = await mkdtemp(join(tmpdir(), 'Phoenix chat '));
   const profile = join(root, 'profile'), project = join(root, 'workspace');
   const settings = join(profile, 'Phoenix IDE', 'projects.json');
@@ -125,7 +125,7 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
   }
   await writeFile(shim, `@echo off\r\nnode.exe "${resolve('tests/fixtures/chat-acp.mjs')}" %*\r\n`);
   await writeFile(settings, JSON.stringify({folders:[project],current:project,programs:[null,process.env.ComSpec,null,shim]}));
-  const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer},stdio:'ignore'});
+  const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer,PHOENIX_CHAT_BURST:burstCancel?'1':'0'},stdio:'ignore'});
   const exited = new Promise(resolve => app.once('exit',resolve));
   let win;
   try {
@@ -145,6 +145,16 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     await click('Preferências'); await click('Chat');
     await until(async () => JSON.parse(await readFile(settings,'utf8')).agent_chat, 'saved chat mode');
     await click('Nova sessão'); await click('Abrir Oh My Pi'); await get('Chat 2: Oh My Pi');
+    if (burstCancel) {
+      await get('Modelo local: Venice · DeepSeek');
+      await click('Mensagem ao agente'); await win.type('Interrompa durante a saída'); await win.press('enter');
+      await until(async()=>(await frames()).some(f=>f.fixture==='streaming'),'burst in flight');
+      await click('Interromper');
+      await until(async()=>(await frames()).some(f=>f.method==='session/cancel'),'single stop during continuous output');
+      await get('Enviar');
+      assert.equal((await frames()).filter(f=>f.method==='session/cancel').length,1);
+      return {stoppedDuringBurst:true};
+    }
     if (completions) {
       const field = await get('Mensagem ao agente');
       const prompts = async () => (await frames()).filter(f=>f.method==='session/prompt');

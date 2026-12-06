@@ -10,6 +10,208 @@ fn success(id: &Value, data: Value) -> Value {
     json!({"type":"control_response","response":{"request_id":id,"subtype":"success","response":data}})
 }
 
+fn failure(id: &Value, error: &str) -> Value {
+    json!({"type":"control_response","response":{"request_id":id,"subtype":"error","error":error}})
+}
+
+fn opening() -> (Driver, Wire, async_channel::Receiver<Event>, Value) {
+    let (mut d, mut io, events) = driver();
+    d.start(&mut io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(success(&init["request_id"], json!({"models":[
+        {"value":"small","resolvedModel":"native-small"},{"value":"large","resolvedModel":"native-large"}
+    ],"current_permission_mode":"default"})), &mut io);
+    let read = io.test_frames().pop().unwrap();
+    (d, io, events, read)
+}
+
+fn initialized() -> (Driver, Wire, async_channel::Receiver<Event>) {
+    let (mut d, mut io, events, read) = opening();
+    d.frame(success(&read["request_id"], json!({"applied":{"model":"native-small"}})), &mut io);
+    while events.try_recv().is_ok() {}
+    (d, io, events)
+}
+
+fn set(key: &str, value: &str) -> Action {
+    Action::Set { key: key.into(), value: value.into() }
+}
+
+fn events(rx: &async_channel::Receiver<Event>) -> Vec<Event> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+#[test]
+fn prompt_waits_for_all_settings_and_model_readback_before_acceptance() {
+    let (mut d, mut io, rx, bootstrap) = opening();
+    d.action(set("permission", "plan"), &mut io);
+    d.action(set("model", "large"), &mut io);
+    d.action(Action::Send("plan this".into()), &mut io);
+    assert!(io.test_frames().is_empty());
+    d.frame(success(&bootstrap["request_id"], json!({"applied":{"model":"native-small"}})), &mut io);
+    let frames = io.test_frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["request"], json!({"subtype":"set_permission_mode","mode":"plan"}));
+    d.frame(success(&frames[0]["request_id"], json!({"mode":"plan"})), &mut io);
+    let frames = io.test_frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["request"], json!({"subtype":"set_model","model":"large"}));
+    d.frame(success(&frames[0]["request_id"], json!({})), &mut io);
+    let frames = io.test_frames();
+    assert_eq!(frames.len(), 1);
+    assert_eq!(frames[0]["request"], json!({"subtype":"get_settings"}));
+    assert!(!events(&rx).iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+    d.frame(success(&frames[0]["request_id"], json!({"applied":{"model":"native-large"}})), &mut io);
+    assert_eq!(io.test_frames()[0]["message"]["content"], "plan this");
+    assert!(matches!(events(&rx).as_slice(), [.., Event::SendAccepted, Event::Busy(true)]));
+}
+
+#[test]
+fn failed_or_overridden_settings_never_release_the_queued_prompt() {
+    for (key, value, reply, readback) in [
+        ("permission", "plan", None, None),
+        ("permission", "plan", Some(json!({"mode":"default"})), None),
+        ("model", "large", Some(json!({"model":"native-small"})), None),
+        ("model", "large", Some(json!({})), Some(Ok(json!({"applied":{"model":"native-small"}})))),
+        ("model", "large", Some(json!({})), Some(Ok(json!({})))),
+        ("model", "large", Some(json!({})), Some(Err("unavailable"))),
+    ] {
+        let (mut d, mut io, rx) = initialized();
+        d.action(set(key, value), &mut io);
+        let first = io.test_frames().pop().unwrap();
+        d.action(set("thinking", "1024"), &mut io);
+        d.action(Action::Send("only if applied".into()), &mut io);
+        let id = &first["request_id"];
+        d.frame(reply.map_or_else(|| failure(id, "policy"), |data| success(id, data)), &mut io);
+        if let Some(data) = readback {
+            let read = io.test_frames().pop().unwrap();
+            assert_eq!(read["request"]["subtype"], "get_settings");
+            let id = &read["request_id"];
+            d.frame(data.map_or_else(|error| failure(id, error), |data| success(id, data)), &mut io);
+        }
+        let frames = io.test_frames();
+        assert_eq!(frames.len(), 1);
+        assert_eq!(frames[0]["request"]["subtype"], "set_max_thinking_tokens");
+        d.frame(success(&frames[0]["request_id"], json!({})), &mut io);
+        assert!(io.test_frames().is_empty());
+        let result = events(&rx);
+        assert_eq!(result.iter().filter(|e| matches!(e, Event::SendRejected)).count(), 1);
+        assert!(result.iter().any(|e| matches!(e, Event::Text { kind: Kind::Error, .. })));
+        assert!(!result.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+    }
+}
+
+#[test]
+fn unsolicited_permission_override_during_another_write_blocks_the_prompt() {
+    let (mut d, mut io, rx) = initialized();
+    d.action(set("permission", "plan"), &mut io);
+    d.action(set("thinking", "1024"), &mut io);
+    d.action(Action::Send("only plan".into()), &mut io);
+    let change = io.test_frames().pop().unwrap();
+    d.frame(success(&change["request_id"], json!({})), &mut io);
+    let thinking = io.test_frames().pop().unwrap();
+    d.frame(json!({"type":"system","subtype":"status","permissionMode":"default"}), &mut io);
+    d.frame(success(&thinking["request_id"], json!({})), &mut io);
+    assert!(io.test_frames().is_empty());
+    assert!(events(&rx).iter().any(|e| matches!(e, Event::SendRejected)));
+}
+
+#[test]
+fn spontaneous_turn_rejects_a_waiting_send_without_accepting_it_even_after_result() {
+    let (mut d, mut io, rx) = initialized();
+    d.action(set("permission", "plan"), &mut io);
+    let change = io.test_frames().pop().unwrap();
+    d.action(Action::Send(mixed_fixture()), &mut io);
+    d.frame(json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"background"}}}), &mut io);
+    let result = events(&rx);
+    assert!(result.iter().any(|e| matches!(e, Event::Busy(true))));
+    assert!(result.iter().any(|e| matches!(e, Event::SendRejected)));
+    assert!(!result.iter().any(|e| matches!(e, Event::SendAccepted)));
+    d.action(Action::Send("already busy".into()), &mut io);
+    let refused = events(&rx);
+    assert!(refused.iter().any(|e| matches!(e, Event::SendRejected)));
+    assert!(!refused.iter().any(|e| matches!(e, Event::SendAccepted)));
+    d.frame(json!({"type":"result","subtype":"success","uuid":"background"}), &mut io);
+    d.frame(success(&change["request_id"], json!({})), &mut io);
+    assert!(io.test_frames().is_empty());
+    assert!(!events(&rx).iter().any(|e| matches!(e, Event::SendAccepted)));
+}
+
+#[test]
+fn rejected_interrupt_can_retry_and_a_late_reply_cannot_unlock_a_different_turn() {
+    let (mut d, mut io, rx) = initialized();
+    d.action(Action::Send("one".into()), &mut io);
+    io.test_frames();
+    d.action(Action::Cancel, &mut io);
+    let interrupt = io.test_frames().pop().unwrap();
+    events(&rx);
+    d.frame(failure(&interrupt["request_id"], "still running"), &mut io);
+    let result = events(&rx);
+    assert!(result.iter().any(|e| matches!(e, Event::InterruptRejected)));
+    assert!(!result.iter().any(|e| matches!(e, Event::Busy(false))));
+    d.action(Action::Cancel, &mut io);
+    let retry = io.test_frames().pop().unwrap();
+    assert_eq!(retry["request"]["subtype"], "interrupt");
+    d.frame(json!({"type":"result","subtype":"success","uuid":"one"}), &mut io);
+    d.action(Action::Send("two".into()), &mut io);
+    io.test_frames();
+    d.action(Action::Cancel, &mut io);
+    let active = io.test_frames().pop().unwrap();
+    events(&rx);
+    d.frame(failure(&retry["request_id"], "already done"), &mut io);
+    d.action(Action::Cancel, &mut io);
+    assert!(io.test_frames().is_empty());
+    assert!(!events(&rx).iter().any(|e| matches!(e, Event::InterruptRejected)));
+    d.frame(failure(&active["request_id"], "refused"), &mut io);
+    d.frame(json!({"type":"result","subtype":"success","uuid":"two","result":"done"}), &mut io);
+    assert!(events(&rx).iter().any(|e| matches!(e, Event::FinalAnswer(_))));
+}
+
+#[test]
+fn cancelling_a_send_waiting_for_settings_never_writes_or_interrupts_a_turn() {
+    let (mut d, mut io, rx) = initialized();
+    d.action(set("permission", "plan"), &mut io);
+    let change = io.test_frames().pop().unwrap();
+    d.action(Action::Send("wait for plan".into()), &mut io);
+    d.action(Action::Cancel, &mut io);
+    assert!(io.test_frames().is_empty());
+    let result = events(&rx);
+    assert_eq!(result.iter().filter(|e| matches!(e, Event::SendRejected)).count(), 1);
+    d.frame(success(&change["request_id"], json!({"mode":"plan"})), &mut io);
+    assert!(io.test_frames().is_empty());
+    assert!(!events(&rx).iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+    d.action(Action::Send("new attempt".into()), &mut io);
+    assert_eq!(io.test_frames()[0]["message"]["content"], "new attempt");
+}
+
+#[test]
+fn a_failed_pipe_write_is_not_a_sent_turn() {
+    let (mut d, _, _) = initialized();
+    let (tx, rx) = async_channel::unbounded();
+    let mut io = Wire::new(std::io::Cursor::new([0_u8; 1]), tx);
+    d.action(Action::Send("not written".into()), &mut io);
+    let result = events(&rx);
+    assert!(result.iter().any(|e| matches!(e, Event::SendRejected)));
+    assert!(result.iter().any(|e| matches!(e, Event::Text { kind: Kind::Error, .. })));
+    assert!(!result.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+}
+
+#[test]
+fn a_refusal_before_send_dispatch_survives_an_unrelated_success() {
+    let (mut d, mut io, rx) = initialized();
+    d.action(set("permission", "plan"), &mut io);
+    let change = io.test_frames().pop().unwrap();
+    d.frame(json!({"type":"system","subtype":"status","permissionMode":"default"}), &mut io);
+    d.frame(success(&change["request_id"], json!({})), &mut io);
+    d.action(set("thinking", "0"), &mut io);
+    let thinking = io.test_frames().pop().unwrap();
+    d.frame(success(&thinking["request_id"], json!({})), &mut io);
+    d.action(Action::Send("only in plan".into()), &mut io);
+    assert!(io.test_frames().is_empty());
+    assert!(events(&rx).iter().any(|e| matches!(e, Event::SendRejected)));
+    d.action(Action::Send("retry in displayed mode".into()), &mut io);
+    assert_eq!(io.test_frames()[0]["message"]["content"], "retry in displayed mode");
+}
+
 #[test]
 fn command_snapshots_preserve_descriptions_and_dispatch_the_selected_sdk_name() {
     let (mut d, mut io, events) = driver();
@@ -29,7 +231,7 @@ fn command_snapshots_preserve_descriptions_and_dispatch_the_selected_sdk_name() 
     assert_eq!(available.iter().map(|c| c.name.as_str()).collect::<Vec<_>>(),
         ["compact", "org:review", "server:check"]);
     assert_eq!(available[2].description, "repo");
-    io.test_frames(); // discard get_settings
+    io.test_frames(); // No configuration change depends on the bootstrap read.
     d.action(Action::Send(format!("{} main", available[1].invocation).into()), &mut io);
     let outbound = io.test_frames().pop().unwrap();
     assert_eq!(outbound["type"], "user");

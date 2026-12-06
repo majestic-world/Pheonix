@@ -5,9 +5,10 @@ use gpui_kit::component::{
     input::{Enter, Escape, IndentInline, InlineToken, InlineTokenContext, InlineTokenSpan, InputToken, MoveDown, MoveUp, Rope},
     tooltip::Tooltip,
 };
-use std::{collections::HashSet, ops::Range};
+use std::{collections::HashSet, ops::Range, sync::Arc, time::{Duration, Instant}};
 
 const FILE_LIMIT: usize = 48;
+const FILE_CACHE_AGE: Duration = Duration::from_secs(15);
 const ROW_HEIGHT: f32 = 29.;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -95,11 +96,33 @@ pub(super) fn draft_token(context: &InlineTokenContext, _: &mut Window, _: &mut 
         .when(!context.is_selected(), |t| t.bg(transparent_black()))
 }
 
+struct FileSnapshot {
+    index: Arc<ProjectFiles>,
+    refreshed: Instant,
+}
+
+struct FileQuery {
+    index: Arc<ProjectFiles>,
+    query: String,
+    revision: u64,
+}
+
+impl FileQuery {
+    fn run(self) -> (u64, Vec<Entry>) {
+        let rows = self.index.search(&self.query, FILE_LIMIT).into_iter().map(|path| {
+            let title: SharedString = path.into();
+            Entry { value: title.clone(), title, detail: "".into() }
+        }).collect();
+        (self.revision, rows)
+    }
+}
+
 pub(super) struct Completion {
     commands: Vec<Entry>,
-    files: Option<ProjectFiles>,
+    files: Option<FileSnapshot>,
     scan: Option<Task<()>>,
-    rescan: bool,
+    refresh: Option<Task<()>>,
+    rank: Option<Task<()>>,
     caret: Option<usize>,
     target: Option<Target>,
     dismissed: bool,
@@ -116,7 +139,7 @@ impl Completion {
                 Entry::command("config", "Abrir configurações da conversa", "/config"),
                 Entry::command("skills", "Listar comandos e skills disponíveis", "/skills"),
             ],
-            files: None, scan: None, rescan: false, caret: None, target: None, dismissed: false,
+            files: None, scan: None, refresh: None, rank: None, caret: None, target: None, dismissed: false,
             rows: Vec::new(), selected: 0, revision: 0, scroll: UniformListScrollHandle::new(),
         }
     }
@@ -137,106 +160,149 @@ impl Completion {
         self.target.as_ref().filter(|_| !self.dismissed).map(|t| t.source)
     }
 
+    pub(super) fn reset_target(&mut self) {
+        self.set_target(None);
+    }
+
+    fn set_target(&mut self, target: Option<Target>) -> bool {
+        if self.target == target { return false; }
+        let same_token = self.target.as_ref().zip(target.as_ref())
+            .is_some_and(|(a, b)| a.source == b.source && a.range.start == b.range.start);
+        self.dismissed &= same_token;
+        self.target = target;
+        if self.source() != Some(Source::Files) { self.refresh = None; }
+        self.fill(false);
+        true
+    }
+
+    fn refresh_in(&self, now: Instant) -> Duration {
+        self.files.as_ref().map_or(Duration::ZERO, |files| {
+            FILE_CACHE_AGE.saturating_sub(now.saturating_duration_since(files.refreshed))
+        })
+    }
+
+    fn install_files(&mut self, index: ProjectFiles, now: Instant) -> Option<FileSnapshot> {
+        if self.source() == Some(Source::Files) { self.revision += 1; }
+        self.files.replace(FileSnapshot { index: Arc::new(index), refreshed: now })
+    }
+
+    fn file_query(&self) -> Option<FileQuery> {
+        let target = self.target.as_ref().filter(|t| !self.dismissed && t.source == Source::Files)?;
+        Some(FileQuery {
+            index: self.files.as_ref()?.index.clone(),
+            query: target.query.clone(),
+            revision: self.revision,
+        })
+    }
+
+    fn publish_matches(&mut self, revision: u64, rows: Vec<Entry>) -> bool {
+        if self.revision != revision || self.source() != Some(Source::Files) { return false; }
+        let previous = self.rows.get(self.selected).map(|r| r.value.clone());
+        self.rows = rows;
+        self.revision += 1;
+        self.select_previous(previous);
+        true
+    }
+
     fn fill(&mut self, keep_selection: bool) {
         let previous = keep_selection.then(|| self.rows.get(self.selected)).flatten().map(|r| r.value.clone());
         self.revision += 1;
         self.rows.clear();
-        if let Some(t) = self.target.as_ref().filter(|_| !self.dismissed) {
-            match t.source {
-                Source::Commands => {
-                    // Exact names first; a longer prefix match must never hijack a typed command.
-                    let query = t.query.as_bytes();
-                    let mut exact = None;
-                    // /config and /skills are whole-message UI actions, not inline references.
-                    let entries = if t.range.start == 0 { &self.commands[..] } else { &self.commands[2..] };
-                    for row in entries {
-                        let name = &row.title.as_bytes()[1..];
-                        if name.eq_ignore_ascii_case(query) {
-                            if exact.is_none() { exact = Some(self.rows.len()); }
-                        } else if !query.is_empty() && !name.windows(query.len()).any(|w| w.eq_ignore_ascii_case(query)) {
-                            continue;
-                        }
-                        self.rows.push(row.clone());
-                    }
-                    if let Some(ix) = exact { self.rows[..=ix].rotate_right(1); }
+        if let Some(t) = self.target.as_ref().filter(|t| !self.dismissed && t.source == Source::Commands) {
+            // Exact names first; a longer prefix match must never hijack a typed command.
+            let query = t.query.as_bytes();
+            let mut exact = None;
+            // /config and /skills are whole-message UI actions, not inline references.
+            let entries = if t.range.start == 0 { &self.commands[..] } else { &self.commands[2..] };
+            for row in entries {
+                let name = &row.title.as_bytes()[1..];
+                if name.eq_ignore_ascii_case(query) {
+                    if exact.is_none() { exact = Some(self.rows.len()); }
+                } else if !query.is_empty() && !name.windows(query.len()).any(|w| w.eq_ignore_ascii_case(query)) {
+                    continue;
                 }
-                Source::Files => {
-                    if let Some(index) = &self.files {
-                        for path in index.search(&t.query, FILE_LIMIT) {
-                            let title: SharedString = path.to_owned().into();
-                            self.rows.push(Entry { value: title.clone(), title, detail: "".into() });
-                        }
-                    }
-                }
+                self.rows.push(row.clone());
             }
+            if let Some(ix) = exact { self.rows[..=ix].rotate_right(1); }
         }
+        self.select_previous(previous);
+    }
+
+    fn select_previous(&mut self, previous: Option<SharedString>) {
         self.selected = previous.and_then(|v| self.rows.iter().position(|r| r.value == v)).unwrap_or(0);
         self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
     }
 }
 
 impl ChatView {
-    pub(super) fn show_command_picker(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        self.composer.update(cx, |s, cx| {
-            s.set_value("/", w, cx);
-            s.set_selected_range(1..1, cx);
-        });
-        self.has_draft = true;
-        self.completion.target = None;
-        self.focus(w, cx);
-        self.sync_completion(true, w, cx);
-        cx.notify();
-    }
-
     pub(super) fn sync_completion(&mut self, force: bool, w: &mut Window, cx: &mut Context<Self>) {
         let editor = self.composer.read(cx);
         let selection = editor.selected_range();
-        let caret = (self.live && self.composer.focus_handle(cx).is_focused(w)
+        let caret = (self.live && !self.draft_locked() && self.composer.focus_handle(cx).is_focused(w)
             && selection.is_empty() && !editor.is_composing()).then_some(selection.start);
         if !force && caret == self.completion.caret { return; }
         self.completion.caret = caret;
         let target = caret.and_then(|p| Target::at(editor.text(), p, editor.tokens()));
-        if self.completion.target == target { return; }
-        let old = self.completion.source();
-        let same_token = self.completion.target.as_ref().zip(target.as_ref())
-            .is_some_and(|(a, b)| a.source == b.source && a.range.start == b.range.start);
-        self.completion.dismissed &= same_token;
-        self.completion.target = target;
-        let new = self.completion.source();
-        if new == Some(Source::Files) && (old != new || !same_token) {
-            self.start_file_scan(cx);
+        if !self.completion.set_target(target) { return; }
+        if self.completion.source() == Some(Source::Files) {
+            self.refresh_file_cache(cx);
+            self.rank_files(cx);
         }
-        if old.is_some() || new.is_some() {
-            self.completion.fill(false);
-            cx.notify();
-        }
+        cx.notify();
     }
 
-    fn start_file_scan(&mut self, cx: &mut Context<Self>) {
-        // Coalesce reopenings: never walk the same tree concurrently, and don't publish a
-        // snapshot requested by an earlier picker after files may have changed on disk.
-        if self.completion.scan.is_some() {
-            self.completion.rescan = true;
+    fn refresh_file_cache(&mut self, cx: &mut Context<Self>) {
+        if self.completion.scan.is_some() || self.completion.refresh.is_some() { return; }
+        let delay = self.completion.refresh_in(Instant::now());
+        if !delay.is_zero() {
+            let timer = cx.background_executor().timer(delay);
+            self.completion.refresh = Some(cx.spawn(async move |this, cx| {
+                timer.await;
+                let _ = this.update(cx, |v, cx| {
+                    v.completion.refresh = None;
+                    if v.live && v.completion.source() == Some(Source::Files) {
+                        v.refresh_file_cache(cx);
+                    }
+                });
+            }));
             return;
         }
-        self.completion.rescan = false;
         let cwd = self.session.cwd.clone();
-        let previous = self.completion.files.take();
         let scan = cx.background_executor().spawn(async move {
-            drop(previous);
             ProjectFiles::scan(&cwd)
         });
         self.completion.scan = Some(cx.spawn(async move |this, cx| {
             let files = scan.await;
             let _ = this.update(cx, |v, cx| {
                 v.completion.scan = None;
-                if v.completion.source() != Some(Source::Files) { return; }
-                if v.completion.rescan {
-                    v.start_file_scan(cx);
-                } else {
-                    v.completion.files = Some(files);
-                    v.completion.fill(true);
+                let old = v.completion.install_files(files, Instant::now());
+                // The last reference may own 100k paths: release it off the UI thread too.
+                if let Some(old) = old {
+                    cx.background_executor().spawn(async move { drop(old) }).detach();
+                }
+                if v.live && v.completion.source() == Some(Source::Files) {
+                    v.rank_files(cx);
+                    v.refresh_file_cache(cx);
                     cx.notify();
+                }
+            });
+        }));
+    }
+
+    fn rank_files(&mut self, cx: &mut Context<Self>) {
+        if self.completion.rank.is_some() { return; }
+        let Some(query) = self.completion.file_query() else { return; };
+        let rank = cx.background_executor().spawn(async move { query.run() });
+        self.completion.rank = Some(cx.spawn(async move |this, cx| {
+            let (revision, rows) = rank.await;
+            let _ = this.update(cx, |v, cx| {
+                v.completion.rank = None;
+                if !v.live { return; }
+                if v.completion.publish_matches(revision, rows) {
+                    cx.notify();
+                } else {
+                    // Coalesce intermediate keystrokes: rank only the newest target/snapshot.
+                    v.rank_files(cx);
                 }
             });
         }));
@@ -244,11 +310,13 @@ impl ChatView {
 
     fn dismiss_completion(&mut self, cx: &mut Context<Self>) {
         self.completion.dismissed = true;
+        self.completion.refresh = None;
         self.completion.fill(false);
         cx.notify();
     }
 
     fn accept_completion(&mut self, ix: usize, revision: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.draft_locked() { return; }
         self.sync_completion(true, w, cx);
         if self.completion.revision != revision || self.completion.dismissed { return; }
         let Some(t) = &self.completion.target else { return; };
@@ -328,10 +396,10 @@ impl ChatView {
     }
 
     pub(super) fn completion_panel(&self, w: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        if !self.live || !self.composer.focus_handle(cx).is_focused(w) { return None; }
+        if !self.live || self.draft_locked() || !self.composer.focus_handle(cx).is_focused(w) { return None; }
         let (title, empty) = match self.completion.source()? {
             Source::Commands => ("Comandos e skills", "Nenhum comando encontrado"),
-            Source::Files if self.completion.scan.is_some() => ("Arquivos do projeto", "Buscando arquivos…"),
+            Source::Files if self.completion.scan.is_some() || self.completion.rank.is_some() => ("Arquivos do projeto", "Buscando arquivos…"),
             Source::Files => ("Arquivos do projeto", "Nenhum arquivo encontrado"),
         };
         let count = self.completion.rows.len();
@@ -367,7 +435,61 @@ impl ChatView {
 
 #[cfg(test)]
 mod tests {
-    use super::{Rope, Target, mention};
+    use super::{Completion, FILE_CACHE_AGE, Instant, ProjectFiles, Rope, Target, mention};
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn moving_between_mentions_reuses_files_and_rejects_outdated_rankings() {
+        let root = tempdir().unwrap();
+        for name in ["alpha.rs", "beta.rs"] { fs::write(root.path().join(name), "").unwrap(); }
+        let mut c = Completion::new();
+        let now = Instant::now();
+        let text = "use @alpha then @beta";
+        let rope = Rope::from(text);
+        let caret_at = |offset| Target::at(&rope, offset, &[]);
+        c.set_target(caret_at(text.find(" then").unwrap()));
+        c.install_files(ProjectFiles::scan(root.path()), now);
+        let (alpha_revision, alpha) = c.file_query().unwrap().run();
+        assert_eq!(alpha[0].value, "alpha.rs");
+
+        c.set_target(caret_at(text.find("then").unwrap() + 1));
+        assert!(c.file_query().is_none());
+        c.set_target(caret_at(text.find("@beta").unwrap() + 1));
+        assert!(!c.refresh_in(now).is_zero());
+        let (prefix_revision, prefix) = c.file_query().unwrap().run();
+        c.set_target(caret_at(text.len()));
+        assert!(!c.publish_matches(alpha_revision, alpha));
+        assert!(!c.publish_matches(prefix_revision, prefix));
+        let (revision, beta) = c.file_query().unwrap().run();
+        assert!(c.publish_matches(revision, beta));
+        assert!(c.rows.iter().map(|r| r.value.as_ref()).eq(["beta.rs"]));
+    }
+
+    #[test]
+    fn expired_snapshot_stays_usable_until_refresh_replaces_matches_and_preserves_selection() {
+        let root = tempdir().unwrap();
+        for name in ["beta.rs", "beta.txt"] { fs::write(root.path().join(name), "").unwrap(); }
+        let now = Instant::now();
+        let mut c = Completion::new();
+        c.set_target(Target::at(&Rope::from("@beta"), 5, &[]));
+        c.install_files(ProjectFiles::scan(root.path()), now);
+        let (revision, rows) = c.file_query().unwrap().run();
+        assert!(c.publish_matches(revision, rows));
+
+        fs::remove_file(root.path().join("beta.txt")).unwrap();
+        fs::write(root.path().join("beta"), "").unwrap();
+        assert!(c.refresh_in(now + FILE_CACHE_AGE).is_zero());
+        let (stale_revision, stale) = c.file_query().unwrap().run();
+        assert!(stale.iter().map(|r| r.value.as_ref()).eq(["beta.rs", "beta.txt"]));
+        c.install_files(ProjectFiles::scan(root.path()), now + FILE_CACHE_AGE);
+        assert!(!c.publish_matches(stale_revision, stale));
+        assert_eq!(c.rows[c.selected].value, "beta.rs");
+        let (revision, rows) = c.file_query().unwrap().run();
+        assert!(c.publish_matches(revision, rows));
+        assert!(c.rows.iter().map(|r| r.value.as_ref()).eq(["beta", "beta.rs"]));
+        assert_eq!(c.rows[c.selected].value, "beta.rs");
+    }
 
     #[test]
     fn completes_only_the_active_token_at_the_caret() {

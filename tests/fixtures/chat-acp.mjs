@@ -1,4 +1,5 @@
 // Offline wire peer for the native chat window scenario. No model, tools or network access.
+import { once } from 'node:events';
 import { appendFileSync, existsSync } from 'node:fs';
 import { createInterface } from 'node:readline';
 import { resolve } from 'node:path';
@@ -29,6 +30,17 @@ async function displayed(stage) {
   }
 }
 let turn, count = 0;
+async function streamUntilCancelled(id) {
+  trace({fixture:'streaming'});
+  while (turn === id) {
+    for (let i = 0; i < 128; i++) {
+      const ok = update({sessionUpdate:'agent_thought_chunk',messageId:'burst',content:{type:'text',text:'processando '}});
+      if (!ok) { await once(process.stdout,'drain'); break; }
+    }
+    // Give stdin a chance to dispatch cancel, independently of stdout backpressure.
+    await delay(3);
+  }
+}
 for await (const line of createInterface({input:process.stdin})) {
   const frame = JSON.parse(line);
   trace(frame);
@@ -55,6 +67,7 @@ for await (const line of createInterface({input:process.stdin})) {
     }
     case 'session/prompt': {
       turn = id;
+      if (process.env.PHOENIX_CHAT_BURST === '1') { void streamUntilCancelled(id); break; }
       if (++count === 2) {
         const kind = 'agent_thought_chunk', messageId = 'live-thought';
         const text = (text) => update({sessionUpdate:kind,messageId,content:{type:'text',text}});
@@ -94,7 +107,7 @@ for await (const line of createInterface({input:process.stdin})) {
       emit({method:'session/request_permission',id:'approval',params:{sessionId,toolCall:{toolCallId:'next',title:'Pedido de teste'},options:[{optionId:'deny',name:'Recusar teste',kind:'reject_once'},{optionId:'allow',name:'Permitir teste',kind:'allow_once'}]}});
       break;
     }
-    case 'session/cancel': emit({id:turn,result:{stopReason:'cancelled'}}); break;
+    case 'session/cancel': emit({id:turn,result:{stopReason:'cancelled'}}); turn = undefined; break;
     default:
       if (id === 'approval' && frame.result) {
         for (const text of process.env.PHOENIX_CHAT_ANSWER.split(/(?=\n\n)/)) {

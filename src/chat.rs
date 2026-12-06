@@ -23,7 +23,6 @@ use std::{
     sync::{
         Arc,
         atomic::{AtomicU32, Ordering},
-        mpsc::{self, SyncSender},
     },
     thread,
     time::{Duration, Instant},
@@ -106,6 +105,10 @@ pub(crate) enum Event {
     /// Latest context occupancy, not cumulative usage across model calls.
     ContextUsage { used: Option<u64>, total: Option<u64> },
     Ready,
+    /// Claude acknowledges the user frame separately from autonomous turns.
+    SendAccepted,
+    SendRejected,
+    InterruptRejected,
     Busy(bool),
     /// Key of the top-level assistant answer to a successfully completed turn.
     FinalAnswer(String),
@@ -213,7 +216,31 @@ enum Input {
 }
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
 
-fn read_pipe(pipe: impl Read, stdout: bool, tx: SyncSender<Input>) {
+/// Pipe backpressure must not prevent the user from stopping a turn.
+fn next_input(
+    actions: &flume::Receiver<Action>,
+    output: &flume::Receiver<Input>,
+    deadline: Option<Instant>,
+) -> std::result::Result<Option<Input>, flume::select::SelectError> {
+    if deadline.is_some_and(|limit| Instant::now() >= limit) {
+        return Err(flume::select::SelectError::Timeout);
+    }
+    if let Ok(action) = actions.try_recv() {
+        return Ok(Some(Input::Action(action)));
+    }
+    if let Ok(frame) = output.try_recv() {
+        return Ok(Some(frame));
+    }
+    let wait = flume::Selector::new()
+        .recv(actions, |action| action.ok().map(Input::Action))
+        .recv(output, |frame| frame.ok());
+    match deadline {
+        Some(limit) => wait.wait_deadline(limit),
+        None => Ok(wait.wait()),
+    }
+}
+
+fn read_pipe(pipe: impl Read, stdout: bool, tx: flume::Sender<Input>) {
     let mut reader = BufReader::new(pipe);
     let mut line = Vec::new();
     loop {
@@ -282,7 +309,7 @@ pub(crate) struct ChatSession {
     pub full_access: bool,
     pub events: Receiver<Event>,
     pid: Arc<AtomicU32>,
-    input: SyncSender<Input>,
+    actions: flume::Sender<Action>,
     job: Arc<process::Job>,
 }
 impl ChatSession {
@@ -296,11 +323,9 @@ impl ChatSession {
         let program = program.to_owned();
         let session_cwd = cwd.to_owned();
         let cwd = session_cwd.clone();
-        // Bound both queues. An agent producing output faster than the view can consume
-        // it eventually blocks on its pipe rather than filling the process heap.
-        let (input, inbox) = mpsc::sync_channel(32);
+        let (actions, controls) = flume::unbounded();
+        let (output, inbox) = flume::bounded(32);
         let (events_tx, events) = async_channel::bounded(128);
-        let output = input.clone();
         let process_tree = job.clone();
         thread::Builder::new().name("chat-protocol".into()).spawn(move || {
             if events_tx.is_closed() { return; }
@@ -333,12 +358,9 @@ impl ChatSession {
             let reason = loop {
                 if io.closed { break String::new(); }
                 if let Some(error) = io.failure.take() { break error; }
-                let incoming = if io.ready { inbox.recv().ok() } else {
-                    match inbox.recv_timeout(deadline.saturating_duration_since(Instant::now())) {
-                        Ok(input) if Instant::now() < deadline => Some(input),
-                        Err(mpsc::RecvTimeoutError::Disconnected) => None,
-                        _ => break "O agente não concluiu a inicialização do chat em 90 segundos.".into(),
-                    }
+                let incoming = match next_input(&controls, &inbox, (!io.ready).then_some(deadline)) {
+                    Ok(input) => input,
+                    Err(_) => break "O agente não concluiu a inicialização do chat em 90 segundos.".into(),
                 };
                 match incoming {
                     Some(Input::Action(action)) => protocol.action(action, &mut io),
@@ -362,7 +384,7 @@ impl ChatSession {
             full_access,
             pid,
             events,
-            input,
+            actions,
             job,
         })
     }
@@ -371,14 +393,7 @@ impl ChatSession {
         (pid != 0).then_some(pid)
     }
     pub(crate) fn act(&self, action: Action) -> Result<()> {
-        self.input
-            .try_send(Input::Action(action))
-            .map_err(|err| match err {
-                mpsc::TrySendError::Full(_) => {
-                    anyhow!("O agente está processando eventos. Tente novamente.")
-                }
-                mpsc::TrySendError::Disconnected(_) => anyhow!("A sessão já foi encerrada."),
-            })
+        self.actions.send(action).map_err(|_| anyhow!("A sessão já foi encerrada."))
     }
 }
 impl Drop for ChatSession {
@@ -390,12 +405,22 @@ impl Drop for ChatSession {
 
 #[cfg(test)]
 mod transport_tests {
-    use super::{Agent, ChatSession, Event, Input, MAX_FRAME, read_pipe};
+    use super::{Action, Agent, ChatSession, Event, Input, MAX_FRAME, next_input, read_pipe};
+    use flume::bounded;
     use serde_json::json;
-    use std::{
-        io::{Read, repeat},
-        sync::mpsc::sync_channel,
-    };
+    use std::io::{Read, repeat};
+
+    #[test]
+    fn cancel_and_permission_reply_precede_an_existing_output_backlog() {
+        let (writer, output) = bounded(32);
+        let (user, controls) = flume::unbounded();
+        for _ in 0..32 { assert!(writer.try_send(Input::Frame(json!({}))).is_ok()); }
+        user.send(Action::Cancel).unwrap();
+        user.send(Action::Reply { id: "q".into(), choice: "deny".into() }).unwrap();
+        assert!(matches!(next_input(&controls, &output, None), Ok(Some(Input::Action(Action::Cancel)))));
+        assert!(matches!(next_input(&controls, &output, None), Ok(Some(Input::Action(Action::Reply { choice, .. }))) if choice == "deny"));
+        assert!(matches!(next_input(&controls, &output, None), Ok(Some(Input::Frame(_)))));
+    }
 
     #[test]
     fn unavailable_configured_cli_reports_its_path_without_falling_back_to_another_agent() {
@@ -420,7 +445,7 @@ mod transport_tests {
 
     #[test]
     fn diagnostics_do_not_discard_the_following_protocol_frame() {
-        let (tx, rx) = sync_channel(3);
+        let (tx, rx) = bounded(3);
         read_pipe(
             b"startup notice\r\n{\"id\":1,\"result\":{}}\r\n".as_slice(),
             true,
@@ -437,7 +462,7 @@ mod transport_tests {
 
     #[test]
     fn unterminated_oversized_frame_fails_without_reading_the_rest() {
-        let (tx, rx) = sync_channel(1);
+        let (tx, rx) = bounded(1);
         let mut data = repeat(b'x').take(MAX_FRAME * 2);
         read_pipe(&mut data, true, tx);
         assert!(matches!(rx.recv().unwrap(), Input::End(Some(reason)) if reason.contains("8 MiB")));

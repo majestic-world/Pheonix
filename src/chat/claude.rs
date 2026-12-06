@@ -7,7 +7,7 @@ mod prompts;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use serde_json::{Value, json};
 
@@ -23,6 +23,10 @@ pub(super) struct Driver {
     full_access: bool,
     next: u64,
     requests: HashMap<String, Request>,
+    queued: VecDeque<Action>,
+    // Latest requested values for the next send; None denotes a refused change.
+    // Recheck them together because a later setting or policy can override an earlier one.
+    required: HashMap<String, Option<String>>,
     options: Options,
     commands: Commands,
     prompts: Prompts,
@@ -37,10 +41,17 @@ pub(super) struct Driver {
 
 enum Request {
     Init,
-    Settings { check_fast: bool },
+    Settings(Option<Change>),
     Interrupt,
-    Change { key: String, value: String },
+    Change { change: Change, observed: bool },
 }
+
+struct Change {
+    key: String,
+    value: String,
+}
+
+const UNCONFIRMED: &str = "Mensagem não enviada: o Claude não confirmou as configurações solicitadas. Confira as opções antes de enviar novamente.";
 
 impl Driver {
     pub(super) fn new(full_access: bool) -> Self {
@@ -54,6 +65,56 @@ impl Driver {
         frame["request"] = request;
         self.requests.insert(id, pending);
         io.send(frame);
+    }
+
+    fn settings_pending(&self, include_bootstrap: bool) -> bool {
+        self.requests.values().any(|r| match r {
+            Request::Settings(change) => include_bootstrap || change.is_some(),
+            Request::Change { .. } => true,
+            _ => false,
+        })
+    }
+
+    fn reject_send(reason: &str, io: &mut Wire) {
+        note(io, Kind::Error, "claude:send", reason);
+        io.emit(Event::SendRejected);
+    }
+
+    fn discard_sends(&mut self, reason: &str, io: &mut Wire) {
+        let before = self.queued.len();
+        self.queued.retain(|action| {
+            if matches!(action, Action::Send(_)) {
+                Self::reject_send(reason, io);
+                false
+            } else {
+                true
+            }
+        });
+        if self.queued.len() != before {
+            self.required.clear();
+        }
+    }
+
+    fn resume(&mut self, io: &mut Wire) {
+        while !self.settings_pending(true) && io.failure.is_none() && !io.closed {
+            let Some(action) = self.queued.pop_front() else { break };
+            self.action(action, io);
+        }
+        if io.failure.is_some() || io.closed {
+            self.discard_sends("Mensagem não enviada: a conexão com o Claude foi encerrada.", io);
+        }
+    }
+
+    fn changed(&mut self, change: Change, error: Option<&str>, io: &mut Wire) {
+        if let Some(error) = error {
+            note(io, Kind::Error, format!("claude:setting:{}", change.key),
+                format!("Claude não confirmou {} = {}: {error}", change.key, change.value));
+            self.required.insert(change.key, None);
+            self.discard_sends(UNCONFIRMED, io);
+        } else {
+            self.required.insert(change.key, Some(change.value));
+        }
+        self.options.publish(io);
     }
 
     fn response(&mut self, mut response: Value, io: &mut Wire) {
@@ -70,29 +131,24 @@ impl Driver {
                     io.emit(Event::Busy(false));
                     io.emit(Event::Closed(format!("Claude não inicializou: {error}")));
                 }
-                Request::Settings { .. } => {
-                    self.readback = false;
+                Request::Settings(None) => {
+                    self.readback = !error.contains("Unsupported control request subtype");
                     self.options.publish(io);
                 }
-                Request::Change { key, .. } => {
+                Request::Settings(Some(change)) => self.changed(change, Some(error), io),
+                Request::Change { change, .. } => {
                     if error.contains("Unsupported control request subtype") {
-                        self.options.unsupported(&key);
+                        self.options.unsupported(&change.key);
                     }
-                    note(
-                        io,
-                        Kind::Error,
-                        format!("claude:{id}"),
-                        format!("Claude não alterou {key}: {error}"),
-                    );
-                    self.options.publish(io);
+                    self.changed(change, Some(error), io);
                 }
-                Request::Interrupt => note(
-                    io,
-                    Kind::Error,
-                    format!("claude:{id}"),
-                    format!("Falha ao interromper: {error}"),
-                ),
+                Request::Interrupt => {
+                    self.cancelling = false;
+                    note(io, Kind::Error, format!("claude:{id}"), format!("Falha ao interromper: {error}"));
+                    io.emit(Event::InterruptRejected);
+                }
             }
+            self.resume(io);
             return;
         }
         let data = response["response"].take();
@@ -114,37 +170,48 @@ impl Driver {
                 self.ready = true;
                 self.readback = true;
                 self.request(
-                    Request::Settings { check_fast: false },
+                    Request::Settings(None),
                     json!({"subtype":"get_settings"}),
                     io,
                 );
                 io.emit(Event::ImageSupport(true));
                 io.emit(Event::Ready);
             }
-            Request::Settings { check_fast } => {
-                self.options.readback(&data, check_fast);
-                self.options.publish(io);
-            }
-            Request::Change { key, value } => {
-                if key == "model" {
-                    self.context.configured(data["model"].as_str().unwrap_or(&value));
-                }
-                self.options.confirm(&key, value, &data);
-                if self.readback && matches!(key.as_str(), "model" | "effort" | "style" | "fastMode")
-                {
-                    // A managed policy or model downgrade can change the applied setting.
-                    self.request(
-                        Request::Settings { check_fast: key == "fastMode" },
-                        json!({"subtype":"get_settings"}),
-                        io,
-                    );
+            Request::Settings(change) => {
+                let applied = self.options.readback(&data, change.as_ref(), self.required.contains_key("fastMode"));
+                if let Some(change) = change {
+                    if change.key == "model" && let Some(model) = Options::reported_model(&data) {
+                        self.context.configured(model);
+                    }
+                    self.changed(change, (!applied).then_some("valor efetivo diferente ou ausente"), io);
                 } else {
                     self.options.publish(io);
+                }
+            }
+            Request::Change { change, observed } => {
+                let readback = self.readback && matches!(change.key.as_str(), "model" | "effort" | "style" | "fastMode");
+                // A success envelope can still report a policy override. An empty
+                // acknowledgement must not overwrite a native permission/model update.
+                if change.key == "model" {
+                    if let Some(model) = data["model"].as_str().filter(|id| !id.is_empty()) {
+                        self.context.configured(model);
+                    } else if !readback && !observed && data.get("model").is_none() {
+                        self.context.configured(&change.value);
+                    }
+                }
+                let has_model = change.key == "model" && (data.get("model").is_some() || observed);
+                if (!readback || has_model) && !self.options.confirm(&change, &data, observed) {
+                    self.changed(change, Some("valor aplicado diferente do solicitado"), io);
+                } else if readback {
+                    self.request(Request::Settings(Some(change)), json!({"subtype":"get_settings"}), io);
+                } else {
+                    self.changed(change, None, io);
                 }
             }
             // This acknowledges the interrupt, not the end of a running turn.
             Request::Interrupt => {}
         }
+        self.resume(io);
     }
 }
 
@@ -158,39 +225,60 @@ impl Protocol for Driver {
     }
 
     fn action(&mut self, action: Action, io: &mut Wire) {
+        if matches!(action, Action::Send(_)) && (!self.ready || self.busy) {
+            Self::reject_send("Claude ainda não pode receber outra mensagem.", io);
+            return;
+        }
+        // The initial read is informational for a plain prompt, but it must finish
+        // before a write (or a send queued behind that write) to avoid stale readback.
+        let wait_for_settings = match action {
+            Action::Send(_) => self.settings_pending(!self.queued.is_empty()),
+            Action::Set { .. } => self.settings_pending(true),
+            _ => false,
+        };
+        if wait_for_settings {
+            self.queued.push_back(action);
+            return;
+        }
         match action {
-            Action::Send(prompt) if self.ready && !self.busy => {
-                self.busy = true;
-                self.output.reset();
+            Action::Send(prompt) => {
+                let applied = self.required.drain().all(|(key, value)| {
+                    value.is_some_and(|value| self.options.matches(&key, &value))
+                });
+                if !applied {
+                    Self::reject_send(UNCONFIRMED, io);
+                    return;
+                }
                 let mut frame = json!({"type":"user", "session_id":"default", "parent_tool_use_id":null, "message":{"role":"user"}});
                 frame["message"]["content"] = prompt.into_content(Agent::Claude);
                 io.send(frame);
+                if io.failure.is_some() || io.closed {
+                    Self::reject_send("Não foi possível enviar a mensagem ao Claude.", io);
+                    return;
+                }
+                self.busy = true;
+                self.output.reset();
+                io.emit(Event::SendAccepted);
                 io.emit(Event::Busy(true));
             }
-            Action::Send(_) => {
-                note(
-                    io,
-                    Kind::Error,
-                    "claude:send",
-                    "Claude ainda não pode receber outra mensagem.",
-                );
-                io.emit(Event::Busy(self.busy));
+            Action::Cancel => {
+                self.discard_sends("Mensagem cancelada antes do envio.", io);
+                if self.busy && !self.cancelling {
+                    self.cancelling = true;
+                    self.request(Request::Interrupt, json!({"subtype":"interrupt"}), io);
+                    self.prompts.deny_pending(io);
+                }
             }
-            Action::Cancel if self.busy => {
-                self.cancelling = true;
-                self.request(Request::Interrupt, json!({"subtype":"interrupt"}), io);
-                self.prompts.deny_pending(io);
+            Action::Set { key, value } => {
+                let change = Change { key, value };
+                if self.busy {
+                    self.changed(change, Some("há um turno em andamento"), io);
+                } else if let Some(request) = self.options.change(&change.key, &change.value) {
+                    self.request(Request::Change { change, observed: false }, request, io);
+                } else {
+                    self.changed(change, Some("valor indisponível"), io);
+                }
             }
-            Action::Cancel => {}
-            Action::Set { key, value } => match self.options.change(&key, &value) {
-                Some(request) => self.request(Request::Change { key, value }, request, io),
-                None => note(
-                    io,
-                    Kind::Error,
-                    "claude:setting",
-                    format!("Valor indisponível para {key}: {value}"),
-                ),
-            },
             Action::Reply { id, choice } => self.prompts.reply(&id, &choice, io),
         }
     }
@@ -209,8 +297,20 @@ impl Protocol for Driver {
                     }
                 }
                 self.context.observe(&frame, io);
-                if frame["parent_tool_use_id"].is_null() && self.options.observe(&frame) {
-                    self.options.publish(io);
+                if frame["parent_tool_use_id"].is_null() {
+                    let subtype = string(&frame, "subtype");
+                    for request in self.requests.values_mut() {
+                        if let Request::Change { change, observed } = request {
+                            *observed |= match change.key.as_str() {
+                                "permission" => matches!(subtype, "init" | "status") && frame.get("permissionMode").is_some(),
+                                "model" => subtype == "init" && frame.get("model").is_some(),
+                                _ => false,
+                            };
+                        }
+                    }
+                    if self.options.observe(&frame) {
+                        self.options.publish(io);
+                    }
                 }
                 self.output.system(&frame, io);
             }
@@ -222,6 +322,7 @@ impl Protocol for Driver {
                     && (frame["type"] == "assistant" || frame["event"]["type"] == "message_start")
                 {
                     self.busy = true;
+                    self.discard_sends("Mensagem não enviada: o Claude iniciou outro turno.", io);
                     io.emit(Event::Busy(true));
                 }
                 self.context.observe(&frame, io);
@@ -261,6 +362,8 @@ impl Protocol for Driver {
                 self.output.usage(&frame, io);
                 self.busy = false;
                 self.cancelling = false;
+                // Replies can arrive after result, even during the next turn's cancel.
+                self.requests.retain(|_, r| !matches!(r, Request::Interrupt));
                 self.output.reset();
                 io.emit(Event::Busy(false));
             }

@@ -126,8 +126,15 @@ impl Options {
 }
 
 impl ChatView {
+    pub(super) fn close_pickers(&mut self) {
+        self.effort_picker.close();
+        if let Some(picker) = &mut self.model_picker {
+            picker.open = false;
+        }
+    }
+
     pub(super) fn configurable(&self) -> bool {
-        self.live && self.ready && !self.busy && self.questions.is_empty()
+        self.live && self.ready && !self.busy && !self.draft_locked() && self.questions.is_empty()
     }
 
     pub(super) fn set(&mut self, key: &str, value: String, cx: &mut Context<Self>) {

@@ -120,6 +120,14 @@ impl Driver {
         frame["params"] = params;
         io.send(frame);
     }
+    fn image_support(&self) -> bool {
+        self.selected_model().is_some_and(|model| {
+            // Older catalogs omit inputModalities; its schema default includes images.
+            model.get("inputModalities").is_none_or(|modalities| {
+                rows(modalities).iter().any(|modality| modality == "image")
+            })
+        })
+    }
     fn settings(&self) -> Vec<Setting> {
         let selected = self.selected_model();
         let mut models: Vec<_> = self
@@ -290,6 +298,13 @@ impl super::Protocol for Driver {
             Action::Send(input)
                 if !self.thread.is_empty() && !self.starting && self.turn.is_none() =>
             {
+                if input.has_images() && !self.image_support() {
+                    text(io, Kind::Error, "send-error".into(),
+                        "O modelo do Codex não confirmou suporte a imagens. Remova os anexos ou escolha outro modelo.".into(), false);
+                    io.emit(Event::SendRejected);
+                    io.emit(Event::Busy(false));
+                    return;
+                }
                 let mut p = json!({"threadId":self.thread,"approvalsReviewer":"user"});
                 p["input"] = self.turn_input(input);
                 if !self.model.is_empty() {
@@ -330,6 +345,7 @@ impl super::Protocol for Driver {
                 }
                 self.rpc("turn/start", p, io);
                 self.starting = true;
+                io.emit(Event::SendAccepted);
                 io.emit(Event::Busy(true));
             }
             Action::Send(_) => {
@@ -340,6 +356,7 @@ impl super::Protocol for Driver {
                     "O Codex não está pronto para uma nova mensagem.".into(),
                     false,
                 );
+                io.emit(Event::SendRejected);
                 io.emit(Event::Busy(self.starting || self.turn.is_some()));
             }
             Action::Cancel => {
@@ -365,6 +382,7 @@ impl super::Protocol for Driver {
                             .map(|m| s(m, "defaultReasoningEffort"))
                             .unwrap_or_default()
                             .into();
+                        io.emit(Event::ImageSupport(self.image_support()));
                     }
                     "tier" => self.tier = value,
                     "fastMode" => self.set_fast_mode(value == "on"),
@@ -429,6 +447,9 @@ impl super::Protocol for Driver {
                 self.starting = false;
                 self.cancel = false;
                 io.emit(Event::Busy(false));
+            } else if method == "turn/interrupt" {
+                self.cancel = false;
+                io.emit(Event::InterruptRejected);
             }
             return;
         }
@@ -470,7 +491,7 @@ impl super::Protocol for Driver {
                 self.rpc("collaborationMode/list", json!({}), io);
                 self.list_skills(false, io);
                 io.emit(Event::Options(self.settings()));
-                io.emit(Event::ImageSupport(true));
+                io.emit(Event::ImageSupport(self.image_support()));
                 io.emit(Event::Ready);
             }
             "model/list" => {
@@ -485,6 +506,7 @@ impl super::Protocol for Driver {
                         self.effort = s(m, "defaultReasoningEffort").into();
                     }
                 }
+                io.emit(Event::ImageSupport(self.image_support()));
                 io.emit(Event::Options(self.settings()));
                 if let Some(cursor) = r["nextCursor"].as_str() {
                     self.rpc(
@@ -726,7 +748,8 @@ impl Driver {
         self.cancel = false;
         self.answer = None;
         self.started_phase = None;
-        self.pending.retain(|_, method| *method != "turn/start");
+        // Replies to either request can arrive after completion, even during the next turn.
+        self.pending.retain(|_, method| !matches!(*method, "turn/start" | "turn/interrupt"));
         for (id, _) in self.prompts.drain() {
             io.emit(Event::DismissAsk(id));
         }

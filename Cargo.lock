@@ -4643,6 +4643,7 @@ dependencies = [
  "async-channel",
  "base64 0.22.1",
  "embed-resource",
+ "flume",
  "gpui-kit",
  "gpui-pre",
  "gpui-pre-platform",

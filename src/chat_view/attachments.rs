@@ -32,6 +32,19 @@ fn image_id(span: &InlineTokenSpan) -> Option<usize> {
     span.token().id().parse().ok()
 }
 
+// Returning None delegates to the native editor, preserving its selection and paste undo.
+fn clipboard_images(item: &ClipboardItem) -> Option<impl Iterator<Item = &Image>> {
+    if item.entries.iter().any(|e| matches!(e, ClipboardEntry::String(s) if !s.text.is_empty())) {
+        return None;
+    }
+    let mut images = item.entries.iter().filter_map(|entry| match entry {
+        ClipboardEntry::Image(image) => Some(image),
+        _ => None,
+    }).peekable();
+    images.peek()?;
+    Some(images)
+}
+
 impl Attachments {
     pub(super) fn sync(&mut self, spans: &[InlineTokenSpan]) -> bool {
         let ids = spans.iter().filter_map(image_id);
@@ -103,10 +116,19 @@ impl Attachments {
             .previews()
             .map(|(id, image)| (id, image.clone()))
             .collect();
+        self.reset();
+        previews
+    }
+
+    pub(super) fn reset(&mut self) {
+        // set_value clears the editor's undo history, so even deleted tokens are unreachable.
         self.generation += 1;
         self.visible.clear();
         self.slots.clear();
-        previews
+    }
+
+    fn decode_slot(&mut self, generation: u64, id: usize) -> Option<&mut Slot> {
+        (self.generation == generation).then(|| &mut self.slots[id - 1])
     }
 }
 
@@ -117,17 +139,8 @@ impl ChatView {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
-        let mut images = item
-            .entries
-            .iter()
-            .filter_map(|entry| match entry {
-                ClipboardEntry::Image(image) => Some(image),
-                _ => None,
-            })
-            .peekable();
-        if images.peek().is_none() {
-            return false; // Let the editor paste ordinary text at the selection.
-        }
+        if self.draft_locked() { return true; }
+        let Some(images) = clipboard_images(item) else { return false; };
         let refusal = match self.image_support {
             None => Some("Aguarde a conexão com o agente antes de colar imagens."),
             Some(false) => Some("Este agente não aceita imagens."),
@@ -165,12 +178,11 @@ impl ChatView {
             cx.spawn_in(w, async move |this, cx| {
                 let result = task.await;
                 let _ = this.update_in(cx, |v, w, cx| {
-                    if v.attachments.generation != generation {
-                        return; // A deleted in-flight attachment belonged to an already sent draft.
-                    }
-                    let slot = match result {
-                        Ok(image) => Slot::Ready(image),
+                    let Some(slot) = v.attachments.decode_slot(generation, id) else { return; };
+                    match result {
+                        Ok(image) => *slot = Slot::Ready(image),
                         Err(err) => {
+                            *slot = Slot::Failed;
                             if v.delete_image_token(id, w, cx) {
                                 v.timeline.text(
                                     Kind::Error,
@@ -179,10 +191,8 @@ impl ChatView {
                                     false,
                                 );
                             }
-                            Slot::Failed
                         }
-                    };
-                    v.attachments.slots[id - 1] = slot;
+                    }
                     cx.notify();
                 });
             })
@@ -195,16 +205,18 @@ impl ChatView {
 
     pub(super) fn attachment_strip(&self, cx: &Context<Self>) -> Option<Div> {
         let mut previews = self.attachments.previews().peekable();
+        let removable = !self.draft_locked();
         previews.peek()?;
         let view = cx.weak_entity();
         Some(chat_image::strip(
             previews,
-            Some(Rc::new(move |id, w, cx: &mut App| {
+            removable.then(|| Rc::new(move |id, w: &mut Window, cx: &mut App| {
                 let _ = view.update(cx, |v, cx| {
+                    if v.draft_locked() { return; }
                     v.delete_image_token(id, w, cx);
                     v.focus(w, cx);
                 });
-            })),
+            }) as _),
         ))
     }
 
@@ -247,6 +259,40 @@ mod tests {
             mime: "image/png",
             bytes,
         })
+    }
+
+    #[test]
+    fn mixed_clipboard_delegates_text_in_either_order() {
+        let image = Image::from_bytes(ImageFormat::Png, vec![1, 2, 3]);
+        let mut item = ClipboardItem::new_string(" \n".into());
+        item.entries.push(ClipboardEntry::Image(image.clone()));
+        assert!(clipboard_images(&item).is_none());
+        item.entries.reverse();
+        assert!(clipboard_images(&item).is_none());
+        let mut item = ClipboardItem::new_string(String::new());
+        item.entries.push(ClipboardEntry::Image(image.clone()));
+        assert!(clipboard_images(&item).unwrap().eq([&image]));
+    }
+
+    #[test]
+    fn deleted_token_can_be_restored_until_editor_history_resets() {
+        let t = token(1);
+        let content = InputContent::new(t.text().clone())
+            .with_token(0..t.text().len(), t).unwrap();
+        let mut draft = Attachments::default();
+        let generation = draft.generation;
+        draft.slots.push(Slot::Preparing);
+        draft.sync(content.tokens());
+        draft.sync(&[]);
+        *draft.decode_slot(generation, 1).unwrap() = ready(Arc::from([42]));
+        draft.sync(content.tokens());
+        assert_eq!(draft.previews().count(), 1);
+        draft.sync(&[]);
+        draft.reset();
+        assert!(draft.slots.is_empty());
+        draft.slots.push(Slot::Preparing);
+        assert!(draft.decode_slot(generation, 1).is_none());
+        assert!(matches!(draft.decode_slot(draft.generation, 1), Some(Slot::Preparing)));
     }
 
     #[test]

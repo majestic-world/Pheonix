@@ -4,6 +4,7 @@ import { mkdir, mkdtemp, readFile, readdir, rm, writeFile } from 'node:fs/promis
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
+import { pasteFixture } from './chat-window.mjs';
 
 async function until(check, label) {
   const end = Date.now() + 15000;
@@ -11,7 +12,7 @@ async function until(check, label) {
   throw Error(`Not observed: ${label}`);
 }
 
-export async function verifyChatPermission(computer, executable, inspect) {
+export async function verifyChatPermission(computer, executable, inspect, {recovery=false}={}) {
   const root = await mkdtemp(join(tmpdir(), 'Phoenix Claude '));
   const profile = join(root,'profile'), project = join(root,'workspace');
   const shim = join(root,'fixture.cmd'), trace = join(root,'wire.jsonl');
@@ -21,7 +22,7 @@ export async function verifyChatPermission(computer, executable, inspect) {
     await writeFile(shim, `@echo off\r\nnode.exe "${resolve('tests/fixtures/chat-claude.mjs')}" %*\r\n`);
     await writeFile(trace,'');
     await writeFile(join(profile,'Phoenix IDE','projects.json'), JSON.stringify({folders:[project],current:project,agent_chat:true,programs:[null,null,shim,null,null]}));
-    app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_LIVE_TEST:'1'},stdio:'ignore'});
+    app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_LIVE_TEST:'1',PHOENIX_CHAT_RECOVERY:recovery?'1':'0'},stdio:'ignore'});
     closed = new Promise(done => app.once('close',done));
     await new Promise((ok,fail) => { app.once('spawn',ok); app.once('error',fail); });
     win = await until(async () => {
@@ -34,6 +35,42 @@ export async function verifyChatPermission(computer, executable, inspect) {
     const responses = async () => (await frames()).filter(f => f.type === 'control_response');
     await (await get('Abrir Claude Code')).click();
     await until(async () => (await frames()).some(f=>f.request?.subtype === 'get_settings'),'Claude handshake');
+    if (recovery) {
+      const click = async title => (await get(title)).click();
+      const userFrames = async () => (await frames()).filter(f=>f.type==='user');
+      const mark = stage => writeFile(`${trace}.${stage}`,'');
+      await click('Mensagem ao agente'); await win.type('Confira o anexo ');
+      await pasteFixture(win,'mixed',async()=>until(async()=>(await win.ax()).includes('linha 1'),'mixed clipboard retained text'));
+      assert.equal(await find('Remover imagem #1'),undefined,'the bitmap representation is not a second attachment');
+      await pasteFixture(win,'amber',()=>get('Remover imagem #1'));
+      await click('Modelo: Alpha'); await get('Beta'); await win.type('Beta'); await win.press('enter');
+      await until(async ()=>(await frames()).some(f=>f.request?.subtype==='set_model'),'model change pending');
+      await click('Enviar');
+      await get('Cancelar envio');
+      await mark('reject-model');
+      await until(async()=>(await get('Enviar')).enabled,'rejected draft can be sent again');
+      assert.deepEqual(await userFrames(),[],'a rejected setting cannot send with the old model');
+      assert.equal(await find('Sua mensagem'),undefined,'unsent prompt must not enter history');
+      await get('Remover imagem #1');
+      await click('Modelo: Alpha'); await get('Beta'); await mark('start-task');
+      await get('Interromper'); await mark('finish-task'); await get('Modelo: Alpha');
+      assert.equal(await find('Beta'),undefined,'background completion must not reopen the model picker');
+      await click('Modelo: Alpha'); await get('Beta'); await mark('ask');
+      await click('Negar'); await until(async()=>(await responses()).some(f=>f.response.response?.behavior==='deny'),'fixture permission denied');
+      await get('Modelo: Alpha');
+      assert.equal(await find('Beta'),undefined,'a permission request must dismiss the model picker');
+      await click('Enviar');
+      const outgoing = await until(async()=>(await userFrames())[0],'retry delivered');
+      assert.equal(outgoing.message.content[0].text,'Confira o anexo linha 1\tvalor');
+      assert.equal(outgoing.message.content[1].type,'image');
+      await until(async()=>!await find('Remover imagem #1'),'accepted attachment left composer');
+      await click('Interromper');
+      await until(async()=>(await frames()).some(f=>f.request?.subtype==='interrupt') && (await get('Interromper')).enabled,'rejected interrupt can be retried');
+      await click('Interromper'); await get('Enviar');
+      assert.equal((await frames()).filter(f=>f.request?.subtype==='interrupt').length,2);
+      assert.equal((await userFrames()).length,1);
+      return {draftAndImageRecovered:true,closedPicker:true,interruptRetried:true};
+    }
     await (await get('Mensagem ao agente')).click();
     await win.type('Crie o catálogo product.html'); await win.press('enter');
     for (let i=0; i<4; i++) {

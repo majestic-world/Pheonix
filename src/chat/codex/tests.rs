@@ -85,10 +85,41 @@ fn reasoning_completion_closes_the_stream_even_when_final_text_is_omitted() {
 }
 
 #[test]
-fn inline_image_reaches_turn_start_in_order() {
+fn inline_images_follow_the_selected_model_across_catalog_pages_and_switches() {
     let mut d = Driver::new(false, Path::new("."));
-    let (mut io, _events) = Wire::test();
-    d.thread = "conversation".into();
+    let (mut io, events) = Wire::test();
+    let requests = open_thread(&mut d, &mut io, "vision");
+    let list = requests.iter().find(|f| f["method"] == "model/list").unwrap();
+    let support = || std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+        Event::ImageSupport(value) => Some(value),
+        _ => None,
+    }).last();
+
+    assert_ne!(support(), Some(true));
+    d.action(Action::Send(mixed_fixture()), &mut io);
+    assert!(io.test_frames().is_empty(), "do not assume image support before discovery");
+    d.frame(json!({"id":list["id"],"result":{"data":[
+        {"model":"text-only","inputModalities":["text"]}, {"model":"legacy"}
+    ],"nextCursor":"next"}}), &mut io);
+    let next = io.test_frames().pop().unwrap();
+    assert_eq!(next["method"], "model/list");
+    assert_eq!(next["params"]["cursor"], "next");
+    assert_ne!(support(), Some(true), "the discovered models are not selected");
+    d.frame(json!({"id":next["id"],"result":{"data":[
+        {"model":"vision","inputModalities":["text","image"]}
+    ],"nextCursor":null}}), &mut io);
+    assert_eq!(support(), Some(true));
+
+    d.action(set("model", "text-only"), &mut io);
+    assert_eq!(support(), Some(false));
+    d.action(Action::Send(mixed_fixture()), &mut io);
+    assert!(io.test_frames().is_empty(), "never drop the image and send only its caption");
+    let rejected: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(rejected.iter().any(|e| matches!(e, Event::Text { kind: Kind::Error, .. })));
+    assert!(rejected.iter().any(|e| matches!(e, Event::Busy(false))));
+
+    d.action(set("model", "legacy"), &mut io);
+    assert_eq!(support(), Some(true), "the schema defaults a missing field to text and image");
     d.action(Action::Send(mixed_fixture()), &mut io);
     assert_eq!(io.test_frames()[0]["params"]["input"], json!([
         {"type":"text","text":"before","text_elements":[]},
@@ -97,14 +128,42 @@ fn inline_image_reaches_turn_start_in_order() {
     ]));
 }
 
-fn open_for_skills(d: &mut Driver, io: &mut Wire) -> Value {
+#[test]
+fn unlisted_model_can_send_text_but_not_images_after_discovery() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, events) = Wire::test();
+    let requests = open_thread(&mut d, &mut io, "custom");
+    let list = requests.iter().find(|f| f["method"] == "model/list").unwrap();
+    d.frame(json!({"id":list["id"],"result":{"data":[
+        {"model":"vision","inputModalities":["text","image"]}
+    ],"nextCursor":null}}), &mut io);
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::ImageSupport(true))));
+    d.action(Action::Send(mixed_fixture()), &mut io);
+    assert!(io.test_frames().is_empty());
+    d.action(Action::Send("text".into()), &mut io);
+    let turn = io.test_frames().pop().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["model"], "custom");
+    assert_eq!(turn["params"]["input"][0]["text"], "text");
+}
+
+fn open_thread(d: &mut Driver, io: &mut Wire, model: &str) -> Vec<Value> {
     d.start(io);
     let init = io.test_frames().pop().unwrap();
     d.frame(json!({"id":init["id"],"result":{}}), io);
     let thread = io.test_frames().pop().unwrap();
-    d.frame(json!({"id":thread["id"],"result":{"thread":{"id":"thread"}}}), io);
+    d.frame(json!({"id":thread["id"],"result":{"thread":{"id":"thread"},"model":model}}), io);
     assert!(io.ready);
-    io.test_frames().into_iter().find(|f| f["method"] == "skills/list").unwrap()
+    io.test_frames()
+}
+
+fn open_for_skills(d: &mut Driver, io: &mut Wire) -> Value {
+    let requests = open_thread(d, io, "vision");
+    let models = requests.iter().find(|f| f["method"] == "model/list").unwrap();
+    d.frame(json!({"id":models["id"],"result":{"data":[
+        {"model":"vision","inputModalities":["text","image"]}
+    ]}}), io);
+    requests.into_iter().find(|f| f["method"] == "skills/list").unwrap()
 }
 
 #[test]
@@ -201,6 +260,42 @@ fn cancellation_before_acknowledgement_preserves_the_thread_for_the_next_turn() 
     assert_eq!(next["method"], "turn/start");
     assert_eq!(next["params"]["threadId"], "conversation");
     assert_eq!(next["params"]["input"][0]["text"], "second");
+}
+
+#[test]
+fn rejected_interrupt_can_be_retried_without_releasing_a_later_turns_cancel() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, events) = Wire::test();
+    open_thread(&mut d, &mut io, "model");
+    let cancel_turn = |d: &mut Driver, io: &mut Wire, turn: &str| {
+        d.action(Action::Send("test".into()), io);
+        let start = io.test_frames().pop().unwrap();
+        d.frame(json!({"id":start["id"],"result":{"turn":{"id":turn}}}), io);
+        d.action(Action::Cancel, io);
+        let request = io.test_frames().pop().unwrap();
+        assert_eq!(request["method"], "turn/interrupt");
+        assert_eq!(request["params"], json!({"threadId":"thread","turnId":turn}));
+        request
+    };
+    let reject = |request: &Value| json!({"id":request["id"],"error":{"code":-32000,"message":"rejected"}});
+    let old = cancel_turn(&mut d, &mut io, "old");
+    d.frame(json!({"method":"turn/completed","params":{"threadId":"thread","turn":{"id":"old","status":"interrupted"}}}), &mut io);
+    let current = cancel_turn(&mut d, &mut io, "current");
+    d.frame(reject(&old), &mut io);
+    assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::InterruptRejected)));
+    d.action(Action::Cancel, &mut io);
+    assert!(io.test_frames().is_empty(), "the current interrupt is still pending");
+
+    d.frame(reject(&current), &mut io);
+    let result: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+    assert!(result.iter().any(|e| matches!(e, Event::Text { kind: Kind::Error, text, .. } if text.contains("rejected"))));
+    assert!(result.iter().any(|e| matches!(e, Event::InterruptRejected)));
+    assert!(!result.iter().any(|e| matches!(e, Event::Busy(false))));
+    d.action(Action::Cancel, &mut io);
+    let retry = io.test_frames().pop().unwrap();
+    assert_eq!(retry["method"], "turn/interrupt");
+    assert_eq!(retry["params"], current["params"]);
+    assert_ne!(retry["id"], current["id"]);
 }
 
 #[test]

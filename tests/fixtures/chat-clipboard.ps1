@@ -40,7 +40,7 @@ try {
     [Console]::WriteLine('ready')
     while ($null -ne ($cmd = [Console]::ReadLine())) {
         if ($cmd -eq 'quit') { break }
-        if ($Expected64 -or $cmd -notin @('amber','blue')) { throw 'Invalid clipboard fixture command.' }
+        if ($Expected64 -or $cmd -notin @('amber','blue','mixed')) { throw 'Invalid clipboard fixture command.' }
         if ([Sequence]::GetClipboardSequenceNumber() -ne $expected) { throw 'Clipboard changed outside the test.' }
         $width = if ($cmd -eq 'amber') { 96 } else { 64 }
         $bitmap = [Drawing.Bitmap]::new($width,64)
@@ -51,6 +51,7 @@ try {
         $g.Dispose()
         $data = [Windows.Forms.DataObject]::new()
         $data.SetImage($bitmap)
+        if ($cmd -eq 'mixed') { $data.SetText("linha 1`tvalor", [Windows.Forms.TextDataFormat]::UnicodeText) }
         foreach ($flag in @('CanIncludeInClipboardHistory','CanUploadToCloudClipboard')) { $data.SetData($flag, $false, [IO.MemoryStream]::new([byte[]](0,0,0,0))) }
         [Windows.Forms.Clipboard]::SetDataObject($data,$true)
         $bitmap.Dispose()

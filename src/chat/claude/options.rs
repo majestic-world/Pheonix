@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use serde::Deserialize;
 use serde_json::{Value, json};
 
-use super::{Choice, Event, Kind, Setting, Wire, choice, note, string};
+use super::{Change, Choice, Event, Kind, Setting, Wire, choice, note, string};
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -122,17 +122,49 @@ impl Options {
         true
     }
 
-    pub(super) fn readback(&mut self, data: &Value, check_fast: bool) {
+    fn model_is(&self, requested: &str, reported: &str) -> bool {
+        requested == reported || self.models.iter().any(|m| {
+            m.value == requested && !m.resolved_model.is_empty() && m.resolved_model == reported
+        })
+    }
+
+    pub(super) fn matches(&self, key: &str, requested: &str) -> bool {
+        match key {
+            "model" => self.model_is(requested, &self.model),
+            "permission" => self.mode == requested,
+            "thinking" => self.budget == requested,
+            "effort" => self.effort == requested && self.levels().iter().any(|level| level == requested),
+            "style" => self.style == requested,
+            "fastMode" => self.fast_mode().is_some_and(|mode| mode.value() == requested),
+            _ => false,
+        }
+    }
+
+    pub(super) fn reported_model(data: &Value) -> Option<&str> {
+        data["applied"]["model"].as_str()
+            .or_else(|| data["effective"]["model"].as_str())
+            .filter(|id| !id.is_empty())
+    }
+
+    pub(super) fn readback(&mut self, data: &Value, change: Option<&Change>, verify_fast: bool) -> bool {
         let applied = &data["applied"];
-        self.apply_model(
-            applied["model"]
-                .as_str()
-                .or_else(|| data["effective"]["model"].as_str()),
-        );
+        let model = Self::reported_model(data);
+        // Several aliases can resolve to the same native model. Keep the selected alias
+        // only when the peer actually reports that model.
+        if let (Some(model), Some(change)) = (model, change)
+            && change.key == "model" && self.model_is(&change.value, model)
+        {
+            self.apply_model(Some(&change.value));
+        } else {
+            self.apply_model(model);
+        }
+        update(&mut self.mode, applied.get("permissionMode"));
         update(&mut self.effort, applied.get("effort"));
         update(&mut self.style, data["effective"].get("outputStyle"));
         // Merged settings alone are NOT proof of Fast support or even activation.
         // After a successful explicit change, check the flag for a policy override.
+        let check_fast = change.is_some_and(|c| c.key == "fastMode")
+            || (verify_fast && data["effective"].get("fastMode").is_some());
         if check_fast && self.fast.is_some() {
             self.fast = match data["effective"]["fastMode"].as_bool() {
                 Some(true) if self.fast == Some(FastMode::Cooldown) => self.fast,
@@ -141,6 +173,16 @@ impl Options {
                 None => None,
             };
         }
+        change.is_none_or(|c| {
+            let reported = match c.key.as_str() {
+                "model" => model.is_some(),
+                "effort" => applied["effort"].is_string(),
+                "style" => data["effective"]["outputStyle"].is_string(),
+                "fastMode" => data["effective"]["fastMode"].is_boolean(),
+                _ => false,
+            };
+            reported && self.matches(&c.key, &c.value)
+        })
     }
 
     pub(super) fn observe(&mut self, frame: &Value) -> bool {
@@ -212,26 +254,38 @@ impl Options {
         }
     }
 
-    pub(super) fn confirm(&mut self, key: &str, value: String, response: &Value) {
-        match key {
-            "model" => {
-                self.model = value;
-                self.effort.clear();
-            }
-            "effort" => self.effort = value,
+    pub(super) fn confirm(&mut self, change: &Change, response: &Value, observed: bool) -> bool {
+        let value = change.value.as_str();
+        match change.key.as_str() {
+            "model" => match response.get("model") {
+                Some(model) => {
+                    let Some(model) = model.as_str().filter(|id| !id.is_empty()) else { return false };
+                    if self.model_is(value, model) {
+                        self.apply_model(Some(value));
+                    } else {
+                        self.apply_model(Some(model));
+                    }
+                }
+                None if !observed => { self.apply_model(Some(value)); }
+                None => {}
+            },
+            "effort" => value.clone_into(&mut self.effort),
             "fastMode" if self.fast.is_some() => {
                 self.fast = Some(if value == "on" { FastMode::On } else { FastMode::Off });
             }
-            "style" => self.style = value,
-            "permission" => {
-                self.mode = response["mode"]
-                    .as_str()
-                    .map(str::to_owned)
-                    .unwrap_or(value)
-            }
-            "thinking" => self.budget = value,
+            "style" => value.clone_into(&mut self.style),
+            "permission" => match response.get("mode") {
+                Some(mode) => {
+                    let Some(mode) = mode.as_str() else { return false };
+                    mode.clone_into(&mut self.mode);
+                }
+                None if !observed => value.clone_into(&mut self.mode),
+                None => {}
+            },
+            "thinking" => value.clone_into(&mut self.budget),
             _ => {}
         }
+        self.matches(&change.key, value)
     }
 
     pub(super) fn unsupported(&mut self, key: &str) {

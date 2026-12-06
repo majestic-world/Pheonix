@@ -544,27 +544,40 @@ impl Timeline {
         if self.messages[i].kind == Kind::Work {
             let expanded = !self.messages[i].expanded;
             self.messages[i].expanded = expanded;
-            let first = self.messages[i].first;
-            let mut row = first + 1;
-            let mut end = i + 1;
-            while end < self.messages.len()
-                && !matches!(self.messages[end].kind, Kind::User | Kind::Work)
-            {
-                let child = &mut self.messages[end];
-                child.first = row;
-                if child.foldable() {
-                    child.hidden = !expanded;
+            let header = self.messages[i].first;
+            self.list.remeasure_items(header..header + 1);
+            let mut row = header + 1;
+            let tail = &mut self.messages[i + 1..];
+            let boundary = tail
+                .iter()
+                .position(|m| matches!(m.kind, Kind::User | Kind::Work))
+                .unwrap_or(tail.len());
+            let (children, later) = tail.split_at_mut(boundary);
+
+            // Splice only runs of activity. GPUI shifts the anchor and retains the
+            // measurements of surviving rows, including interleaved answer parts.
+            for run in children.chunk_by_mut(|a, b| a.foldable() == b.foldable()) {
+                let foldable = run[0].foldable();
+                let start = row;
+                let mut old_rows = 0;
+                for child in run {
+                    child.first = row;
+                    if foldable {
+                        old_rows += child.rows();
+                        child.hidden = !expanded;
+                    }
+                    row += child.rows();
                 }
-                row += child.rows();
-                end += 1;
+                if foldable {
+                    self.list.splice(start..start + old_rows, row - start);
+                }
             }
-            let old_end = self
-                .messages
-                .get(end)
-                .map_or_else(|| self.list.item_count(), |m| m.first);
-            self.list.splice(first..old_end, row - first);
-            for later in &mut self.messages[end..] {
-                later.first = later.first - old_end + row;
+            if let Some(old_end) = later.first().map(|m| m.first)
+                && row != old_end
+            {
+                for msg in later {
+                    msg.first = msg.first - old_end + row;
+                }
             }
             return;
         }
@@ -980,6 +993,53 @@ mod work_tests {
             let (_, part, msg) = t.row(row);
             assert_eq!(msg.code_continuation(part), sign);
             assert!(msg.part(part).len() <= BLOCK_BYTES);
+        }
+    }
+
+    #[test]
+    fn folding_work_preserves_the_readers_row_and_pixel_offset() {
+        let mut t = Timeline::new();
+        t.start_work();
+        t.text(Kind::Thought, "thought".into(), "Checking", true);
+        t.text(Kind::Tool, "tool".into(), "Reading", false);
+        let answer = "a".repeat(BLOCK_BYTES + 1);
+        t.text(Kind::Assistant, "answer".into(), &answer, true);
+        t.code("result".into(), None, "+done", false, true);
+        t.text(Kind::Info, "note".into(), "Result saved", false);
+
+        let offset = |item_ix| gpui::ListOffset {
+            item_ix,
+            offset_in_item: px(9.),
+        };
+        let assert_anchor = |t: &mut Timeline, row, id, part| {
+            let anchor = t.list.logical_scroll_top();
+            assert_eq!(anchor, offset(row));
+            let (message, block, _) = t.row(anchor.item_ix);
+            assert_eq!((message, block), (id, part));
+        };
+
+        // Seed real list height hints: replacing a surviving row would discard its height.
+        t.list = t.list.clone().with_uniform_item_height(px(30.));
+        t.list.scroll_to(offset(4)); // Second block of the answer.
+        t.update_work(3, true);
+        assert_anchor(&mut t, 2, 3, 1);
+        assert_eq!(t.list.scroll_px_offset_for_scrollbar().y, -px(69.));
+
+        t.new_turn();
+        t.text(Kind::User, String::new(), &answer, false);
+        t.start_work();
+        t.list = t.list.clone().with_uniform_item_height(px(30.));
+        for (collapsed, expanded, id, part) in [(2, 4, 3, 1), (3, 6, 5, 0), (5, 8, 6, 1)] {
+            t.list.scroll_to(offset(collapsed));
+            let pixel_offset = t.list.scroll_px_offset_for_scrollbar();
+            t.toggle(0);
+            assert_anchor(&mut t, expanded, id, part);
+            // Reinserted activity has not been laid out yet; only retained rows
+            // contribute to the physical scroll distance, just as before expansion.
+            assert_eq!(t.list.scroll_px_offset_for_scrollbar(), pixel_offset);
+            t.toggle(0);
+            assert_anchor(&mut t, collapsed, id, part);
+            assert_eq!(t.list.scroll_px_offset_for_scrollbar(), pixel_offset);
         }
     }
 

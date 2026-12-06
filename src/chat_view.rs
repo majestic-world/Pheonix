@@ -13,7 +13,7 @@ mod timeline;
 mod transcript;
 
 use crate::{
-    chat::{Action, ChatSession, Choice, Event, Kind},
+    chat::{Action, Agent, ChatSession, Choice, Event, Kind},
     chrome::agent_logo,
     theme::{
         ACCENT, FAINT, GIT_MODIFIED, LINE, MUTED, PANEL, RAISED, SELECTED, TEXT, UI_FONT,
@@ -61,6 +61,7 @@ pub struct ChatView {
     attachments: Attachments,
     image_support: Option<bool>,
     has_draft: bool,
+    awaiting_send: bool,
     ready: bool,
     live: bool,
     busy: bool,
@@ -153,6 +154,7 @@ impl ChatView {
             attachments: Attachments::default(),
             image_support: None,
             has_draft: false,
+            awaiting_send: false,
             ready: false,
             live: true,
             work_clock: None,
@@ -183,7 +185,8 @@ impl ChatView {
             return;
         }
         self.live = false;
-        self.effort_picker.close();
+        self.awaiting_send = false;
+        self.close_pickers();
         self.finish_work();
         self.busy = false;
         self.options_open = false;
@@ -272,6 +275,17 @@ impl ChatView {
                 Event::Commands(commands) => self.completion.set_commands(commands),
                 Event::ContextUsage { used, total } => self.context_meter.update(used, total),
                 Event::Ready => self.ready = true,
+                Event::SendAccepted => {
+                    if std::mem::take(&mut self.awaiting_send) {
+                        let text = self.composer.read(cx).value();
+                        self.commit_prompt(&text, w, cx);
+                    }
+                }
+                Event::SendRejected => {
+                    self.awaiting_send = false;
+                    if !self.busy { self.cancelling = false; }
+                }
+                Event::InterruptRejected => self.cancelling = false,
                 Event::Busy(busy) => {
                     if busy && !self.busy {
                         self.timeline.new_turn();
@@ -305,7 +319,7 @@ impl ChatView {
                     self.model_picker = self.new_model_picker(w, cx);
                 }
                 Event::Ask { id, title, choices } => {
-                    self.effort_picker.close();
+                    self.close_pickers();
                     self.timeline.finish_thought();
                     self.ask_serial += 1;
                     let input = choices
@@ -352,8 +366,12 @@ impl ChatView {
         }
     }
 
+    fn draft_locked(&self) -> bool {
+        self.awaiting_send
+    }
+
     fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if !self.ready || !self.live || self.busy || !self.questions.is_empty() {
+        if !self.ready || !self.live || self.busy || self.draft_locked() || !self.questions.is_empty() {
             return;
         }
         let editor = self.composer.read(cx);
@@ -381,11 +399,22 @@ impl ChatView {
         if !self.dispatch(Action::Send(prompt), cx) {
             return;
         }
+        if matches!(self.session.agent, Agent::Claude | Agent::Codex) {
+            // The adapter can still refuse this draft even if the last UI snapshot allowed it.
+            self.awaiting_send = true;
+            self.close_pickers();
+            cx.notify();
+        } else {
+            self.commit_prompt(&text, w, cx);
+        }
+    }
+
+    fn commit_prompt(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
         self.busy = true;
         self.options_open = false;
         self.editing = None;
         self.timeline.new_turn();
-        self.timeline.text(Kind::User, String::new(), &text, false);
+        self.timeline.text(Kind::User, String::new(), text, false);
         self.timeline.user_images(self.attachments.take_previews());
         self.start_work(cx);
         self.composer.update(cx, |s, cx| s.set_value("", w, cx));
@@ -395,7 +424,7 @@ impl ChatView {
     }
 
     fn start_work(&mut self, cx: &mut Context<Self>) {
-        self.effort_picker.close();
+        self.close_pickers();
         let start = Instant::now();
         self.timeline.start_work();
         let tick = cx.spawn(async move |view, cx| {
@@ -425,9 +454,8 @@ impl ChatView {
     }
 
     fn cancel(&mut self, cx: &mut Context<Self>) {
-        if self.busy && !self.cancelling && self.dispatch(Action::Cancel, cx) {
+        if (self.busy || self.awaiting_send) && !self.cancelling && self.dispatch(Action::Cancel, cx) {
             self.cancelling = true;
-            self.timeline.finish_activity();
             cx.notify();
         }
     }
@@ -439,6 +467,8 @@ impl ChatView {
             Some(("Aguardando resposta", GIT_MODIFIED))
         } else if self.cancelling {
             Some(("Interrompendo…", GIT_MODIFIED))
+        } else if self.awaiting_send {
+            Some(("Aguardando confirmação do envio…", MUTED))
         } else if self.busy {
             Some(("Trabalhando…", ACCENT))
         } else if let Some(problem) = attachment_problem {
@@ -497,15 +527,17 @@ impl Render for ChatView {
                 .child(Scrollbar::vertical(&self.timeline.list))
                 .into_any_element()
         };
-        let stop = self.busy && !self.cancelling;
+        let active = self.busy || self.awaiting_send;
+        let stop = active && !self.cancelling;
         let enabled = stop
             || (self.has_draft
+                && !self.draft_locked()
                 && self.ready
                 && self.live
                 && !self.busy
                 && attachment_problem.is_none()
                 && self.questions.is_empty());
-        let label = if self.busy { "Interromper" } else { "Enviar" };
+        let label = if self.awaiting_send { "Cancelar envio" } else if self.busy { "Interromper" } else { "Enviar" };
         let command = Button::new("chat-submit")
             .ghost()
             .small()
@@ -516,6 +548,8 @@ impl Render for ChatView {
             .disabled(!enabled)
             .tooltip(if self.cancelling {
                 "Interrompendo…"
+            } else if self.awaiting_send {
+                "Cancelar envio pendente"
             } else if stop {
                 "Interromper resposta"
             } else {
@@ -535,10 +569,10 @@ impl Render for ChatView {
             } else {
                 FAINT
             }))
-            .when(self.busy, |button| {
+            .when(active, |button| {
                 button.child(div().size(px(10.)).rounded(px(2.)).bg(rgb(TEXT)))
             })
-            .when(!self.busy, |button| {
+            .when(!active, |button| {
                 button.icon(Icon::empty().path("icons/arrow-up.svg"))
             })
             .on_click(cx.listener(
@@ -584,7 +618,7 @@ impl Render for ChatView {
                             .appearance(false)
                             .bordered(false)
                             .aria_label("Mensagem ao agente")
-                            .disabled(!self.live)
+                            .disabled(!self.live || self.draft_locked())
                             .h(px(54.)),
                     )
                     .child(self.context_meter.render())
