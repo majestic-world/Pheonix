@@ -179,7 +179,7 @@ fn section_title(label: &'static str) -> Div {
     div()
         .font_weight(FontWeight::MEDIUM)
         .text_size(px(13.))
-        .text_color(rgb(FAINT))
+        .text_color(rgb(MUTED))
         .child(label)
 }
 
@@ -207,21 +207,48 @@ fn small_button(id: String, label: String, glyph: &'static str) -> Stateful<Div>
         .child(svg().path(glyph).size(px(14.)).text_color(rgb(MUTED)))
 }
 
-fn project_icon() -> Div {
+/// The project's initial on a small tile; the accent marks the project that holds the
+/// open folder.
+fn monogram(name: &str, active: bool) -> Div {
+    let initial: String = name
+        .chars()
+        .find(|c| c.is_alphanumeric())
+        .into_iter()
+        .flat_map(char::to_uppercase)
+        .collect();
     div()
-        .size(px(24.))
+        .size(px(22.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(7.))
-        .bg(rgb(ACCENT_SOFT))
+        .rounded(px(6.))
+        .border_1()
+        .border_color(rgb(if active { ACCENT_SOFT } else { SELECTED }))
+        .bg(rgb(if active { ACCENT_SOFT } else { SELECTED }))
+        .text_size(px(11.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(rgb(if active { ACCENT } else { TEXT }))
+        .child(initial)
+}
+
+/// A worktree row hanging from its project's guide line, which runs down from the
+/// monogram; the open folder's segment takes the accent.
+fn guided(row: Stateful<Div>, selected: bool) -> Div {
+    div()
+        .relative()
+        .pl(px(8.))
+        .py(px(1.))
         .child(
-            svg()
-                .path("icons/folder-code.svg")
-                .size(px(14.))
-                .text_color(rgb(ACCENT)),
+            div()
+                .absolute()
+                .top_0()
+                .bottom_0()
+                .left_0()
+                .w(px(1.))
+                .bg(rgb(if selected { ACCENT } else { SELECTED })),
         )
+        .child(row)
 }
 
 fn described(path: &str, sessions: usize) -> String {
@@ -232,12 +259,30 @@ fn described(path: &str, sessions: usize) -> String {
     }
 }
 
-fn count(sessions: usize) -> Div {
+/// Running sessions: a green dot and their count.
+fn live_count(sessions: usize) -> Div {
     div()
         .flex_none()
-        .text_size(px(12.))
-        .text_color(rgb(FAINT))
+        .flex()
+        .items_center()
+        .gap(px(5.))
+        .text_size(px(11.))
+        .text_color(rgb(MUTED))
+        .child(div().size(px(6.)).rounded_full().bg(rgb(GIT_ADDED)))
         .child(sessions.to_string())
+}
+
+/// What a rail row opens; it picks the glyph and how the row names itself.
+#[derive(Clone, Copy)]
+enum Place {
+    /// An open folder outside every project.
+    Folder,
+    /// A project folder without Git.
+    Root,
+    /// A project's main worktree.
+    Primary,
+    /// A linked worktree.
+    Linked,
 }
 
 // Even halftone dots across the rail.
@@ -393,40 +438,81 @@ impl Phoenix {
         );
         false
     }
+    /// Ask for a folder and add it to the rail as a project.
+    fn add_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let picker = AsyncFileDialog::new()
+            .set_parent(w)
+            .set_title("Adicionar projeto local");
+        cx.spawn_in(w, async move |this, cx| {
+            if let Some(file) = picker.pick_folder().await {
+                let path = file.path().to_path_buf();
+                let _ = this.update_in(cx, |v, w, cx| {
+                    if !v.prefs.folders.contains(&path) {
+                        v.prefs.folders.push(path.clone());
+                    }
+                    v.load_trees(path.clone(), cx);
+                    v.choose(path, w, cx);
+                });
+            }
+        })
+        .detach();
+    }
+
     fn projects(&self, cx: &Context<Self>) -> Div {
         let add = button("add", "Adicionar projeto", RAISED)
-            .size(px(26.))
+            .size(px(24.))
+            .flex_none()
             .justify_center()
-            .child(IconName::Plus)
+            .rounded(px(6.))
+            .child(
+                svg()
+                    .path("icons/plus.svg")
+                    .size(px(14.))
+                    .text_color(rgb(MUTED)),
+            )
             .tooltip(|w, cx| Tooltip::new("Adicionar projeto").build(w, cx))
-            .on_click(cx.listener(|_, _, w, cx| {
-                let picker = AsyncFileDialog::new()
-                    .set_parent(w)
-                    .set_title("Adicionar projeto local");
-                cx.spawn_in(w, async move |this, cx| {
-                    if let Some(file) = picker.pick_folder().await {
-                        let path = file.path().to_path_buf();
-                        let _ = this.update_in(cx, |v, w, cx| {
-                            if !v.prefs.folders.contains(&path) {
-                                v.prefs.folders.push(path.clone());
-                            }
-                            v.load_trees(path.clone(), cx);
-                            v.choose(path, w, cx);
-                        });
-                    }
-                })
-                .detach();
-            }));
-        let mut projects = div().flex().flex_col().gap(px(6.)).child(
+            .on_click(cx.listener(|v, _, w, cx| v.add_project(w, cx)));
+        let mut projects = div().flex().flex_col().gap(px(10.)).child(
             div()
                 .flex()
                 .items_center()
                 .justify_between()
-                .pl(px(8.))
-                .pb(px(2.))
+                .pl(px(10.))
+                .pr(px(4.))
                 .child(section_title("Projetos"))
                 .child(add),
         );
+        if self.prefs.folders.is_empty() {
+            projects = projects.child(
+                button("add-first", "Adicionar projeto", RAISED)
+                    .w_full()
+                    .h(px(32.))
+                    .gap(px(9.))
+                    .px(px(8.))
+                    .rounded(px(7.))
+                    .text_size(px(13.))
+                    .text_color(rgb(MUTED))
+                    .on_click(cx.listener(|v, _, w, cx| v.add_project(w, cx)))
+                    .child(
+                        div()
+                            .size(px(22.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .border_1()
+                            .border_color(rgb(LINE))
+                            .child(
+                                svg()
+                                    .path("icons/folder-plus.svg")
+                                    .size(px(13.))
+                                    .text_color(rgb(FAINT)),
+                            ),
+                    )
+                    .child("Adicionar projeto"),
+            );
+        }
         let mut running: HashMap<&Path, usize> = HashMap::new();
         for (dir, _, session) in self.terminals() {
             if session.running() {
@@ -456,7 +542,7 @@ impl Phoenix {
                 path,
                 folder_name(path),
                 None,
-                "icons/folder.svg",
+                Place::Folder,
                 &running,
                 cx,
             ));
@@ -476,40 +562,46 @@ impl Phoenix {
         let name = folder_name(root);
         let open = !self.collapsed_projects.contains(root);
         let trees = self.project_trees.get(root).and_then(|t| t.as_ref().ok());
+        // The project holds the open folder, and how many sessions run in its folders.
+        let (mut active, mut live) = (false, 0);
+        let mut visit = |path: &Path| {
+            active |= path == self.directory;
+            live += running.get(path).copied().unwrap_or(0);
+        };
+        match trees {
+            Some(trees) => trees.iter().for_each(|t| visit(&t.path)),
+            None => visit(root),
+        }
+        let id = format!("project-{i}");
         let toggle = root.to_path_buf();
-        let header = button(format!("project-{i}"), format!("Projeto: {name}"), RAISED)
+        let header = button(id.clone(), format!("Projeto: {name}"), RAISED)
+            .group(id.clone())
             .aria_expanded(open)
             .w_full()
-            .h(px(34.))
+            .h(px(32.))
             .flex_shrink_0()
-            .gap(px(8.))
+            .gap(px(9.))
             .px(px(8.))
+            .rounded(px(7.))
+            .text_size(px(13.))
             .on_click(cx.listener(move |v, _, _, cx| {
                 if !v.collapsed_projects.remove(&toggle) {
                     v.collapsed_projects.insert(toggle.clone());
                 }
                 cx.notify();
             }))
-            .child(project_icon())
+            .child(monogram(&name, active))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(TEXT))
                     .child(name.clone()),
             )
-            .child(
-                svg()
-                    .path(if open {
-                        "icons/chevron-down.svg"
-                    } else {
-                        "icons/chevron-right.svg"
-                    })
-                    .size(px(14.))
-                    .flex_none()
-                    .text_color(rgb(FAINT)),
-            )
+            // Collapsed rows hide their sessions, so the header carries the total.
+            .when(!open && live > 0, |r| r.child(live_count(live)))
             .when(trees.is_some(), |r| {
                 let project = root.to_path_buf();
                 r.child(
@@ -518,13 +610,31 @@ impl Phoenix {
                         format!("Nova worktree em {name}"),
                         "icons/plus.svg",
                     )
+                    .invisible()
+                    .group_hover(id.clone(), |s| s.visible())
                     .tooltip(|w, cx| Tooltip::new("Nova worktree").build(w, cx))
                     .on_click(cx.listener(move |v, _, w, cx| {
                         cx.stop_propagation();
                         v.open_creator(project.clone(), w, cx);
                     })),
                 )
-            });
+            })
+            // The open list shows itself; only a collapsed one keeps its chevron in view.
+            .child(
+                div()
+                    .flex_none()
+                    .when(open, |c| c.invisible().group_hover(id.clone(), |s| s.visible()))
+                    .child(
+                        svg()
+                            .path(if open {
+                                "icons/chevron-down.svg"
+                            } else {
+                                "icons/chevron-right.svg"
+                            })
+                            .size(px(12.))
+                            .text_color(rgb(MUTED)),
+                    ),
+            );
         let header = header.context_menu({
             let (this, root, git) = (cx.weak_entity(), root.to_path_buf(), trees.is_some());
             move |menu: PopupMenu, _, _| {
@@ -581,24 +691,25 @@ impl Phoenix {
         if !open {
             return group;
         }
-        let mut rows = div().flex().flex_col().gap(px(2.)).pl(px(12.));
+        // The guide line sits under the monogram's center: 8px padding + half of 22px.
+        let mut rows = div().flex().flex_col().ml(px(18.5));
         let Some(trees) = trees else {
             let row = self.place_row(
                 format!("tree-{i}-0"),
                 root,
                 name,
                 None,
-                "icons/house.svg",
+                Place::Root,
                 running,
                 cx,
             );
-            return group.child(rows.child(row));
+            return group.child(rows.child(guided(row, root == self.directory)));
         };
         for (j, tree) in trees.iter().enumerate() {
-            let title = if tree.primary {
-                name.clone()
+            let (title, place) = if tree.primary {
+                (name.clone(), Place::Primary)
             } else {
-                folder_name(&tree.path)
+                (folder_name(&tree.path), Place::Linked)
             };
             let id = format!("tree-{i}-{j}");
             let mut row = self.place_row(
@@ -606,11 +717,7 @@ impl Phoenix {
                 &tree.path,
                 title.clone(),
                 Some(tree.branch.clone().unwrap_or_else(|| "HEAD destacado".into())),
-                if tree.primary {
-                    "icons/house.svg"
-                } else {
-                    "icons/git-branch.svg"
-                },
+                place,
                 running,
                 cx,
             );
@@ -631,20 +738,22 @@ impl Phoenix {
                     })),
                 );
             }
-            rows = rows.child(row);
+            rows = rows.child(guided(row, tree.path == self.directory));
         }
         group.child(rows)
     }
 
-    /// A folder to open: a worktree, or an open folder outside every project.
+    /// A folder to open: a worktree, or an open folder outside every project. `name` is
+    /// its folder (the project's, for the main worktree). The project header already names
+    /// the project, so a worktree row shows its branch instead.
     #[allow(clippy::too_many_arguments)]
     fn place_row(
         &self,
         id: String,
         path: &Path,
-        title: String,
+        name: String,
         branch: Option<String>,
-        glyph: &'static str,
+        place: Place,
         running: &HashMap<&Path, usize>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -655,15 +764,30 @@ impl Phoenix {
             None => path.display().to_string(),
         }
         .into();
-        let branch = branch.filter(|b| *b != title);
+        let glyph = match place {
+            Place::Folder => "icons/folder.svg",
+            Place::Root | Place::Primary => "icons/house.svg",
+            Place::Linked => "icons/git-branch.svg",
+        };
+        let (title, label) = match branch {
+            Some(branch) => {
+                let label = format!("Abrir: {name} ({branch})");
+                (branch, label)
+            }
+            None => {
+                let label = format!("Abrir: {name}");
+                (name, label)
+            }
+        };
         let target = path.to_path_buf();
-        button(id.clone(), format!("Abrir: {title}"), RAISED)
+        button(id.clone(), label, RAISED)
             .group(id)
             .w_full()
-            .h(px(30.))
+            .h(px(28.))
             .flex_shrink_0()
             .gap(px(8.))
             .px(px(8.))
+            .rounded(px(7.))
             .text_size(px(13.))
             .text_color(rgb(if selected { TEXT } else { MUTED }))
             .when(selected, |r| r.bg(rgb(SELECTED)))
@@ -676,21 +800,10 @@ impl Phoenix {
                     .path(glyph)
                     .size(px(13.))
                     .flex_none()
-                    .text_color(rgb(if selected { ACCENT } else { FAINT })),
+                    .text_color(rgb(if selected { ACCENT } else { MUTED })),
             )
             .child(div().flex_1().min_w_0().truncate().child(title))
-            .when_some(branch, |r, branch| {
-                r.child(
-                    div()
-                        .min_w_0()
-                        .max_w(relative(0.45))
-                        .truncate()
-                        .text_size(px(11.))
-                        .text_color(rgb(FAINT))
-                        .child(branch),
-                )
-            })
-            .when(sessions > 0, |r| r.child(count(sessions)))
+            .when(sessions > 0, |r| r.child(live_count(sessions)))
     }
 
     pub(crate) fn cli_paths(&self, cx: &Context<Self>) -> Div {
