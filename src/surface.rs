@@ -31,7 +31,7 @@ fn color(c: Color) -> u32 {
 const HEIGHT: f32 = 20.;
 impl Phoenix {
     fn select_at(&mut self, p: Point<Pixels>, start: bool, cx: &mut Context<Self>) {
-        let Some(s) = &self.session else { return };
+        let Some(s) = self.session() else { return };
         let mut t = s.grid.lock().unwrap();
         let col =
             ((f32::from(p.x - self.origin.x) / self.advance).floor() as usize).min(t.columns() - 1);
@@ -56,19 +56,19 @@ impl Phoenix {
             .key_context("PhoenixTerminal")
             .on_key_down(cx.listener(Self::key))
             .on_action(cx.listener(|v, _: &crate::BackwardTab, _, cx| {
-                if let Some(s) = &v.session {
+                if let Some(s) = v.session() {
                     s.send(b"\x1b[9;15;9;1;16;1_\x1b[9;15;9;0;16;1_".to_vec());
                 }
                 cx.stop_propagation();
             }))
             .on_action(cx.listener(|v, _: &crate::ForwardTab, _, cx| {
-                if let Some(s) = &v.session {
+                if let Some(s) = v.session() {
                     s.send(vec![b'\t']);
                 }
                 cx.stop_propagation();
             }))
             .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
-                if let Some(s) = &v.session {
+                if let Some(s) = v.session() {
                     let y = f32::from(e.delta.pixel_delta(px(20.)).y);
                     s.grid
                         .lock()
@@ -110,17 +110,16 @@ impl Phoenix {
                             let cols = (b.size.width / cw).floor().max(2.) as usize;
                             let rows = (b.size.height / px(HEIGHT)).floor().max(2.) as usize;
                             let size = Size(cols, rows);
-                            let Some(s) = &v.session else {
-                                v.size = size;
-                                return;
-                            };
                             if (cols, rows) != (v.size.0, v.size.1) {
-                                if let Err(e) = s.resize(size) {
+                                if let Some(s) = v.session()
+                                    && let Err(e) = s.resize(size)
+                                {
                                     v.notice = e.to_string();
                                     return;
                                 }
                                 v.size = size;
                             }
+                            let Some(s) = v.session() else { return };
                             let t = s.grid.lock().unwrap();
                             let content = t.renderable_content();
                             for it in content.display_iter {

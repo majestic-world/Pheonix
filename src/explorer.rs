@@ -8,10 +8,11 @@ use gpui_kit::component::{
 use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::{HashMap, HashSet},
+    fmt::Write as _,
     fs::{self, Metadata, OpenOptions},
     io::{self, Read},
     ops::Range,
-    path::{Path, PathBuf},
+    path::{Component, Path, PathBuf},
     sync::Arc,
 };
 
@@ -22,7 +23,7 @@ const TEXT: u32 = 0xececf0;
 const MUTED: u32 = 0xa5a6b2;
 const ACCENT: u32 = 0xb8aaef;
 const SELECTED: u32 = 0x2b2837;
-const PREVIEW_BYTES: usize = 16 * 1024;
+const DOCUMENT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Kind {
@@ -50,16 +51,42 @@ fn kind(meta: &Metadata) -> Kind {
     }
 }
 
-fn check_folders(root: &Path, path: &Path) -> io::Result<()> {
-    for folder in path.ancestors() {
-        if kind(&fs::symlink_metadata(folder)?) != Kind::Folder {
+// Keep each Windows directory pinned against replacement until the caller finishes its I/O.
+fn guard_folders(root: &Path, path: &Path) -> io::Result<Vec<fs::File>> {
+    let relative = path
+        .strip_prefix(root)
+        .map_err(|_| io::ErrorKind::InvalidInput)?;
+    let mut folder = root.to_owned();
+    let mut guards = Vec::new();
+    let mut guard = |path: &Path| -> io::Result<()> {
+        #[cfg(windows)]
+        let handle = OpenOptions::new()
+            .read(true)
+            .share_mode(1) // FILE_SHARE_READ; no writes or renames during traversal
+            .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
+            .open(path)?;
+        #[cfg(not(windows))]
+        let handle = {
+            if kind(&fs::symlink_metadata(path)?) != Kind::Folder {
+                return Err(io::ErrorKind::NotADirectory.into());
+            }
+            fs::File::open(path)?
+        };
+        if kind(&handle.metadata()?) != Kind::Folder {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        if folder == root {
-            return Ok(());
-        }
+        guards.push(handle);
+        Ok(())
+    };
+    guard(&folder)?;
+    for component in relative.components() {
+        let Component::Normal(name) = component else {
+            return Err(io::ErrorKind::InvalidInput.into());
+        };
+        folder.push(name);
+        guard(&folder)?;
     }
-    Err(io::ErrorKind::InvalidInput.into())
+    Ok(guards)
 }
 
 fn reason(error: io::Error) -> &'static str {
@@ -79,7 +106,7 @@ struct Entry {
 }
 
 fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Arc<Entry>>> {
-    check_folders(root, path)?;
+    let _guards = guard_folders(root, path)?;
     let mut entries = Vec::new();
     for item in fs::read_dir(path)? {
         let item = item?;
@@ -107,16 +134,27 @@ fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Arc<Entry>>> {
     Ok(entries)
 }
 
-enum PreviewBody {
+enum DocumentBody {
     Notice(&'static str),
-    Text { text: SharedString, truncated: bool },
+    Text {
+        text: SharedString,
+        numbers: SharedString,
+        truncated: bool,
+    },
 }
 
-fn read_preview(root: &Path, path: &Path) -> io::Result<PreviewBody> {
-    check_folders(root, path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    let unsupported = || PreviewBody::Notice("A prévia só abre arquivos de texto comuns.");
-    if kind(&fs::symlink_metadata(path)?) != Kind::File {
-        return Ok(unsupported());
+fn read_document(root: &Path, path: &Path) -> io::Result<DocumentBody> {
+    let _guards = guard_folders(root, path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
+    let unsupported = |kind| {
+        DocumentBody::Notice(if kind == Kind::Link {
+            "Links e junções não são seguidos."
+        } else {
+            "Este tipo de arquivo não pode ser exibido."
+        })
+    };
+    let file_kind = kind(&fs::symlink_metadata(path)?);
+    if file_kind != Kind::File {
+        return Ok(unsupported(file_kind));
     }
     let mut options = OpenOptions::new();
     options.read(true);
@@ -124,22 +162,23 @@ fn read_preview(root: &Path, path: &Path) -> io::Result<PreviewBody> {
     options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
     let file = options.open(path)?;
     let meta = file.metadata()?;
-    if kind(&meta) != Kind::File {
-        return Ok(unsupported());
+    let opened_kind = kind(&meta);
+    if opened_kind != Kind::File {
+        return Ok(unsupported(opened_kind));
     }
-    let mut bytes = Vec::with_capacity(meta.len().min((PREVIEW_BYTES + 1) as u64) as usize);
-    file.take((PREVIEW_BYTES + 1) as u64)
+    let mut bytes = Vec::with_capacity(meta.len().min((DOCUMENT_BYTES + 1) as u64) as usize);
+    file.take((DOCUMENT_BYTES + 1) as u64)
         .read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > PREVIEW_BYTES;
-    bytes.truncate(PREVIEW_BYTES);
+    let truncated = bytes.len() > DOCUMENT_BYTES;
+    bytes.truncate(DOCUMENT_BYTES);
     let binary =
-        || PreviewBody::Notice("Prévia indisponível: arquivo binário ou texto fora de UTF-8.");
+        || DocumentBody::Notice("Não é possível exibir arquivos binários ou texto fora de UTF-8.");
     match std::str::from_utf8(&bytes) {
         Ok(_) => {}
         Err(err) if truncated && err.error_len().is_none() => bytes.truncate(err.valid_up_to()),
         Err(_) => return Ok(binary()),
     }
-    let text = String::from_utf8(bytes).expect("validated UTF-8 prefix");
+    let mut text = String::from_utf8(bytes).expect("validated UTF-8 prefix");
     if text
         .chars()
         .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
@@ -147,9 +186,20 @@ fn read_preview(root: &Path, path: &Path) -> io::Result<PreviewBody> {
         return Ok(binary());
     }
     if text.is_empty() {
-        return Ok(PreviewBody::Notice("Arquivo vazio."));
+        return Ok(DocumentBody::Notice("Arquivo vazio."));
     }
-    Ok(PreviewBody::Text {
+    if text.contains("\r\n") {
+        text = text.replace("\r\n", "\n");
+    }
+    if text.contains('\r') {
+        text = text.replace('\r', "\n");
+    }
+    let mut numbers = String::from("1");
+    for (i, _) in text.match_indices('\n').enumerate() {
+        write!(numbers, "\n{}", i + 2).expect("writing to a String cannot fail");
+    }
+    Ok(DocumentBody::Text {
+        numbers: numbers.into(),
         text: text.into(),
         truncated,
     })
@@ -217,12 +267,16 @@ pub struct Explorer {
     expanded: HashSet<PathBuf>,
     rows: Vec<Row>,
     revision: u64,
-    preview_id: u64,
-    preview: Option<(Arc<Entry>, PreviewBody)>,
+    owner: WeakEntity<crate::Phoenix>,
 }
 
 impl Explorer {
-    pub fn new(root: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        root: PathBuf,
+        owner: WeakEntity<crate::Phoenix>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let filter =
             cx.new(|cx| InputState::new(window, cx).placeholder("Filtrar nas pastas abertas"));
         cx.subscribe(&filter, |this, input, event: &InputEvent, cx| {
@@ -247,8 +301,7 @@ impl Explorer {
             expanded: HashSet::new(),
             rows: Vec::new(),
             revision: 0,
-            preview_id: 0,
-            preview: None,
+            owner,
         };
         view.refresh(cx);
         view
@@ -273,7 +326,6 @@ impl Explorer {
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
         self.revision += 1;
-        self.preview = None;
         self.folders.clear();
         self.load(self.root.clone(), cx);
         self.rebuild(cx);
@@ -314,7 +366,7 @@ impl Explorer {
         .detach();
     }
 
-    fn select(&mut self, entry: Arc<Entry>, cx: &mut Context<Self>) {
+    fn select(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
         if entry.kind == Kind::Folder {
             if !self.expanded.remove(&entry.path) {
                 self.expanded.insert(entry.path.clone());
@@ -323,37 +375,9 @@ impl Explorer {
             self.rebuild(cx);
             return;
         }
-        self.preview_id += 1;
-        let request = self.preview_id;
-        let message = match entry.kind {
-            Kind::File => "Lendo arquivo…",
-            Kind::Link => "Links e junções não são seguidos.",
-            Kind::Unavailable => "Arquivo indisponível. Atualize a árvore.",
-            Kind::Other => "Este tipo de arquivo não tem prévia.",
-            Kind::Folder => unreachable!(),
-        };
-        let read = entry.kind == Kind::File;
-        self.preview = Some((entry.clone(), PreviewBody::Notice(message)));
-        cx.notify();
-        if !read {
-            return;
-        }
-        let root = self.root.clone();
-        let task = cx.background_spawn(async move {
-            read_preview(&root, &entry.path).unwrap_or_else(|e| PreviewBody::Notice(reason(e)))
+        let _ = self.owner.update(cx, |owner, cx| {
+            owner.open_document(entry.path.clone(), window, cx);
         });
-        cx.spawn(async move |this, cx| {
-            let body = task.await;
-            let _ = this.update(cx, |view, cx| {
-                if view.preview_id == request {
-                    if let Some((_, current)) = &mut view.preview {
-                        *current = body;
-                        cx.notify();
-                    }
-                }
-            });
-        })
-        .detach();
     }
 
     fn row(&self, index: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
@@ -384,10 +408,6 @@ impl Explorer {
             Kind::Unavailable | Kind::Other => IconName::Ban,
             Kind::File => IconName::File,
         };
-        let selected = self
-            .preview
-            .as_ref()
-            .is_some_and(|(file, _)| file.path == entry.path);
         let target = entry.clone();
         line.id(("explorer-row", index))
             .role(Role::Button)
@@ -396,9 +416,6 @@ impl Explorer {
             .when(entry.kind == Kind::Folder, |d| d.aria_expanded(open))
             .focus_visible(|d| d.bg(rgb(SELECTED)))
             .pl(px(6. + depth.min(10) as f32 * 12.))
-            .border_l_2()
-            .border_color(rgb(if selected { ACCENT } else { PANEL }))
-            .when(selected, |s| s.bg(rgb(SELECTED)))
             .hover(|s| s.bg(rgb(EDGE)))
             .cursor_pointer()
             .child(
@@ -429,94 +446,8 @@ impl Explorer {
                     })),
             )
             .child(div().min_w_0().truncate().child(entry.name.clone()))
-            .on_click(cx.listener(move |view, _, _, cx| view.select(target.clone(), cx)))
+            .on_click(cx.listener(move |view, _, window, cx| view.select(&target, window, cx)))
             .into_any_element()
-    }
-
-    fn preview_view(&self, entry: &Entry, body: &PreviewBody, cx: &Context<Self>) -> Div {
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .px_3()
-            .py_1()
-            .child(
-                Icon::new(IconName::Eye)
-                    .size(px(14.))
-                    .text_color(rgb(ACCENT)),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .child(entry.name.clone()),
-            )
-            .child(
-                Button::new("explorer-close-preview")
-                    .ghost()
-                    .small()
-                    .icon(IconName::Close)
-                    .tooltip("Fechar prévia")
-                    .on_click(cx.listener(|view, _, _, cx| {
-                        view.preview = None;
-                        cx.notify();
-                    })),
-            );
-        let mut pane = div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .min_h_0()
-            .max_h(relative(0.48))
-            .border_t_1()
-            .border_color(rgb(EDGE))
-            .bg(rgb(SURFACE))
-            .child(header);
-        match body {
-            PreviewBody::Notice(note) => {
-                pane = pane.child(
-                    div()
-                        .px_3()
-                        .pb_2()
-                        .text_size(px(12.))
-                        .text_color(rgb(MUTED))
-                        .child(*note),
-                )
-            }
-            PreviewBody::Text { text, truncated } => {
-                let label = if *truncated {
-                    "Somente leitura · primeiros 16 KiB"
-                } else {
-                    "Somente leitura"
-                };
-                pane = pane
-                    .child(
-                        div()
-                            .flex_none()
-                            .px_3()
-                            .pb_1()
-                            .text_size(px(11.))
-                            .text_color(rgb(MUTED))
-                            .child(label),
-                    )
-                    .child(
-                        div()
-                            .id("explorer-preview-text")
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .px_3()
-                            .pb_2()
-                            .font_family("Consolas")
-                            .text_size(px(12.))
-                            .line_height(px(17.))
-                            .child(text.clone()),
-                    );
-            }
-        }
-        pane
     }
 }
 
@@ -560,7 +491,7 @@ impl Render for Explorer {
             }),
         )
         .size_full();
-        let mut panel = div()
+        div()
             .h_full()
             .w_full()
             .min_w_0()
@@ -591,10 +522,114 @@ impl Render for Explorer {
                     .border_t_1()
                     .border_color(rgb(EDGE))
                     .child(list),
-            );
-        if let Some((entry, body)) = &self.preview {
-            panel = panel.child(self.preview_view(entry, body, cx));
+            )
+    }
+}
+
+pub struct Document {
+    path: SharedString,
+    body: DocumentBody,
+    scroll: ScrollHandle,
+}
+
+impl Document {
+    pub fn new(root: PathBuf, path: PathBuf, cx: &mut Context<Self>) -> Self {
+        let display_path = path
+            .strip_prefix(&root)
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let task = cx.background_spawn(async move {
+            read_document(&root, &path).unwrap_or_else(|error| DocumentBody::Notice(reason(error)))
+        });
+        cx.spawn(async move |this, cx| {
+            let body = task.await;
+            let _ = this.update(cx, |document, cx| {
+                document.body = body;
+                cx.notify();
+            });
+        })
+        .detach();
+        Self {
+            path: display_path.into(),
+            body: DocumentBody::Notice("Lendo arquivo…"),
+            scroll: ScrollHandle::new(),
         }
-        panel
+    }
+}
+
+impl Render for Document {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        let mode = match &self.body {
+            DocumentBody::Text {
+                truncated: true, ..
+            } => "Somente leitura · primeiros 16 KiB",
+            _ => "Somente leitura",
+        };
+        let header = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap_2()
+            .h(px(35.))
+            .px_3()
+            .border_b_1()
+            .border_color(rgb(EDGE))
+            .bg(rgb(PANEL))
+            .text_size(px(12.))
+            .text_color(rgb(MUTED))
+            .child(Icon::new(IconName::File).size(px(14.)))
+            .child(div().flex_1().min_w_0().truncate().child(self.path.clone()))
+            .child(div().flex_none().child(mode));
+        let content = match &self.body {
+            DocumentBody::Notice(note) => div()
+                .p_3()
+                .text_size(px(13.))
+                .text_color(rgb(MUTED))
+                .child(*note)
+                .into_any_element(),
+            DocumentBody::Text { text, numbers, .. } => div()
+                .id("document-content")
+                .track_scroll(&self.scroll)
+                .overflow_scroll()
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .flex()
+                .items_start()
+                .py_2()
+                .font_family("Consolas")
+                .text_size(px(14.))
+                .line_height(px(21.))
+                .whitespace_nowrap()
+                .child(
+                    div()
+                        .flex_none()
+                        .min_w(px(44.))
+                        .px_2()
+                        .border_r_1()
+                        .border_color(rgb(EDGE))
+                        .text_color(rgb(MUTED))
+                        .text_right()
+                        .child(numbers.clone()),
+                )
+                .child(div().flex_none().px_3().child(text.clone()))
+                .into_any_element(),
+        };
+        div()
+            .id("document-view")
+            .role(Role::Group)
+            .aria_label("Visualizador de documento")
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .overflow_hidden()
+            .font_family("Segoe UI")
+            .bg(rgb(SURFACE))
+            .text_color(rgb(TEXT))
+            .child(header)
+            .child(content)
     }
 }

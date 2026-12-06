@@ -1,6 +1,12 @@
-use crate::{Phoenix, TOOLS, explorer::Explorer, review::Review};
+use crate::{
+    Phoenix, TOOLS,
+    explorer::Explorer,
+    review::Review,
+    tabs::{Content, Tab},
+};
 use gpui::{prelude::*, *};
 use gpui_kit::component::tooltip::Tooltip;
+use std::cell::Cell;
 use std::sync::atomic::Ordering;
 
 pub(crate) const CONSOLE: u32 = 0x141417;
@@ -35,6 +41,7 @@ fn tool_button(
         .id(id)
         .role(Role::Button)
         .aria_label(title)
+        .tab_index(0)
         .size(px(30.))
         .flex_none()
         .flex()
@@ -44,8 +51,114 @@ fn tool_button(
         .cursor_pointer()
         .when(active, |d| d.bg(rgb(0x292830)))
         .hover(|d| d.bg(rgb(0x36353e)))
+        .focus_visible(|d| d.bg(rgb(0x393443)))
+        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         .tooltip(move |w, cx| Tooltip::new(title).build(w, cx))
         .child(icon(path, if active { TEXT } else { MUTED }, 16.))
+}
+
+fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Div {
+    let id = tab.id;
+    let (title, label, tip, glyph, color, terminal, exited) = match &tab.content {
+        Content::File { path, title, .. } => (
+            title.clone(),
+            format!("Arquivo: {title}"),
+            path.display().to_string(),
+            "icons/file-text.svg",
+            IRIS,
+            false,
+            false,
+        ),
+        Content::Terminal { tool, session } => {
+            let i = TOOLS
+                .iter()
+                .position(|&(name, _)| name == *tool)
+                .expect("known terminal tool");
+            let exited = !session.running();
+            let state = if exited { "Encerrada" } else { "Em execução" };
+            (
+                SharedString::from(*tool),
+                format!("Sessão {id}: {tool}"),
+                format!("{tool} #{id} · {state}"),
+                TOOLS_STYLE[i].0,
+                TOOLS_STYLE[i].1,
+                true,
+                exited,
+            )
+        }
+    };
+    let tip: SharedString = tip.into();
+    div()
+        .h_full()
+        .max_w(px(210.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .pr_1()
+        .border_b_2()
+        .border_color(rgb(if selected { IRIS } else { PANEL }))
+        .when(selected, |d| d.bg(rgb(0x28262f)))
+        .child(
+            div()
+                .id(("select-tab", id))
+                .role(Role::Button)
+                .aria_label(label)
+                .aria_description(tip.clone())
+                .aria_selected(selected)
+                .tab_index(0)
+                .h_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .pl_2()
+                .pr_1()
+                .gap_1()
+                .cursor_pointer()
+                .text_color(rgb(if selected { TEXT } else { MUTED }))
+                .hover(|d| d.bg(rgb(0x302f36)))
+                .focus_visible(|d| d.bg(rgb(0x393443)))
+                .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                .on_click(cx.listener(move |v, _, w, cx| v.activate_tab(id, w, cx)))
+                .child(icon(glyph, color, 15.))
+                .child(div().min_w_0().truncate().child(title))
+                .when(exited, |d| {
+                    d.child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child("encerrada"),
+                    )
+                })
+                .when(terminal, |d| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(format!("#{id}")),
+                    )
+                }),
+        )
+        .child(
+            div()
+                .id(("close-tab", id))
+                .role(Role::Button)
+                .aria_label(format!("Fechar aba {id}"))
+                .tab_index(0)
+                .size(px(24.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded_md()
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(0x39383f)))
+                .focus_visible(|d| d.bg(rgb(0x393443)))
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                .tooltip(|w, cx| Tooltip::new("Fechar aba").build(w, cx))
+                .on_click(cx.listener(move |v, _, w, cx| v.close_tab(id, w, cx)))
+                .child(icon("icons/x.svg", MUTED, 13.)),
+        )
 }
 
 // A small halftone flight silhouette, painted only in the session chooser.
@@ -98,6 +211,13 @@ fn flight() -> impl IntoElement {
 }
 
 impl Phoenix {
+    fn launch_from_chrome(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.launch(index, cx);
+        if self.session().is_some() && !self.launcher_open {
+            w.focus(&self.focus, cx);
+        }
+    }
+
     fn launchpad(&self, cx: &Context<Self>) -> Div {
         let mut list = div()
             .flex()
@@ -123,10 +243,7 @@ impl Phoenix {
                     .when(i > 0, |d| d.border_t_1().border_color(rgb(0x2b2b31)))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(0x29282f)))
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        w.focus(&v.focus, cx);
-                        v.launch(i, cx)
-                    }))
+                    .on_click(cx.listener(move |v, _, w, cx| v.launch_from_chrome(i, w, cx)))
                     .child(
                         div()
                             .size(px(32.))
@@ -231,17 +348,14 @@ impl Phoenix {
             review.update(cx, |r, cx| r.set_visible(git_visible, cx));
         }
         if inspect && !self.git_tab && self.explorer.is_none() {
-            self.explorer = Some(cx.new(|cx| Explorer::new(self.directory.clone(), w, cx)));
+            let owner = cx.weak_entity();
+            self.explorer = Some(cx.new(|cx| Explorer::new(self.directory.clone(), owner, w, cx)));
         }
-        let name = self
-            .directory
-            .file_name()
-            .unwrap_or(self.directory.as_os_str())
-            .to_string_lossy()
-            .into_owned();
-        let session = self.session.as_ref();
-        let launchpad = session.is_none() || self.launcher_open;
+        let document = self.active_document();
+        let launchpad = self.launcher_open || self.tabs.is_empty();
+        let session = self.session();
         let (status, light) = match session {
+            None if document.is_some() => ("Arquivo aberto".into(), IRIS),
             None => ("Sem sessão".to_string(), 0x83838e),
             Some(s) => match s.exit.lock().unwrap().clone() {
                 Some(exit) => (exit, 0xcbac83),
@@ -249,12 +363,36 @@ impl Phoenix {
                 None => ("Iniciando".into(), 0xe0c68e),
             },
         };
+        let showing_terminal = !launchpad && session.is_some();
+        let scroll_state = w.use_state(cx, |_, _| (ScrollHandle::new(), Cell::new(None)));
+        let (scroll, revealed) = scroll_state.read(cx);
+        let mut strip = div()
+            .id("workspace-tabs")
+            .role(Role::Group)
+            .aria_label("Abas do projeto")
+            .h_full()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .overflow_x_scroll()
+            .track_scroll(scroll);
+        for (index, tab) in self.tabs.iter().enumerate() {
+            let id = tab.id;
+            let selected = id == self.active;
+            // Reveal a new selection or adapt to a resized strip, but never undo manual scrolling.
+            let selection = Some((id, index, width, nav, inspect));
+            if selected && revealed.replace(selection) != selection {
+                scroll.scroll_to_item(index);
+            }
+            strip = strip.child(workspace_tab(tab, selected, cx));
+        }
         let header = div()
             .flex()
+            .tab_group()
             .items_center()
             .h(px(51.))
             .flex_none()
-            .gap_2()
+            .gap_1()
             .px_2()
             .border_b_1()
             .border_color(rgb(LINE))
@@ -273,67 +411,36 @@ impl Phoenix {
                     cx.notify()
                 })),
             )
+            .child(strip)
             .child(
-                if let Some(i) = TOOLS
-                    .iter()
-                    .position(|(tool, _)| session.is_some() && *tool == self.label)
-                {
-                    let (glyph, color, base) = TOOLS_STYLE[i];
-                    div()
-                        .size(px(32.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded_md()
-                        .bg(rgb(base))
-                        .child(icon(glyph, color, 18.))
-                } else {
-                    div()
-                        .flex_none()
-                        .child(icon("icons/folder-open.svg", MUTED, 15.))
-                },
+                tool_button(
+                    "new-terminal",
+                    "Nova aba PowerShell",
+                    "icons/plus.svg",
+                    false,
+                )
+                .aria_description("Atalho: Ctrl+T")
+                .on_click(cx.listener(|v, _, w, cx| v.launch_from_chrome(0, w, cx))),
             )
             .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .when(session.is_some(), |d| {
-                        d.child(
-                            div()
-                                .text_size(px(15.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .child(self.label.clone()),
-                        )
-                    })
-                    .child(
-                        div()
-                            .when(session.is_some(), |d| {
-                                d.text_size(px(11.)).text_color(rgb(MUTED))
-                            })
-                            .child(name),
-                    ),
+                tool_button(
+                    "session-chooser",
+                    "Nova sessão",
+                    "icons/chevron-down.svg",
+                    launchpad,
+                )
+                .aria_description("Escolher PowerShell, Codex, Claude Code ou Oh My Pi")
+                .aria_expanded(launchpad)
+                .on_click(cx.listener(|v, _, w, cx| {
+                    if v.launcher_open && v.active != 0 {
+                        v.activate_tab(v.active, w, cx);
+                    } else {
+                        v.launcher_open = true;
+                        w.focus(&v.workspace_focus, cx);
+                        cx.notify();
+                    }
+                })),
             )
-            .when(session.is_some(), |d| {
-                d.child(
-                    tool_button(
-                        "new-terminal",
-                        "Nova sessão",
-                        "icons/plus.svg",
-                        self.launcher_open,
-                    )
-                    .on_click(cx.listener(|v, _, w, cx| {
-                        v.launcher_open = !v.launcher_open;
-                        w.focus(&v.focus, cx);
-                        cx.notify()
-                    })),
-                )
-                .child(
-                    tool_button("close-terminal", "Encerrar sessão", "icons/x.svg", false)
-                        .on_click(cx.listener(|v, _, w, cx| v.close_active(w, cx))),
-                )
-            })
             .child(
                 tool_button(
                     "inspector",
@@ -349,20 +456,29 @@ impl Phoenix {
                     cx.notify()
                 })),
             );
-        let console = div()
-            .id("console-area")
-            .role(Role::Group)
-            .aria_label("Área do terminal")
+        let body = div()
+            .id(if showing_terminal {
+                "console-area"
+            } else {
+                "workspace-content"
+            })
             .relative()
             .flex()
             .flex_col()
             .flex_1()
             .min_h_0()
-            .p_2()
             .bg(rgb(CONSOLE))
-            .overflow_hidden()
-            .child(self.surface(cx))
-            .when(launchpad, |d| d.child(self.launchpad(cx)));
+            .overflow_hidden();
+        let body = if launchpad {
+            body.child(self.launchpad(cx))
+        } else if let Some(doc) = document {
+            body.child(doc)
+        } else {
+            body.role(Role::Group)
+                .aria_label("Área do terminal")
+                .p_2()
+                .child(self.surface(cx))
+        };
         let footer = div()
             .flex_none()
             .flex()
@@ -376,7 +492,7 @@ impl Phoenix {
             .text_color(rgb(MUTED))
             .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(light)))
             .child(status)
-            .when(session.is_some(), |d| d.child(format!("#{}", self.active)))
+            .when(showing_terminal, |d| d.child(format!("#{}", self.active)))
             .child(
                 div()
                     .flex_1()
@@ -407,10 +523,10 @@ impl Phoenix {
                         .child(self.notice.clone()),
                 )
             })
-            .when(!self.composing.is_empty(), |d| {
+            .when(showing_terminal && !self.composing.is_empty(), |d| {
                 d.child(div().px_3().child(self.composing.clone()))
             })
-            .child(console)
+            .child(body)
             .child(footer);
         let mut layout = div()
             .size_full()

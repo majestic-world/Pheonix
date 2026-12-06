@@ -15,10 +15,10 @@ O Rustup usa a versão indicada em `rust-toolchain.toml`. Git for Windows é nec
 
 ## Usar
 
-- Em **Projetos**, use **+** para cadastrar uma pasta. No centro, escolha PowerShell, Codex, Claude Code ou Oh My Pi; durante uma sessão, o **+** do cabeçalho abre o seletor novamente. `Ctrl+1` a `Ctrl+4`, com foco no terminal, também abrem essas ferramentas. PowerShell prefere `pwsh` e recorre a `powershell` se necessário.
+- Em **Projetos**, use **+** para cadastrar uma pasta. Cada projeto mantém suas próprias abas e recupera a aba selecionada quando você volta a ele. `Ctrl+T` ou **+** na barra de abas abre um novo PowerShell na pasta do projeto. O seletor de agentes continua disponível no cabeçalho; `Ctrl+1` a `Ctrl+4`, com foco no terminal, abrem PowerShell, Codex, Claude Code e Oh My Pi. PowerShell prefere `pwsh` e recorre a `powershell` se necessário.
 - **Preferências** permite selecionar o executável de cada ferramenta ou voltar a usar `PATH`. As preferências ficam em `%LOCALAPPDATA%\Phoenix IDE\projects.json`. Reabrir o Phoenix não relança processos.
-- A lista **Sessões** alterna entre pseudoconsoles independentes. `Ctrl+C` interrompe o programa; arraste para selecionar e use `Ctrl+Shift+C` para copiar. `Ctrl+V` cola. Encerrar uma sessão em execução ou sair do aplicativo pede confirmação.
-- No inspetor à direita, **Arquivos** acompanha a pasta selecionada e permite expandir diretórios e consultar arquivos sem editá-los. Os controles de painel no cabeçalho liberam espaço para o terminal.
+- A barra central reúne terminais e arquivos. Fechar uma aba de terminal em execução pede confirmação; alternar abas ou projetos não encerra o processo. `Ctrl+C` interrompe o programa, `Ctrl+Shift+C` copia a seleção e `Ctrl+V` cola.
+- Em **Arquivos**, clique em um arquivo para abri-lo em uma aba de leitura na área principal. Clicar novamente no mesmo caminho seleciona a aba já aberta. A árvore permanece no inspetor à direita.
 - **Git** mostra a branch e as alterações da worktree. Selecione um arquivo para revisar o diff unificado ou dividido, preparar ou despreparar. O commit inclui somente o índice e não faz push. Hooks e assinatura continuam a cargo do Git.
 - **Worktrees** lista também checkouts criados fora da IDE. Abra um contexto existente ou crie um com branch nova e base, ou com branch local disponível. Remover uma worktree exige confirmação e preserva a branch; a principal, as bloqueadas, as sujas e as com sessão ativa não são removidas.
 

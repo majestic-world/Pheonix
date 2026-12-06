@@ -1,4 +1,4 @@
-use crate::{Phoenix, Session, TOOLS};
+use crate::{Phoenix, TOOLS};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_kit::{assets::IconName, component::tooltip::Tooltip};
@@ -49,12 +49,6 @@ impl Preferences {
         temp.persist(path)?;
         Ok(())
     }
-}
-pub struct Tab {
-    pub id: u64,
-    pub name: String,
-    pub folder: PathBuf,
-    pub session: Session,
 }
 pub fn confirm<T: 'static>(
     title: &str,
@@ -197,86 +191,37 @@ fn wordmark() -> Div {
 }
 
 impl Phoenix {
-    pub fn park(&mut self) {
-        if let Some(session) = self.session.take() {
-            self.tabs.push(Tab {
-                id: self.active,
-                name: std::mem::take(&mut self.label),
-                folder: self.directory.clone(),
-                session,
-            });
-        }
-        self.composing.clear();
-    }
     fn persist(&mut self) {
         if let Err(e) = self.prefs.save() {
             self.notice = format!("Não foi possível salvar as preferências: {e:#}");
         }
     }
-    pub fn choose(&mut self, folder: PathBuf, cx: &mut Context<Self>) {
-        self.park();
-        self.directory = folder;
-        self.active = 0;
-        self.label = "Escolha um terminal".into();
-        self.notice.clear();
-        self.prefs.current = Some(self.directory.clone());
-        self.persist();
-        cx.notify();
-    }
-    fn switch(&mut self, id: u64, cx: &mut Context<Self>) {
-        self.launcher_open = false;
-        let Some(index) = self.tabs.iter().position(|t| t.id == id) else {
-            return;
-        };
-        let tab = self.tabs.swap_remove(index);
-        self.park();
-        self.active = id;
-        self.label = tab.name;
-        self.session = Some(tab.session);
-        self.directory = tab.folder;
-        self.notice.clear();
-        if let Some(s) = &self.session {
-            if let Err(e) = s.resize(self.size) {
-                self.notice = e.to_string();
+    pub fn choose(&mut self, folder: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        if folder != self.directory {
+            let previous = std::mem::replace(&mut self.directory, folder);
+            if !self.tabs.is_empty() {
+                self.parked.insert(
+                    previous,
+                    crate::tabs::ProjectTabs {
+                        items: std::mem::take(&mut self.tabs),
+                        active: self.active,
+                    },
+                );
             }
+            let restored = self.parked.remove(&self.directory).unwrap_or_default();
+            self.tabs = restored.items;
+            self.active = restored.active;
+            self.prefs.current = Some(self.directory.clone());
         }
-        cx.notify();
-    }
-    pub(crate) fn close_active(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.session.as_ref().is_some_and(Session::running) {
-            let id = self.active;
-            confirm(
-                "Fechar a sessão em execução?",
-                &format!("Encerrar {} em {}?", self.label, self.directory.display()),
-                window,
-                cx,
-                move |v, _, cx| {
-                    if v.active == id {
-                        v.drop_active(cx);
-                    }
-                },
-            );
-        } else {
-            self.drop_active(cx);
-        }
-    }
-    fn drop_active(&mut self, cx: &mut Context<Self>) {
-        self.session = None;
-        self.active = 0;
-        self.label = "Escolha um terminal".into();
-        self.composing.clear();
-        cx.notify();
+        self.persist();
+        self.activate_tab(self.active, w, cx);
     }
     pub fn may_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let mut active: Vec<_> = self
-            .tabs
-            .iter()
-            .filter(|t| t.session.running())
-            .map(|t| format!("{} · {}", t.name, t.folder.display()))
+        let active: Vec<_> = self
+            .terminals()
+            .filter(|(_, _, s)| s.running())
+            .map(|(dir, name, _)| format!("{name} · {}", dir.display()))
             .collect();
-        if self.session.as_ref().is_some_and(Session::running) {
-            active.push(format!("{} · {}", self.label, self.directory.display()));
-        }
         if active.is_empty() {
             return true;
         }
@@ -299,14 +244,14 @@ impl Phoenix {
                 let picker = AsyncFileDialog::new()
                     .set_parent(w)
                     .set_title("Adicionar projeto local");
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(w, async move |this, cx| {
                     if let Some(file) = picker.pick_folder().await {
                         let path = file.path().to_path_buf();
-                        let _ = this.update(cx, |v, cx| {
+                        let _ = this.update_in(cx, |v, w, cx| {
                             if !v.prefs.folders.contains(&path) {
                                 v.prefs.folders.push(path.clone());
                             }
-                            v.choose(path, cx);
+                            v.choose(path, w, cx);
                         });
                     }
                 })
@@ -323,7 +268,18 @@ impl Phoenix {
         );
         let current_only =
             (!self.prefs.folders.contains(&self.directory)).then_some(&self.directory);
-        for (i, path) in self.prefs.folders.iter().chain(current_only).enumerate() {
+        let other_open = self
+            .parked
+            .keys()
+            .filter(|path| !self.prefs.folders.contains(path));
+        for (i, path) in self
+            .prefs
+            .folders
+            .iter()
+            .chain(current_only)
+            .chain(other_open)
+            .enumerate()
+        {
             let selected = *path == self.directory;
             let name = folder_name(path);
             let full: SharedString = path.display().to_string().into();
@@ -333,7 +289,7 @@ impl Phoenix {
                     .aria_description(full.clone())
                     .aria_selected(selected)
                     .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
-                    .on_click(cx.listener(move |v, _, _, cx| v.choose(path.clone(), cx)))
+                    .on_click(cx.listener(move |v, _, w, cx| v.choose(path.clone(), w, cx)))
                     .child(if selected {
                         IconName::FolderOpen
                     } else {
@@ -421,73 +377,6 @@ impl Phoenix {
         settings
     }
 
-    fn sessions(&self, cx: &Context<Self>) -> Div {
-        let mut rows = div()
-            .flex()
-            .flex_col()
-            .gap(px(2.))
-            .child(div().px(px(8.)).py(px(6.)).child(section_title("Sessões")));
-        let mut ordered: Vec<_> = self
-            .tabs
-            .iter()
-            .map(|t| (t.id, t.name.as_str(), &t.folder, t.session.running()))
-            .collect();
-        if let Some(s) = &self.session {
-            ordered.push((self.active, &self.label, &self.directory, s.running()));
-        }
-        if ordered.is_empty() {
-            return rows.child(
-                div()
-                    .px(px(8.))
-                    .py(px(4.))
-                    .text_size(px(12.))
-                    .text_color(rgb(MUTED))
-                    .child("Nenhuma sessão aberta"),
-            );
-        }
-        ordered.sort_unstable_by_key(|t| t.0);
-        for (id, name, folder, running) in ordered {
-            let selected = id == self.active;
-            let state = if !running {
-                "Encerrada"
-            } else if selected {
-                "Ativa"
-            } else {
-                "Em execução"
-            };
-            let description: SharedString = format!("{state} · {}", folder.display()).into();
-            rows = rows.child(
-                nav_row(
-                    format!("tab-{id}"),
-                    format!("Sessão {id}: {name}"),
-                    selected,
-                )
-                .aria_description(description.clone())
-                .aria_selected(selected)
-                .tooltip(move |w, cx| Tooltip::new(description.clone()).build(w, cx))
-                .on_click(cx.listener(move |v, _, w, cx| {
-                    w.focus(&v.focus, cx);
-                    v.switch(id, cx);
-                }))
-                .child(IconName::Terminal)
-                .child(
-                    div()
-                        .min_w_0()
-                        .flex_1()
-                        .child(div().truncate().child(format!("{name}  #{id}")))
-                        .child(
-                            div()
-                                .truncate()
-                                .text_size(px(11.))
-                                .text_color(rgb(MUTED))
-                                .child(state),
-                        ),
-                ),
-            );
-        }
-        rows
-    }
-
     pub fn workspace_bar(&self, cx: &Context<Self>) -> Div {
         let settings = nav_row("settings", "Preferências", self.settings)
             .aria_expanded(self.settings)
@@ -561,7 +450,7 @@ impl Phoenix {
                 div()
                     .id("workspace-navigation")
                     .role(Role::Navigation)
-                    .aria_label("Projetos e sessões")
+                    .aria_label("Projetos")
                     .tab_group()
                     .flex_1()
                     .min_h_0()
@@ -570,8 +459,7 @@ impl Phoenix {
                     .border_color(rgb(LINE))
                     .px(px(8.))
                     .py(px(12.))
-                    .child(self.projects(cx))
-                    .child(div().mt(px(18.)).child(self.sessions(cx))),
+                    .child(self.projects(cx)),
             )
             .child(
                 div()

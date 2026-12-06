@@ -53,7 +53,7 @@ impl EntityInputHandler for Phoenix {
         cx: &mut Context<Self>,
     ) {
         self.composing.clear();
-        if let Some(session) = &self.session {
+        if let Some(session) = self.session() {
             session.send(text.as_bytes().to_vec());
         }
         cx.notify();

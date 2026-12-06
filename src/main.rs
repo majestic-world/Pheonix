@@ -7,14 +7,15 @@ mod repository;
 mod review;
 mod session;
 mod surface;
+mod tabs;
 mod workspace;
 mod worktrees;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
 use session::{Session, Size};
-use std::path::PathBuf;
-actions!(terminal, [ForwardTab, BackwardTab]);
+use std::{collections::BTreeMap, path::PathBuf};
+actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab]);
 
 const TOOLS: [(&str, &str); 4] = [
     ("PowerShell", "pwsh"),
@@ -25,14 +26,14 @@ const TOOLS: [(&str, &str); 4] = [
 struct Phoenix {
     focus: FocusHandle,
     directory: PathBuf,
-    session: Option<Session>,
-    label: String,
+    workspace_focus: FocusHandle,
     size: Size,
     composing: String,
     origin: Point<Pixels>,
     advance: f32,
     prefs: workspace::Preferences,
-    tabs: Vec<workspace::Tab>,
+    tabs: Vec<tabs::Tab>,
+    parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
     active: u64,
     next: u64,
     settings: bool,
@@ -67,14 +68,13 @@ impl Phoenix {
         match opened {
             Ok(session) => {
                 self.launcher_open = false;
-                self.park();
+                self.composing.clear();
                 self.next += 1;
-                self.active = self.next;
-                let id = self.active;
+                let id = self.next;
+                self.active = id;
                 let updates = session.updates.clone();
                 let exit = session.exit.clone();
-                self.session = Some(session);
-                self.label = name.into();
+                self.tabs.push(tabs::Tab::terminal(id, name, session));
                 cx.spawn(async move |this, cx| {
                     while updates.recv().await.is_ok() {
                         if this
@@ -111,7 +111,7 @@ impl Phoenix {
             self.launch(i, cx);
             return;
         }
-        let Some(s) = &self.session else {
+        let Some(s) = self.session() else {
             return;
         };
         if k.modifiers.control && k.modifiers.shift && k.key == "c" {
@@ -172,6 +172,30 @@ impl Phoenix {
 impl Render for Phoenix {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.render_workspace(window, cx)
+            .track_focus(&self.workspace_focus)
+            .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
+                let k = &e.keystroke;
+                if v.workspace_focus.is_focused(w)
+                    && (v.active == 0 || v.launcher_open)
+                    && k.modifiers.control
+                    && !k.modifiers.alt
+                    && !k.modifiers.shift
+                    && let Some(index) = ["1", "2", "3", "4"].iter().position(|key| *key == k.key)
+                {
+                    v.launch(index, cx);
+                    if v.session().is_some() && !v.launcher_open {
+                        w.focus(&v.focus, cx);
+                    }
+                    cx.stop_propagation();
+                }
+            }))
+            .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {
+                v.launch(0, cx);
+                if v.session().is_some() && !v.launcher_open {
+                    w.focus(&v.focus, cx);
+                }
+                cx.stop_propagation();
+            }))
     }
 }
 fn main() {
@@ -181,6 +205,7 @@ fn main() {
             gpui_kit::init(cx);
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             cx.bind_keys([
+                KeyBinding::new("ctrl-t", NewPowerShellTab, None),
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
                 KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),
             ]);
@@ -194,7 +219,8 @@ fn main() {
                 window.set_window_title("Phoenix IDE");
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
-                    window.focus(&focus, cx);
+                    let workspace_focus = cx.focus_handle();
+                    window.focus(&workspace_focus, cx);
                     let loaded = workspace::Preferences::load();
                     let notice = loaded
                         .as_ref()
@@ -209,6 +235,7 @@ fn main() {
                     });
                     Phoenix {
                         focus,
+                        workspace_focus,
                         removing: None,
                         directory: prefs
                             .current
@@ -223,12 +250,11 @@ fn main() {
                         show_inspector: None,
                         launcher_open: false,
                         tabs: Vec::new(),
+                        parked: BTreeMap::new(),
                         active: 0,
                         next: 0,
                         settings: false,
                         notice,
-                        session: None,
-                        label: "Choose a terminal".into(),
                         size: Size(80, 24),
                         composing: String::new(),
                         origin: Point::default(),

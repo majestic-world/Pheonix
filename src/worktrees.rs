@@ -311,9 +311,12 @@ impl Review {
         let mut controls = div().flex().gap_2().child(action(
             format!("open-tree-{i}"),
             "Abrir",
-            cx.listener(move |v, _, _, cx| {
+            cx.listener(move |v, _, w, cx| {
                 if !v.busy {
-                    let _ = v.trees.owner.update(cx, |p, cx| p.choose(path.clone(), cx));
+                    let _ = v
+                        .trees
+                        .owner
+                        .update(cx, |p, cx| p.choose(path.clone(), w, cx));
                 }
             }),
         ));
@@ -346,7 +349,7 @@ impl Review {
                         &detail,
                         w,
                         cx,
-                        move |v, _, cx| {
+                        move |v, w, cx| {
                             if p.read(cx).uses_folder(&target.path) {
                                 v.info =
                                     "Encerre as sessões desta worktree antes de removê-la.".into();
@@ -358,15 +361,18 @@ impl Review {
                             let path = target.path.clone();
                             v.busy = true;
                             let task = cx.background_spawn(async move { remove(&root, &target) });
-                            cx.spawn(async move |this, cx| {
+                            cx.spawn_in(w, async move |this, cx| {
                                 let result = task.await;
                                 let ok = result.is_ok();
-                                let _ = owner.update(cx, |p, cx| {
+                                let _ = owner.update_in(cx, |p, w, cx| {
                                     p.removing = None;
                                     if ok && p.directory.starts_with(&path) {
                                         if let Some(orig) = original {
-                                            p.choose(orig, cx);
+                                            p.choose(orig, w, cx);
                                         }
+                                    }
+                                    if ok {
+                                        p.parked.retain(|dir, _| !dir.starts_with(&path));
                                     }
                                 });
                                 let _ = this.update(cx, |v, cx| {
@@ -393,12 +399,7 @@ impl Phoenix {
             p.ancestors()
                 .any(|a| same_file::is_same_file(a, path).unwrap_or(true))
         };
-        self.session
-            .as_ref()
-            .is_some_and(|s| s.exit.lock().unwrap().is_none() && inside(&self.directory))
-            || self
-                .tabs
-                .iter()
-                .any(|t| t.session.exit.lock().unwrap().is_none() && inside(&t.folder))
+        self.terminals()
+            .any(|(dir, _, s)| s.running() && inside(dir))
     }
 }
