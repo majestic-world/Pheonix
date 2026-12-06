@@ -119,6 +119,7 @@ fn workspace_tab(tab: &Tab, selected: bool, scale: f32, cx: &Context<Phoenix>) -
         }
     };
     let tip: SharedString = tip.into();
+    let unsaved = matches!(&tab.content, Content::File { view, .. } if view.read(cx).dirty());
     div()
         .id(("tab", id))
         .h(px(32.))
@@ -159,6 +160,17 @@ fn workspace_tab(tab: &Tab, selected: bool, scale: f32, cx: &Context<Phoenix>) -
                             .text_size(px(11.))
                             .text_color(rgb(FAINT))
                             .child("encerrada"),
+                    )
+                })
+                .when(unsaved, |d| {
+                    d.child(
+                        div()
+                            .id(("unsaved", id))
+                            .aria_label("Alterações não salvas")
+                            .size(px(7.))
+                            .flex_none()
+                            .rounded_full()
+                            .bg(rgb(0xeacb9e)),
                     )
                 })
                 .when(terminal, |d| {

@@ -1,9 +1,9 @@
 use crate::{
     Phoenix, Session,
-    explorer::Document,
+    document::{Document, DocumentChanged},
+    modal::confirm,
     patch_view::PatchView,
     repository::{Change, Snapshot},
-    modal::confirm,
 };
 use gpui::{prelude::*, *};
 use std::path::{Path, PathBuf};
@@ -147,7 +147,10 @@ impl Phoenix {
             t.id
         } else {
             self.next += 1;
-            let view = cx.new(|cx| Document::new(self.directory.clone(), path.clone(), cx));
+            let view = cx.new(|cx| Document::new(self.directory.clone(), path.clone(), w, cx));
+            // Redraw the tab strip when the document gains or loses unsaved changes.
+            cx.subscribe(&view, |_, _, _: &DocumentChanged, cx| cx.notify())
+                .detach();
             self.tabs.push(Tab {
                 id: self.next,
                 content: Content::File {
@@ -215,7 +218,68 @@ impl Phoenix {
                 cx,
                 move |v, w, cx| v.remove_tab(id, w, cx),
             );
+        } else if let Content::File { title, view, .. } = &tab.content
+            && view.read(cx).dirty()
+        {
+            confirm(
+                "Descartar alterações?",
+                &format!("{title} tem alterações que não foram salvas."),
+                "Descartar",
+                true,
+                w,
+                cx,
+                move |v, w, cx| v.remove_tab(id, w, cx),
+            );
         } else {
+            self.remove_tab(id, w, cx);
+        }
+    }
+    /// Unsaved documents in every project, for the exit confirmation.
+    pub(crate) fn unsaved_documents(&self, cx: &App) -> Vec<PathBuf> {
+        self.tabs
+            .iter()
+            .chain(self.parked.values().flat_map(|group| &group.items))
+            .filter_map(|tab| match &tab.content {
+                Content::File { path, view, .. } if view.read(cx).dirty() => Some(path.clone()),
+                _ => None,
+            })
+            .collect()
+    }
+    /// Follow a rename in the explorer: open documents at or below `from` move to `to`.
+    pub(crate) fn documents_moved(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
+        for tab in self
+            .tabs
+            .iter_mut()
+            .chain(self.parked.values_mut().flat_map(|group| &mut group.items))
+        {
+            if let Content::File { path, title, view } = &mut tab.content
+                && let Ok(rest) = path.strip_prefix(from)
+            {
+                *path = if rest.as_os_str().is_empty() {
+                    to.to_owned()
+                } else {
+                    to.join(rest)
+                };
+                *title = path
+                    .file_name()
+                    .unwrap_or(path.as_os_str())
+                    .to_string_lossy()
+                    .into_owned()
+                    .into();
+                let moved = path.clone();
+                view.update(cx, |document, cx| document.moved(moved, cx));
+            }
+        }
+        cx.notify();
+    }
+    /// Close the tabs of documents at or below a path the explorer moved to the Recycle Bin.
+    pub(crate) fn documents_removed(&mut self, removed: &Path, w: &mut Window, cx: &mut Context<Self>) {
+        let inside = |tab: &Tab| matches!(&tab.content, Content::File { path, .. } if path.starts_with(removed));
+        for group in self.parked.values_mut() {
+            group.items.retain(|tab| !inside(tab));
+        }
+        let closing: Vec<u64> = self.tabs.iter().filter(|t| inside(t)).map(|t| t.id).collect();
+        for id in closing {
             self.remove_tab(id, w, cx);
         }
     }

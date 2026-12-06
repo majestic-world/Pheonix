@@ -1,7 +1,9 @@
 #![windows_subsystem = "windows"]
 mod changes;
+mod document;
 mod chrome;
 mod explorer;
+mod files;
 mod input;
 mod patch_view;
 mod modal;
@@ -245,6 +247,7 @@ fn main() {
             });
             cx.bind_keys([
                 KeyBinding::new("ctrl-t", NewPowerShellTab, None),
+                KeyBinding::new("ctrl-s", document::SaveDocument, Some("PhoenixDocument")),
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
                 KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),
             ]);

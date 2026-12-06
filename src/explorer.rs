@@ -1,97 +1,26 @@
+//! The project file tree in the inspector: browse, filter, and manage files through the
+//! context menu (new file or folder, rename, Recycle Bin, reveal in File Explorer, copy path).
+use crate::{
+    files::{self, Kind, guard_folders, invalid_name, kind, reason},
+    modal::confirm,
+    theme::{ACCENT, FAINT, FOCUS, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT},
+};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Rope, Sizable,
+    Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
-    highlighter::{HighlightTheme, Language, SyntaxHighlighter},
     input::{Input, InputEvent, InputState},
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
 };
-#[cfg(windows)]
-use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
 use std::{
     collections::{HashMap, HashSet},
-    fmt::Write as _,
-    fs::{self, Metadata, OpenOptions},
-    io::{self, Read},
+    fs, io,
     ops::Range,
-    path::{Component, Path, PathBuf},
+    path::{Path, PathBuf},
     sync::Arc,
 };
 
-use crate::theme::{ACCENT, FAINT, FOCUS, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT};
-const DOCUMENT_BYTES: usize = 16 * 1024;
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Kind {
-    Folder,
-    File,
-    Link,
-    Other,
-    Unavailable,
-}
-
-fn kind(meta: &Metadata) -> Kind {
-    #[cfg(windows)]
-    if meta.file_attributes() & 0x400 != 0 {
-        // FILE_ATTRIBUTE_REPARSE_POINT, including junctions
-        return Kind::Link;
-    }
-    if meta.file_type().is_symlink() {
-        Kind::Link
-    } else if meta.is_dir() {
-        Kind::Folder
-    } else if meta.is_file() {
-        Kind::File
-    } else {
-        Kind::Other
-    }
-}
-
-// Keep each Windows directory pinned against replacement until the caller finishes its I/O.
-fn guard_folders(root: &Path, path: &Path) -> io::Result<Vec<fs::File>> {
-    let relative = path
-        .strip_prefix(root)
-        .map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut folder = root.to_owned();
-    let mut guards = Vec::new();
-    let mut guard = |path: &Path| -> io::Result<()> {
-        #[cfg(windows)]
-        let handle = OpenOptions::new()
-            .read(true)
-            .share_mode(1) // FILE_SHARE_READ; no writes or renames during traversal
-            .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-            .open(path)?;
-        #[cfg(not(windows))]
-        let handle = {
-            if kind(&fs::symlink_metadata(path)?) != Kind::Folder {
-                return Err(io::ErrorKind::NotADirectory.into());
-            }
-            fs::File::open(path)?
-        };
-        if kind(&handle.metadata()?) != Kind::Folder {
-            return Err(io::ErrorKind::NotADirectory.into());
-        }
-        guards.push(handle);
-        Ok(())
-    };
-    guard(&folder)?;
-    for component in relative.components() {
-        let Component::Normal(name) = component else {
-            return Err(io::ErrorKind::InvalidInput.into());
-        };
-        folder.push(name);
-        guard(&folder)?;
-    }
-    Ok(guards)
-}
-
-fn reason(error: io::Error) -> &'static str {
-    match error.kind() {
-        io::ErrorKind::PermissionDenied => "Acesso negado.",
-        io::ErrorKind::NotFound => "Item não encontrado. Atualize a árvore.",
-        io::ErrorKind::NotADirectory => "Pasta indisponível. Links não são seguidos.",
-        _ => "Falha de leitura. Verifique o acesso e atualize a árvore.",
-    }
-}
+const WARNING: u32 = 0xeacb9e;
 
 struct Entry {
     path: PathBuf,
@@ -129,109 +58,6 @@ fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Arc<Entry>>> {
     Ok(entries)
 }
 
-enum DocumentBody {
-    Notice(&'static str),
-    Text {
-        text: SharedString,
-        numbers: SharedString,
-        highlights: Vec<(Range<usize>, HighlightStyle)>,
-        truncated: bool,
-    },
-}
-
-fn document_highlights(
-    path: &Path,
-    text: &str,
-    theme: &HighlightTheme,
-) -> Vec<(Range<usize>, HighlightStyle)> {
-    let Some((_, extension)) = path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .and_then(|name| name.rsplit_once('.'))
-    else {
-        return Vec::new();
-    };
-    // Diff recognizes these file extensions in addition to the registry's language aliases.
-    let language = Language::from_str(match extension.to_ascii_lowercase().as_str() {
-        "jsx" | "mjs" | "cjs" => "javascript",
-        "mts" | "cts" => "typescript",
-        "htm" => "html",
-        "pyi" => "python",
-        other => other,
-    });
-    if language == Language::Plain {
-        return Vec::new();
-    }
-    let mut highlighter = SyntaxHighlighter::new(language.name());
-    highlighter.update(None, &Rope::from_str(text), None);
-    let mut highlights = highlighter.styles(&(0..text.len()), theme);
-    highlights.retain(|(_, style)| *style != HighlightStyle::default());
-    highlights
-}
-
-fn read_document(root: &Path, path: &Path, theme: &HighlightTheme) -> io::Result<DocumentBody> {
-    let _guards = guard_folders(root, path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    let unsupported = |kind| {
-        DocumentBody::Notice(if kind == Kind::Link {
-            "Links e junções não são seguidos."
-        } else {
-            "Este tipo de arquivo não pode ser exibido."
-        })
-    };
-    let file_kind = kind(&fs::symlink_metadata(path)?);
-    if file_kind != Kind::File {
-        return Ok(unsupported(file_kind));
-    }
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    let file = options.open(path)?;
-    let meta = file.metadata()?;
-    let opened_kind = kind(&meta);
-    if opened_kind != Kind::File {
-        return Ok(unsupported(opened_kind));
-    }
-    let mut bytes = Vec::with_capacity(meta.len().min((DOCUMENT_BYTES + 1) as u64) as usize);
-    file.take((DOCUMENT_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
-    let truncated = bytes.len() > DOCUMENT_BYTES;
-    bytes.truncate(DOCUMENT_BYTES);
-    let binary =
-        || DocumentBody::Notice("Não é possível exibir arquivos binários ou texto fora de UTF-8.");
-    match std::str::from_utf8(&bytes) {
-        Ok(_) => {}
-        Err(err) if truncated && err.error_len().is_none() => bytes.truncate(err.valid_up_to()),
-        Err(_) => return Ok(binary()),
-    }
-    let mut text = String::from_utf8(bytes).expect("validated UTF-8 prefix");
-    if text
-        .chars()
-        .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
-    {
-        return Ok(binary());
-    }
-    if text.is_empty() {
-        return Ok(DocumentBody::Notice("Arquivo vazio."));
-    }
-    if text.contains("\r\n") {
-        text = text.replace("\r\n", "\n");
-    }
-    if text.contains('\r') {
-        text = text.replace('\r', "\n");
-    }
-    let mut numbers = String::from("1");
-    for (i, _) in text.match_indices('\n').enumerate() {
-        write!(numbers, "\n{}", i + 2).expect("writing to a String cannot fail");
-    }
-    Ok(DocumentBody::Text {
-        numbers: numbers.into(),
-        highlights: document_highlights(path, &text, theme),
-        text: text.into(),
-        truncated,
-    })
-}
-
 enum Listing {
     Loading,
     Ready(Vec<Arc<Entry>>),
@@ -241,42 +67,65 @@ enum Listing {
 enum Row {
     Entry(usize, Arc<Entry>),
     Note(usize, &'static str),
+    /// The name field of a file or folder being created.
+    Create(usize),
 }
 
-fn collect_rows(
-    folder: &Path,
-    depth: usize,
-    folders: &HashMap<PathBuf, Listing>,
-    expanded: &HashSet<PathBuf>,
-    query: &str,
-    rows: &mut Vec<Row>,
-) {
-    let entries = match folders.get(folder) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EditKind {
+    File,
+    Folder,
+    Rename,
+}
+
+/// A name being typed in the tree: a new item inside `folder`, or a rename of `target`.
+struct Edit {
+    kind: EditKind,
+    folder: PathBuf,
+    target: Option<PathBuf>,
+    input: Entity<InputState>,
+    _events: Subscription,
+}
+
+struct Walk<'a> {
+    folders: &'a HashMap<PathBuf, Listing>,
+    expanded: &'a HashSet<PathBuf>,
+    query: &'a str,
+    /// Where a new item's name field goes.
+    creating: Option<&'a Path>,
+}
+
+fn collect_rows(walk: &Walk, folder: &Path, depth: usize, rows: &mut Vec<Row>) {
+    let creating_here = walk.creating == Some(folder);
+    if creating_here {
+        rows.push(Row::Create(depth));
+    }
+    let entries = match walk.folders.get(folder) {
         Some(Listing::Ready(entries)) => entries,
         other => {
             let message = match other {
                 Some(Listing::Failed(message)) => *message,
                 _ => "Lendo pasta…",
             };
-            if depth == 0 || query.is_empty() {
+            if depth == 0 || walk.query.is_empty() {
                 rows.push(Row::Note(depth, message));
             }
             return;
         }
     };
-    if entries.is_empty() && query.is_empty() {
+    if entries.is_empty() && walk.query.is_empty() && !creating_here {
         rows.push(Row::Note(depth, "Pasta vazia."));
     }
     for entry in entries {
-        let matched = entry.search.contains(query);
-        let open = entry.kind == Kind::Folder && expanded.contains(&entry.path);
+        let matched = entry.search.contains(walk.query);
+        let open = entry.kind == Kind::Folder && walk.expanded.contains(&entry.path);
         if !matched && !open {
             continue;
         }
         let index = rows.len();
         rows.push(Row::Entry(depth, entry.clone()));
         if open {
-            collect_rows(&entry.path, depth + 1, folders, expanded, query, rows);
+            collect_rows(walk, &entry.path, depth + 1, rows);
             // Keep a nonmatching ancestor only when it leads to a matching entry.
             if !matched && rows.len() == index + 1 {
                 rows.pop();
@@ -294,6 +143,8 @@ pub struct Explorer {
     expanded: HashSet<PathBuf>,
     rows: Vec<Row>,
     revision: u64,
+    edit: Option<Edit>,
+    error: Option<SharedString>,
     owner: WeakEntity<crate::Phoenix>,
 }
 
@@ -328,6 +179,8 @@ impl Explorer {
             expanded: HashSet::new(),
             rows: Vec::new(),
             revision: 0,
+            edit: None,
+            error: None,
             owner,
         };
         view.refresh(cx);
@@ -336,14 +189,18 @@ impl Explorer {
 
     fn rebuild(&mut self, cx: &mut Context<Self>) {
         self.rows.clear();
-        collect_rows(
-            &self.root,
-            0,
-            &self.folders,
-            &self.expanded,
-            &self.query,
-            &mut self.rows,
-        );
+        let creating = self
+            .edit
+            .as_ref()
+            .filter(|edit| edit.kind != EditKind::Rename)
+            .map(|edit| edit.folder.as_path());
+        let walk = Walk {
+            folders: &self.folders,
+            expanded: &self.expanded,
+            query: &self.query,
+            creating,
+        };
+        collect_rows(&walk, &self.root, 0, &mut self.rows);
         if self.rows.is_empty() {
             self.rows
                 .push(Row::Note(0, "Nenhum nome nas pastas abertas."));
@@ -407,6 +264,298 @@ impl Explorer {
         });
     }
 
+    /// Start typing a name: a new file or folder in `folder`, or a new name for `target`.
+    fn begin(
+        &mut self,
+        kind: EditKind,
+        folder: PathBuf,
+        target: Option<&Entry>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if folder != self.root && self.expanded.insert(folder.clone()) {
+            self.load(folder.clone(), cx);
+        }
+        let current = target.map(|entry| entry.name.clone());
+        let placeholder = match kind {
+            EditKind::File => "Nome do arquivo",
+            EditKind::Folder => "Nome da pasta",
+            EditKind::Rename => "Novo nome",
+        };
+        let input = cx.new(|cx| {
+            let state = InputState::new(window, cx).placeholder(placeholder);
+            match &current {
+                Some(name) => state.default_value(name.clone()),
+                None => state,
+            }
+        });
+        let _events = cx.subscribe_in(&input, window, |view, input, event, window, cx| {
+            let ours = view.edit.as_ref().is_some_and(|edit| edit.input == *input);
+            match event {
+                InputEvent::PressEnter { .. } if ours => view.commit(window, cx),
+                InputEvent::Blur if ours => view.cancel(cx),
+                _ => {}
+            }
+        });
+        input.update(cx, |state, cx| {
+            state.focus(window, cx);
+            if current.is_some() {
+                state.select_all(window, cx);
+            }
+        });
+        self.error = None;
+        self.edit = Some(Edit {
+            kind,
+            folder,
+            target: target.map(|entry| entry.path.clone()),
+            input,
+            _events,
+        });
+        self.rebuild(cx);
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.edit.take().is_some() {
+            self.error = None;
+            self.rebuild(cx);
+        }
+    }
+
+    fn commit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(edit) = &self.edit else { return };
+        let name = edit.input.read(cx).value().trim().to_owned();
+        if let Some(problem) = invalid_name(&name) {
+            self.error = Some(problem.into());
+            cx.notify();
+            return;
+        }
+        let edit = self.edit.take().expect("checked above");
+        let root = self.root.clone();
+        let kind = edit.kind;
+        let target = edit.target.clone();
+        if target.as_ref().and_then(|t| t.file_name()) == Some(name.as_ref()) {
+            self.rebuild(cx);
+            return;
+        }
+        let task = cx.background_spawn({
+            let (folder, target) = (edit.folder.clone(), target.clone());
+            async move {
+                match (kind, target) {
+                    (EditKind::File, _) => files::create_file(&root, &folder, &name),
+                    (EditKind::Folder, _) => files::create_folder(&root, &folder, &name),
+                    (EditKind::Rename, Some(from)) => files::rename(&root, &from, &name),
+                    (EditKind::Rename, None) => Err(io::ErrorKind::InvalidInput.into()),
+                }
+            }
+        });
+        self.rebuild(cx);
+        cx.spawn_in(window, async move |this, cx| {
+            let result = task.await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                match result {
+                    Ok(path) => {
+                        view.error = None;
+                        let owner = view.owner.clone();
+                        let _ = owner.update(cx, |owner, cx| match (kind, &target) {
+                            (EditKind::File, _) => owner.open_document(path.clone(), window, cx),
+                            (EditKind::Rename, Some(from)) => {
+                                owner.documents_moved(from, &path, cx)
+                            }
+                            _ => {}
+                        });
+                        if kind == EditKind::Rename
+                            && let Some(from) = &target
+                            && view.expanded.remove(from)
+                        {
+                            view.expanded.insert(path);
+                        }
+                    }
+                    Err(error) => view.error = Some(reason(error).into()),
+                }
+                view.refresh(cx);
+            });
+        })
+        .detach();
+    }
+
+    fn delete(&mut self, path: PathBuf, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        confirm(
+            "Mover para a Lixeira?",
+            &format!("{name} será movido para a Lixeira do Windows."),
+            "Mover para a Lixeira",
+            true,
+            window,
+            cx,
+            move |view, window, cx| {
+                let root = view.root.clone();
+                let task = cx.background_spawn({
+                    let path = path.clone();
+                    async move { files::recycle(&root, &path) }
+                });
+                cx.spawn_in(window, async move |this, cx| {
+                    let result = task.await;
+                    let _ = this.update_in(cx, |view, window, cx| {
+                        match result {
+                            Ok(()) => {
+                                view.error = None;
+                                let _ = view.owner.update(cx, |owner, cx| {
+                                    owner.documents_removed(&path, window, cx)
+                                });
+                            }
+                            Err(error) => view.error = Some(error.to_string().into()),
+                        }
+                        view.refresh(cx);
+                    });
+                })
+                .detach();
+            },
+        );
+    }
+
+    fn reveal(&mut self, path: &Path, select: bool, cx: &mut Context<Self>) {
+        if let Err(error) = files::reveal(path, select) {
+            self.error = Some(format!("Não foi possível abrir o Explorador: {error}").into());
+            cx.notify();
+        }
+    }
+
+    fn relative(&self, path: &Path) -> String {
+        path.strip_prefix(&self.root)
+            .unwrap_or(path)
+            .display()
+            .to_string()
+    }
+
+    /// The context menu of an entry, or of the project folder when `entry` is `None`.
+    fn menu(
+        this: WeakEntity<Self>,
+        root: PathBuf,
+        entry: Option<Arc<Entry>>,
+    ) -> impl Fn(PopupMenu, &mut Window, &mut Context<PopupMenu>) -> PopupMenu + 'static {
+        move |menu, _, _| {
+            let item = |label: &'static str,
+                        icon: &'static str,
+                        run: Box<dyn Fn(&mut Explorer, &mut Window, &mut Context<Explorer>)>| {
+                let this = this.clone();
+                PopupMenuItem::new(label)
+                    .icon(Icon::empty().path(icon))
+                    .on_click(move |_, window, cx| {
+                        let _ = this.update(cx, |view, cx| run(view, window, cx));
+                    })
+            };
+            let (path, folder) = match &entry {
+                Some(entry) if entry.kind == Kind::Folder => (entry.path.clone(), entry.path.clone()),
+                Some(entry) => (
+                    entry.path.clone(),
+                    entry.path.parent().unwrap_or(&root).to_owned(),
+                ),
+                None => (root.clone(), root.clone()),
+            };
+            let mut menu = menu;
+            if let Some(entry) = entry.clone().filter(|e| e.kind == Kind::File) {
+                menu = menu
+                    .item(item(
+                        "Abrir",
+                        "icons/file-pen.svg",
+                        Box::new(move |view, window, cx| view.select(&entry, window, cx)),
+                    ))
+                    .separator();
+            }
+            if entry.as_ref().is_none_or(|e| e.kind == Kind::Folder) {
+                let (file_folder, dir_folder) = (folder.clone(), folder.clone());
+                menu = menu
+                    .item(item(
+                        "Novo arquivo",
+                        "icons/file-plus.svg",
+                        Box::new(move |view, window, cx| {
+                            view.begin(EditKind::File, file_folder.clone(), None, window, cx)
+                        }),
+                    ))
+                    .item(item(
+                        "Nova pasta",
+                        "icons/folder-plus.svg",
+                        Box::new(move |view, window, cx| {
+                            view.begin(EditKind::Folder, dir_folder.clone(), None, window, cx)
+                        }),
+                    ))
+                    .separator();
+            }
+            if let Some(entry) = entry.clone() {
+                let (renamed, deleted) = (entry.clone(), entry.clone());
+                menu = menu
+                    .item(item(
+                        "Renomear",
+                        "icons/pencil.svg",
+                        Box::new(move |view, window, cx| {
+                            let folder = renamed.path.parent().unwrap_or(&view.root).to_owned();
+                            view.begin(EditKind::Rename, folder, Some(&renamed), window, cx)
+                        }),
+                    ))
+                    .item(
+                        item(
+                            "Mover para a Lixeira",
+                            "icons/trash.svg",
+                            Box::new(move |view, window, cx| {
+                                view.delete(deleted.path.clone(), deleted.name.clone(), window, cx)
+                            }),
+                        )
+                        .danger(),
+                    )
+                    .separator();
+            }
+            let select = entry.is_some();
+            let (shown, absolute, relative) = (path.clone(), path.clone(), path);
+            menu.item(item(
+                if select {
+                    "Mostrar no Explorador de Arquivos"
+                } else {
+                    "Abrir no Explorador de Arquivos"
+                },
+                "icons/folder-search.svg",
+                Box::new(move |view, _, cx| view.reveal(&shown, select, cx)),
+            ))
+            .item(item(
+                "Copiar caminho",
+                "icons/copy.svg",
+                Box::new(move |_, _, cx| {
+                    cx.write_to_clipboard(ClipboardItem::new_string(absolute.display().to_string()))
+                }),
+            ))
+            .when(select, |menu| {
+                menu.item(item(
+                    "Copiar caminho relativo",
+                    "icons/copy.svg",
+                    Box::new(move |view, _, cx| {
+                        let text = view.relative(&relative);
+                        cx.write_to_clipboard(ClipboardItem::new_string(text))
+                    }),
+                ))
+            })
+        }
+    }
+
+    fn name_field(&self, depth: usize, icon: IconName) -> Option<Div> {
+        let edit = self.edit.as_ref()?;
+        Some(
+            div()
+                .h(px(30.))
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(5.))
+                .pl(px(18. + depth.min(10) as f32 * 12.))
+                .pr_2()
+                .child(Icon::new(icon).size(px(15.)).text_color(rgb(MUTED)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(Input::new(&edit.input).small()),
+                ),
+        )
+    }
+
     fn row(&self, index: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
         let line = div()
             .h(px(30.))
@@ -425,6 +574,15 @@ impl Explorer {
                     .child(*note)
                     .into_any_element();
             }
+            Row::Create(depth) => {
+                let icon = match self.edit.as_ref().map(|edit| edit.kind) {
+                    Some(EditKind::Folder) => IconName::FolderClosed,
+                    _ => IconName::File,
+                };
+                return self
+                    .name_field(*depth, icon)
+                    .map_or_else(|| line.into_any_element(), IntoElement::into_any_element);
+            }
             Row::Entry(depth, entry) => (*depth, entry),
         };
         let open = entry.kind == Kind::Folder && self.expanded.contains(&entry.path);
@@ -435,6 +593,13 @@ impl Explorer {
             Kind::Unavailable | Kind::Other => IconName::Ban,
             Kind::File => IconName::File,
         };
+        let renaming = self
+            .edit
+            .as_ref()
+            .is_some_and(|edit| edit.target.as_ref() == Some(&entry.path));
+        if renaming && let Some(field) = self.name_field(depth, icon.clone()) {
+            return field.into_any_element();
+        }
         let target = entry.clone();
         line.id(("explorer-row", index))
             .role(Role::Button)
@@ -474,6 +639,11 @@ impl Explorer {
             )
             .child(div().min_w_0().truncate().child(entry.name.clone()))
             .on_click(cx.listener(move |view, _, window, cx| view.select(&target, window, cx)))
+            .context_menu(Self::menu(
+                cx.weak_entity(),
+                self.root.clone(),
+                Some(entry.clone()),
+            ))
             .into_any_element()
     }
 }
@@ -499,6 +669,26 @@ impl Render for Explorer {
                     .truncate()
                     .font_weight(FontWeight::SEMIBOLD)
                     .child(self.root_name.clone()),
+            )
+            .child(
+                Button::new("explorer-new-file")
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path("icons/file-plus.svg"))
+                    .tooltip("Novo arquivo")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.begin(EditKind::File, view.root.clone(), None, window, cx)
+                    })),
+            )
+            .child(
+                Button::new("explorer-new-folder")
+                    .ghost()
+                    .small()
+                    .icon(Icon::empty().path("icons/folder-plus.svg"))
+                    .tooltip("Nova pasta")
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.begin(EditKind::Folder, view.root.clone(), None, window, cx)
+                    })),
             )
             .child(
                 Button::new("explorer-refresh")
@@ -531,6 +721,12 @@ impl Render for Explorer {
             .font_family(UI_FONT)
             .text_size(px(14.))
             .text_color(rgb(TEXT))
+            .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
+                if event.keystroke.key == "escape" && view.edit.is_some() {
+                    view.cancel(cx);
+                    cx.stop_propagation();
+                }
+            }))
             .child(header)
             .child(
                 div().flex_none().px(px(10.)).pb(px(10.)).child(
@@ -540,170 +736,31 @@ impl Render for Explorer {
                         .prefix(Icon::new(IconName::Search).size(px(13.))),
                 ),
             )
+            .when_some(self.error.clone(), |d, error| {
+                d.child(
+                    div()
+                        .id("explorer-error")
+                        .role(Role::Status)
+                        .aria_label(error.clone())
+                        .flex_none()
+                        .px(px(14.))
+                        .pb(px(8.))
+                        .text_size(px(12.))
+                        .text_color(rgb(WARNING))
+                        .child(error),
+                )
+            })
             .child(
                 div()
+                    .id("explorer-area")
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .child(list),
+                    .child(list)
+                    .context_menu(Self::menu(cx.weak_entity(), self.root.clone(), None)),
             )
-    }
-}
-
-pub struct Document {
-    path: SharedString,
-    body: DocumentBody,
-    scroll: ScrollHandle,
-}
-
-impl Document {
-    pub fn new(root: PathBuf, path: PathBuf, cx: &mut Context<Self>) -> Self {
-        let display_path = path
-            .strip_prefix(&root)
-            .unwrap_or(&path)
-            .display()
-            .to_string();
-        let theme = cx.theme().highlight_theme.clone();
-        let task = cx.background_spawn(async move {
-            read_document(&root, &path, &theme)
-                .unwrap_or_else(|error| DocumentBody::Notice(reason(error)))
-        });
-        cx.spawn(async move |this, cx| {
-            let body = task.await;
-            let _ = this.update(cx, |document, cx| {
-                document.body = body;
-                cx.notify();
-            });
-        })
-        .detach();
-        Self {
-            path: display_path.into(),
-            body: DocumentBody::Notice("Lendo arquivo…"),
-            scroll: ScrollHandle::new(),
-        }
-    }
-}
-
-impl Render for Document {
-    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-        let mode = match &self.body {
-            DocumentBody::Text {
-                truncated: true, ..
-            } => "Somente leitura · primeiros 16 KiB",
-            _ => "Somente leitura",
-        };
-        let header = div()
-            .flex_none()
-            .flex()
-            .items_center()
-            .gap_2()
-            .h(px(36.))
-            .px_3()
-            .border_b_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
-            .text_size(px(12.))
-            .text_color(rgb(MUTED))
-            .child(Icon::new(IconName::File).size(px(14.)))
-            .child(div().flex_1().min_w_0().truncate().child(self.path.clone()))
-            .child(div().flex_none().child(mode));
-        let content = match &self.body {
-            DocumentBody::Notice(note) => div()
-                .p_3()
-                .text_size(px(13.))
-                .text_color(rgb(MUTED))
-                .child(*note)
-                .into_any_element(),
-            DocumentBody::Text {
-                text,
-                numbers,
-                highlights,
-                ..
-            } => div()
-                .id("document-content")
-                .track_scroll(&self.scroll)
-                .overflow_scroll()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .flex()
-                .items_start()
-                .py_2()
-                .font_family("Consolas")
-                .text_size(px(14.))
-                .line_height(px(21.))
-                .whitespace_nowrap()
-                .child(
-                    div()
-                        .flex_none()
-                        .min_w(px(44.))
-                        .px_2()
-                        .border_r_1()
-                        .border_color(rgb(LINE))
-                        .text_color(rgb(FAINT))
-                        .text_right()
-                        .child(numbers.clone()),
-                )
-                .child(div().flex_none().px_3().child(if highlights.is_empty() {
-                    text.clone().into_any_element()
-                } else {
-                    StyledText::new(text.clone())
-                        .with_highlights(highlights.iter().cloned())
-                        .into_any_element()
-                }))
-                .into_any_element(),
-        };
-        div()
-            .id("document-view")
-            .role(Role::Group)
-            .aria_label("Visualizador de documento")
-            .size_full()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .overflow_hidden()
-            .font_family(UI_FONT)
-            .bg(rgb(PANEL))
-            .text_color(rgb(TEXT))
-            .child(header)
-            .child(content)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{DOCUMENT_BYTES, DocumentBody, HighlightTheme, fs, read_document};
-
-    #[test]
-    fn highlights_use_displayed_utf8_offsets_in_a_truncated_document() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("example.JSON");
-        let mut bytes = "{\r\n  \"ação\": 42\r\n}\r\n".as_bytes().to_vec();
-        bytes.resize(DOCUMENT_BYTES - 1, b' ');
-        bytes.extend_from_slice("é".as_bytes());
-        fs::write(&path, bytes).unwrap();
-
-        let theme = HighlightTheme::default_dark();
-        let DocumentBody::Text {
-            text,
-            numbers,
-            highlights,
-            truncated,
-        } = read_document(dir.path(), &path, &theme).unwrap()
-        else {
-            panic!("a truncated UTF-8 character must not hide the valid prefix");
-        };
-        assert!(truncated);
-        assert_eq!(numbers.as_str(), "1\n2\n3\n4");
-        assert_eq!(text.trim_end(), "{\n  \"ação\": 42\n}");
-        let start = text.find("42").unwrap();
-        let number = theme.style("number").unwrap();
-        assert!(highlights.iter().any(|(range, style)| {
-            range.contains(&start) && range.contains(&(start + 1)) && *style == number
-        }));
     }
 }

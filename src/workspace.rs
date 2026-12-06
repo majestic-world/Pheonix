@@ -241,13 +241,26 @@ impl Phoenix {
             .filter(|(_, _, s)| s.running())
             .map(|(dir, name, _)| format!("{name} · {}", dir.display()))
             .collect();
-        if active.is_empty() {
+        let unsaved = self.unsaved_documents(cx);
+        if active.is_empty() && unsaved.is_empty() {
             return true;
+        }
+        let mut detail = Vec::new();
+        if !active.is_empty() {
+            detail.push(format!("Estas sessões serão encerradas:\n{}", active.join("\n")));
+        }
+        if !unsaved.is_empty() {
+            let names: Vec<_> = unsaved.iter().map(|p| p.display().to_string()).collect();
+            detail.push(format!("Estas alterações serão perdidas:\n{}", names.join("\n")));
         }
         confirm(
             "Sair do Phoenix?",
-            &format!("Estas sessões serão encerradas:\n{}", active.join("\n")),
-            "Sair e encerrar",
+            &detail.join("\n\n"),
+            if active.is_empty() {
+                "Sair sem salvar"
+            } else {
+                "Sair e encerrar"
+            },
             true,
             window,
             cx,
