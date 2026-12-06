@@ -1,0 +1,2 @@
+// GPUI loads resource 1 as the window and taskbar icon; Explorer shows it for the exe.
+1 ICON "phoenix.ico"
