@@ -534,9 +534,9 @@ impl Review {
             return self.commit_with(true, w, cx);
         }
         confirm(
-            "Corrigir um commit já enviado?",
-            "O último commit já está no remoto. Corrigi-lo reescreve o histórico, e o próximo envio precisará de push forçado.",
-            "Corrigir mesmo assim",
+            "Commit amend em um commit já enviado?",
+            "O último commit já está no remoto. O commit amend reescreve o histórico, e o próximo envio precisará de push forçado.",
+            "Commit amend",
             true,
             w,
             cx,
@@ -555,7 +555,7 @@ impl Review {
                 return;
             }
             if repo.files.is_empty() && message.trim().is_empty() {
-                self.info = "Escreva a nova mensagem ou altere arquivos para corrigir o último commit.".into();
+                self.info = "Escreva a nova mensagem ou altere arquivos para fazer o commit amend.".into();
                 cx.notify();
                 return;
             }
@@ -606,7 +606,7 @@ impl Review {
                     Ok(()) => {
                         // A failed commit keeps its message for another try.
                         v.message.update(cx, |input, cx| input.set_value("", w, cx));
-                        if amend { "Último commit corrigido." } else { "Commit criado." }.into()
+                        if amend { "Commit amend feito." } else { "Commit criado." }.into()
                     }
                     Err(e) => format!("Falha na operação do Git: {e}"),
                 };
@@ -1276,7 +1276,7 @@ impl Review {
                             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
                                 let this = this.clone();
                                 menu.item(
-                                    menu_entry("Corrigir último commit", "icons/pencil.svg", Entry::Normal)
+                                    menu_entry("Commit amend", "icons/pencil.svg", Entry::Normal)
                                         .on_click(move |_, w, cx| {
                                             let _ = this.update(cx, |v, cx| v.amend(w, cx));
                                         }),
@@ -1395,7 +1395,7 @@ impl Review {
                 .separator()
                 .item({
                     let this = this.clone();
-                    menu_entry("Corrigir último commit", "icons/pencil.svg", Entry::Normal)
+                    menu_entry("Commit amend", "icons/pencil.svg", Entry::Normal)
                         .on_click(move |_, w, cx| {
                             let _ = this.update(cx, |v, cx| v.amend(w, cx));
                         })
