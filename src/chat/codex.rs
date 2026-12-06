@@ -1,0 +1,758 @@
+use super::{Action, Agent, Choice, Event, Kind, Setting, Wire, usage};
+use serde_json::{Value, json};
+use std::collections::HashMap;
+use std::path::Path;
+
+mod requests;
+use requests::Prompt;
+#[cfg(test)]
+mod tests;
+
+pub(super) struct Driver {
+    cwd: String,
+    seq: u64,
+    pending: HashMap<u64, &'static str>,
+    thread: String,
+    turn: Option<String>,
+    starting: bool,
+    cancel: bool,
+    models: Vec<Value>,
+    modes: Vec<Value>,
+    model: String,
+    effort: String,
+    summary: String,
+    tier: String,
+    output_schema: Option<Value>,
+    mode: String,
+    approval: String,
+    sandbox: String,
+    defaults: Value,
+    restore_sandbox: bool,
+    changes: HashMap<String, String>,
+    prompts: HashMap<String, Prompt>,
+}
+
+fn s<'a>(v: &'a Value, field: &str) -> &'a str {
+    v[field].as_str().unwrap_or_default()
+}
+fn rows(v: &Value) -> &[Value] {
+    v.as_array().map(Vec::as_slice).unwrap_or_default()
+}
+fn choice(id: &str, label: &str) -> Choice {
+    Choice {
+        id: id.into(),
+        label: label.into(),
+    }
+}
+fn setting(key: &str, label: &str, value: &str, choices: Vec<Choice>) -> Setting {
+    Setting {
+        key: key.into(),
+        label: label.into(),
+        value: value.into(),
+        choices,
+    }
+}
+fn text(io: &mut Wire, kind: Kind, key: String, text: String, append: bool) {
+    if !text.is_empty() {
+        io.emit(Event::Text {
+            kind,
+            key,
+            text,
+            append,
+        });
+    }
+}
+
+impl Driver {
+    pub(super) fn new(_: Agent, cwd: &Path) -> Self {
+        Self {
+            cwd: cwd.to_string_lossy().into_owned(),
+            seq: 0,
+            pending: HashMap::new(),
+            thread: String::new(),
+            turn: None,
+            starting: false,
+            cancel: false,
+            models: vec![],
+            modes: vec![],
+            model: String::new(),
+            effort: String::new(),
+            summary: String::new(),
+            tier: String::new(),
+            output_schema: None,
+            mode: String::new(),
+            approval: String::new(),
+            sandbox: String::new(),
+            defaults: Value::Null,
+            restore_sandbox: false,
+            changes: HashMap::new(),
+            prompts: HashMap::new(),
+        }
+    }
+    fn rpc(&mut self, method: &'static str, params: Value, io: &mut Wire) {
+        self.seq += 1;
+        self.pending.insert(self.seq, method);
+        io.send(json!({"method":method,"params":params,"id":self.seq}));
+    }
+    fn settings(&self) -> Vec<Setting> {
+        let selected = self.models.iter().find(|m| s(m, "model") == self.model);
+        let mut models: Vec<_> = self
+            .models
+            .iter()
+            .map(|m| choice(s(m, "model"), s(m, "displayName")))
+            .collect();
+        if selected.is_none() && !self.model.is_empty() {
+            models.push(choice(&self.model, &self.model));
+        }
+        let efforts = selected
+            .into_iter()
+            .flat_map(|m| rows(&m["supportedReasoningEfforts"]))
+            .map(|r| {
+                let e = s(r, "reasoningEffort");
+                choice(
+                    e,
+                    match e {
+                        "none" => "Nenhum",
+                        "minimal" => "Mínimo",
+                        "low" => "Baixo",
+                        "medium" => "Médio",
+                        "high" => "Alto",
+                        "xhigh" => "Muito alto",
+                        other => other,
+                    },
+                )
+            })
+            .collect::<Vec<_>>();
+        let mut opts = vec![setting("model", "Modelo", &self.model, models)];
+        if !efforts.is_empty() {
+            opts.push(setting(
+                "effort",
+                "Esforço de raciocínio",
+                &self.effort,
+                efforts,
+            ));
+        }
+        let mut summaries = vec![
+            choice("auto", "Automático"),
+            choice("concise", "Conciso"),
+            choice("detailed", "Detalhado"),
+            choice("none", "Nenhum"),
+        ];
+        if self.summary.is_empty() {
+            summaries.insert(0, choice("", "Conforme a configuração"));
+        }
+        opts.push(setting(
+            "summary",
+            "Resumo do raciocínio",
+            &self.summary,
+            summaries,
+        ));
+        if let Some(model) = selected {
+            let mut tiers = vec![choice("", "Conforme a configuração")];
+            for t in rows(&model["serviceTiers"]) {
+                if !s(t, "id").is_empty() {
+                    tiers.push(choice(s(t, "id"), s(t, "name")));
+                }
+            }
+            for id in rows(&model["additionalSpeedTiers"])
+                .iter()
+                .filter_map(Value::as_str)
+            {
+                if !tiers.iter().any(|t| t.id == id) {
+                    tiers.push(choice(id, id));
+                }
+            }
+            if tiers.len() > 1 {
+                if !tiers.iter().any(|c| c.id == "default") {
+                    tiers.push(choice("default", "Velocidade padrão"));
+                }
+                opts.push(setting("tier", "Nível de serviço", &self.tier, tiers));
+            }
+        }
+        if !self.modes.is_empty() {
+            opts.push(setting(
+                "mode",
+                "Colaboração",
+                &self.mode,
+                self.modes
+                    .iter()
+                    .map(|m| {
+                        choice(
+                            s(m, "mode"),
+                            match s(m, "mode") {
+                                "default" => "Padrão",
+                                "plan" => "Planejamento",
+                                _ => s(m, "name"),
+                            },
+                        )
+                    })
+                    .collect(),
+            ));
+        }
+        opts.push(setting(
+            "schema",
+            "Esquema JSON da resposta (opcional)",
+            &self
+                .output_schema
+                .as_ref()
+                .map(Value::to_string)
+                .unwrap_or_default(),
+            vec![],
+        ));
+        opts.push(setting(
+            "approval",
+            "Política de aprovação",
+            &self.approval,
+            vec![
+                choice("", "Conforme a configuração"),
+                choice("untrusted", "Perguntar sobre comandos não confiáveis"),
+                choice("on-request", "Quando solicitado"),
+            ],
+        ));
+        opts.push(setting(
+            "sandbox",
+            "Isolamento",
+            &self.sandbox,
+            vec![
+                choice("", "Conforme a configuração"),
+                choice("readOnly", "Somente leitura"),
+                choice("workspaceWrite", "Gravação na área de trabalho"),
+            ],
+        ));
+        opts
+    }
+    fn interrupt(&mut self, io: &mut Wire) {
+        if let Some(id) = self.turn.as_ref() {
+            self.rpc(
+                "turn/interrupt",
+                json!({"threadId":self.thread,"turnId":id}),
+                io,
+            );
+            self.cancel = false;
+        }
+    }
+}
+
+impl super::Protocol for Driver {
+    fn args(&self) -> Vec<String> {
+        vec!["app-server".into()]
+    }
+    fn start(&mut self, io: &mut Wire) {
+        self.rpc("initialize", json!({"clientInfo":{"name":"phoenix_ide","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true,"requiredHumanApproval":true,"requestAttestation":false}}), io);
+    }
+    fn action(&mut self, a: Action, io: &mut Wire) {
+        match a {
+            Action::Send(input)
+                if !self.thread.is_empty() && !self.starting && self.turn.is_none() =>
+            {
+                let mut p = json!({"threadId":self.thread,"input":[{"type":"text","text":input,"text_elements":[]}],"approvalsReviewer":"user"});
+                if !self.model.is_empty() {
+                    p["model"] = json!(self.model);
+                }
+                if !self.effort.is_empty() {
+                    p["effort"] = json!(self.effort);
+                }
+                if !self.summary.is_empty() {
+                    p["summary"] = json!(self.summary);
+                }
+                if !self.tier.is_empty() {
+                    p["serviceTierForTurn"] = json!(self.tier);
+                }
+                if let Some(schema) = &self.output_schema {
+                    p["outputSchema"] = schema.clone();
+                }
+                if !self.mode.is_empty() {
+                    p["collaborationMode"] = json!({"mode":self.mode,"settings":{"model":self.model,"reasoning_effort":p["effort"],"developer_instructions":null}});
+                }
+                if !self.approval.is_empty() {
+                    p["approvalPolicy"] = json!(self.approval);
+                } else if !self.defaults["approval"].is_null() {
+                    p["approvalPolicy"] = self.defaults["approval"].clone();
+                }
+                if self.sandbox.is_empty() && self.restore_sandbox {
+                    if !self.defaults["profile"].is_null() {
+                        p["permissions"] = self.defaults["profile"].clone();
+                    } else if !self.defaults["sandbox"].is_null() {
+                        p["sandboxPolicy"] = self.defaults["sandbox"].clone();
+                    }
+                }
+                if self.sandbox == "readOnly" {
+                    p["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
+                }
+                if self.sandbox == "workspaceWrite" {
+                    p["sandboxPolicy"] = json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
+                }
+                self.rpc("turn/start", p, io);
+                self.starting = true;
+                io.emit(Event::Busy(true));
+            }
+            Action::Send(_) => {
+                text(
+                    io,
+                    Kind::Error,
+                    "send-error".into(),
+                    "O Codex não está pronto para uma nova mensagem.".into(),
+                    false,
+                );
+                io.emit(Event::Busy(self.starting || self.turn.is_some()));
+            }
+            Action::Cancel => {
+                self.cancel = self.starting;
+                self.interrupt(io);
+            }
+            Action::Reply { id, choice } => self.reply(&id, &choice, io),
+            Action::Set { key, value } => {
+                if !self.settings().iter().any(|s| {
+                    s.key == key
+                        && (s.choices.is_empty() || s.choices.iter().any(|c| c.id == value))
+                }) {
+                    return;
+                }
+                match key.as_str() {
+                    "model" => {
+                        self.model = value;
+                        self.tier.clear();
+                        self.effort = self
+                            .models
+                            .iter()
+                            .find(|m| s(m, "model") == self.model)
+                            .map(|m| s(m, "defaultReasoningEffort"))
+                            .unwrap_or_default()
+                            .into();
+                    }
+                    "tier" => self.tier = value,
+                    "summary" => self.summary = value,
+                    "schema" if value.trim().is_empty() => self.output_schema = None,
+                    "schema" => {
+                        match serde_json::from_str::<Value>(&value) {
+                            Ok(schema) if schema.is_object() => self.output_schema = Some(schema),
+                            _ => {
+                                text(io,Kind::Error,"schema-error".into(),"Informe um objeto de esquema JSON válido ou deixe o campo vazio.".into(),false);
+                                return;
+                            }
+                        }
+                    }
+                    "mode" => self.mode = value,
+                    "effort" => self.effort = value,
+                    "approval" => self.approval = value,
+                    "sandbox" => {
+                        self.restore_sandbox = value.is_empty();
+                        self.sandbox = value;
+                    }
+                    _ => return,
+                }
+                io.emit(Event::Options(self.settings()));
+            }
+        }
+    }
+    fn frame(&mut self, v: Value, io: &mut Wire) {
+        if let Some(method) = v["method"].as_str() {
+            let p = &v["params"];
+            if !v["id"].is_null() {
+                self.request(method, &v["id"], p, io);
+            } else if p["threadId"].as_str().is_none_or(|id| id == self.thread) {
+                self.notice(method, p, io);
+            }
+            return;
+        }
+        let Some((id, method)) = v["id"]
+            .as_u64()
+            .and_then(|id| self.pending.remove(&id).map(|m| (id, m)))
+        else {
+            return;
+        };
+        if let Some(error) = v.get("error") {
+            let message = format!("{method}: {}", s(error, "message"));
+            if matches!(method, "initialize" | "thread/start") {
+                io.emit(Event::Closed(message));
+            } else {
+                text(io, Kind::Error, format!("rpc-{id}"), message, false);
+            }
+            if method == "turn/start" {
+                self.starting = false;
+                self.cancel = false;
+                io.emit(Event::Busy(false));
+            }
+            return;
+        }
+        let r = &v["result"];
+        match method {
+            "initialize" => {
+                io.send(json!({"method":"initialized"}));
+                self.rpc(
+                    "thread/start",
+                    json!({"cwd":self.cwd,"approvalsReviewer":"user"}),
+                    io,
+                );
+            }
+            "thread/start" => {
+                self.thread = s(&r["thread"], "id").into();
+                if self.thread.is_empty() {
+                    io.emit(Event::Closed(
+                        "O Codex não retornou o identificador da conversa.".into(),
+                    ));
+                    return;
+                }
+                self.model = s(r, "model").into();
+                self.effort = s(r, "reasoningEffort").into();
+                self.defaults = json!({"approval":r["approvalPolicy"],"sandbox":r["sandbox"],"profile":r["activePermissionProfile"]["id"],"provider":r["modelProvider"]});
+                let mut params = json!({});
+                if let Some(provider) = r["modelProvider"].as_str() {
+                    params["modelProvider"] = json!(provider);
+                }
+                self.rpc("model/list", params, io);
+                self.rpc("collaborationMode/list", json!({}), io);
+                io.emit(Event::Options(self.settings()));
+                io.emit(Event::Ready);
+            }
+            "model/list" => {
+                self.models.extend(
+                    rows(&r["data"])
+                        .iter()
+                        .filter(|m| m["hidden"] != true && !s(m, "model").is_empty())
+                        .cloned(),
+                );
+                if self.effort.is_empty() {
+                    if let Some(m) = self.models.iter().find(|m| s(m, "model") == self.model) {
+                        self.effort = s(m, "defaultReasoningEffort").into();
+                    }
+                }
+                io.emit(Event::Options(self.settings()));
+                if let Some(cursor) = r["nextCursor"].as_str() {
+                    self.rpc(
+                        "model/list",
+                        json!({"cursor":cursor,"modelProvider":self.defaults["provider"]}),
+                        io,
+                    );
+                }
+            }
+            "collaborationMode/list" => {
+                self.modes = rows(&r["data"])
+                    .iter()
+                    .filter(|m| m["mode"].is_string())
+                    .cloned()
+                    .collect();
+                if self.modes.iter().any(|m| s(m, "mode") == "default") {
+                    self.mode = "default".into();
+                }
+                io.emit(Event::Options(self.settings()));
+            }
+            "turn/start" if self.starting => {
+                self.starting = false;
+                self.turn = r["turn"]["id"].as_str().map(str::to_owned);
+                if self.turn.is_none() {
+                    text(
+                        io,
+                        Kind::Error,
+                        "turn-error".into(),
+                        "O Codex não retornou o identificador do turno.".into(),
+                        false,
+                    );
+                    io.emit(Event::Busy(false));
+                } else if self.cancel {
+                    self.interrupt(io);
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+impl Driver {
+    fn notice(&mut self, method: &str, p: &Value, io: &mut Wire) {
+        let id = s(p, "itemId");
+        match method {
+            "thread/tokenUsage/updated" => {
+                let tokens = &p["tokenUsage"];
+                let last = &tokens["last"];
+                let mut summary = String::new();
+                for (key, label) in [
+                    ("inputTokens", "entrada"),
+                    ("cachedInputTokens", "entrada em cache"),
+                    ("outputTokens", "saída"),
+                    ("reasoningOutputTokens", "raciocínio"),
+                    ("totalTokens", "total da última chamada"),
+                ] {
+                    usage::metric(&mut summary, label, last[key].as_u64());
+                }
+                usage::metric(
+                    &mut summary,
+                    "total da conversa",
+                    tokens["total"]["totalTokens"].as_u64(),
+                );
+                usage::metric(
+                    &mut summary,
+                    "janela de contexto",
+                    tokens["modelContextWindow"].as_u64(),
+                );
+                if !summary.is_empty() {
+                    text(
+                        io,
+                        Kind::Usage,
+                        format!("{}:tokens", s(p, "turnId")),
+                        summary,
+                        false,
+                    );
+                }
+            }
+            "model/rerouted" => text(
+                io,
+                Kind::Info,
+                format!("{}:model", s(p, "turnId")),
+                format!(
+                    "Modelo redirecionado: {} → {} ({})",
+                    s(p, "fromModel"),
+                    s(p, "toModel"),
+                    s(p, "reason")
+                ),
+                false,
+            ),
+            "warning" | "guardianWarning" => {
+                text(io, Kind::Info, method.into(), s(p, "message").into(), false)
+            }
+            "configWarning" => text(
+                io,
+                Kind::Info,
+                "config-warning".into(),
+                [s(p, "summary"), s(p, "details")]
+                    .into_iter()
+                    .filter(|v| !v.is_empty())
+                    .collect::<Vec<_>>()
+                    .join("\n"),
+                false,
+            ),
+            "turn/started" => {
+                self.turn = p["turn"]["id"].as_str().map(str::to_owned);
+                if self.cancel {
+                    self.interrupt(io);
+                }
+                io.emit(Event::Busy(true));
+            }
+            "turn/completed" => {
+                if let Some(e) = p["turn"]["error"]["message"].as_str() {
+                    text(
+                        io,
+                        Kind::Error,
+                        format!("turn-error-{}", s(&p["turn"], "id")),
+                        e.into(),
+                        false,
+                    );
+                }
+                if self
+                    .turn
+                    .as_deref()
+                    .is_some_and(|turn| turn == s(&p["turn"], "id"))
+                {
+                    self.finish(io);
+                }
+            }
+            "error" => {
+                text(
+                    io,
+                    Kind::Error,
+                    format!("turn-error-{}", s(p, "turnId")),
+                    s(&p["error"], "message").into(),
+                    false,
+                );
+                if p["willRetry"] == false && self.turn.as_deref() == p["turnId"].as_str() {
+                    self.finish(io);
+                }
+            }
+            "serverRequest/resolved" => {
+                let key = p["requestId"].to_string();
+                if self.prompts.remove(&key).is_some() {
+                    io.emit(Event::DismissAsk(key));
+                }
+            }
+            "item/agentMessage/delta" | "item/plan/delta" => {
+                text(io, Kind::Assistant, id.into(), s(p, "delta").into(), true)
+            }
+            "item/reasoning/summaryTextDelta" | "item/reasoning/textDelta" => {
+                let part = if method.contains("summary") {
+                    "summary"
+                } else {
+                    "content"
+                };
+                text(
+                    io,
+                    Kind::Thought,
+                    format!("{id}:{part}"),
+                    s(p, "delta").into(),
+                    true,
+                );
+            }
+            "item/fileChange/outputDelta" | "item/commandExecution/outputDelta" => text(
+                io,
+                Kind::Tool,
+                format!("{id}:output"),
+                s(p, "delta").into(),
+                true,
+            ),
+            "item/mcpToolCall/progress" => text(
+                io,
+                Kind::Tool,
+                format!("{id}:progress"),
+                s(p, "message").into(),
+                false,
+            ),
+            "turn/diff/updated" => text(
+                io,
+                Kind::Tool,
+                format!("{}:diff", s(p, "turnId")),
+                s(p, "diff").into(),
+                false,
+            ),
+            "turn/plan/updated" => {
+                let plan = rows(&p["plan"])
+                    .iter()
+                    .map(|step| format!("{}: {}", s(step, "status"), s(step, "step")))
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                text(
+                    io,
+                    Kind::Info,
+                    format!("{}:plan", s(p, "turnId")),
+                    plan,
+                    false,
+                );
+            }
+            "item/started" | "item/completed" => {
+                let item = &p["item"];
+                if s(item, "type") == "fileChange" {
+                    let key = s(item, "id");
+                    if method == "item/completed" {
+                        self.changes.remove(key);
+                    } else {
+                        let paths = rows(&item["changes"])
+                            .iter()
+                            .map(|c| s(c, "path"))
+                            .collect::<Vec<_>>()
+                            .join("\n");
+                        if !paths.is_empty() {
+                            self.changes.insert(key.into(), paths);
+                        }
+                    }
+                }
+                render_item(item, io);
+            }
+            _ => {}
+        }
+    }
+    fn finish(&mut self, io: &mut Wire) {
+        self.turn = None;
+        self.starting = false;
+        self.cancel = false;
+        self.pending.retain(|_, method| *method != "turn/start");
+        for (id, _) in self.prompts.drain() {
+            io.emit(Event::DismissAsk(id));
+        }
+        self.changes.clear();
+        io.emit(Event::Busy(false));
+    }
+}
+
+fn render_item(item: &Value, io: &mut Wire) {
+    let id = s(item, "id");
+    let ty = s(item, "type");
+    match ty {
+        "agentMessage" | "plan" => text(
+            io,
+            Kind::Assistant,
+            id.into(),
+            s(item, "text").into(),
+            false,
+        ),
+        "reasoning" => {
+            for part in ["summary", "content"] {
+                text(
+                    io,
+                    Kind::Thought,
+                    format!("{id}:{part}"),
+                    rows(&item[part])
+                        .iter()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join("\n"),
+                    false,
+                );
+            }
+        }
+        "commandExecution" => {
+            let code = item["exitCode"]
+                .as_i64()
+                .map(|v| format!(" (código {v})"))
+                .unwrap_or_default();
+            text(
+                io,
+                Kind::Tool,
+                id.into(),
+                format!("{}{}: {}", s(item, "status"), code, s(item, "command")),
+                false,
+            );
+            text(
+                io,
+                Kind::Tool,
+                format!("{id}:output"),
+                s(item, "aggregatedOutput").into(),
+                false,
+            );
+        }
+        "fileChange" => {
+            let changes = rows(&item["changes"])
+                .iter()
+                .map(|c| {
+                    format!(
+                        "{} {}\n{}",
+                        s(&c["kind"], "type"),
+                        s(c, "path"),
+                        s(c, "diff")
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n");
+            text(
+                io,
+                Kind::Tool,
+                id.into(),
+                format!("{}: {changes}", s(item, "status")),
+                false,
+            );
+        }
+        "mcpToolCall" | "dynamicToolCall" | "collabAgentToolCall" => {
+            let mut label = format!(
+                "{} {} · {}",
+                s(item, "server"),
+                s(item, "tool"),
+                s(item, "status")
+            );
+            for key in [
+                "arguments",
+                "result",
+                "error",
+                "contentItems",
+                "agentsStates",
+            ] {
+                if !item[key].is_null() {
+                    label.push('\n');
+                    label.push_str(&item[key].to_string());
+                }
+            }
+            text(io, Kind::Tool, id.into(), label, false);
+        }
+        "webSearch" => text(
+            io,
+            Kind::Tool,
+            id.into(),
+            format!("Pesquisa: {}", s(item, "query")),
+            false,
+        ),
+        "contextCompaction" => text(
+            io,
+            Kind::Info,
+            id.into(),
+            "Compactação do contexto".into(),
+            false,
+        ),
+        _ => {}
+    }
+}

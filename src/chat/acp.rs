@@ -1,0 +1,633 @@
+//! ACP v1 over JSON-RPC/stdio. Both agents own their filesystem and terminal;
+//! never advertise host execution, filesystem access, or non-interactive consent.
+mod content;
+mod options;
+#[cfg(test)]
+mod tests;
+
+use super::{Action, Agent, Choice, Event, Kind, Protocol, Wire, usage};
+use content::{Tool, block, raw};
+use options::{Control, Route};
+use serde_json::{Value, json};
+use std::{
+    collections::{HashMap, VecDeque},
+    fmt::Write,
+    path::{Path, PathBuf},
+};
+
+const VERSION: u64 = 1;
+
+enum Request {
+    Initialize,
+    Open,
+    Prompt,
+    Set {
+        route: Route,
+        key: String,
+        value: String,
+    },
+}
+
+struct Permission {
+    rpc_id: Value,
+    choices: Vec<String>,
+}
+
+pub(super) struct Driver {
+    agent: Agent,
+    cwd: PathBuf,
+    next: u64,
+    pending: HashMap<u64, Request>,
+    session: Option<String>,
+    // Some agents send bootstrap notifications before replying to session/new.
+    opening_updates: Vec<Value>,
+    controls: Vec<Control>,
+    changing: bool,
+    queued: VecDeque<Action>,
+    turn: u64,
+    active: bool,
+    cancelling: bool,
+    chunk_kind: Option<Kind>,
+    chunk_group: u64,
+    tools: HashMap<String, Tool>,
+    permissions: HashMap<String, Permission>,
+}
+
+impl Driver {
+    pub(super) fn new(agent: Agent, cwd: &Path) -> Self {
+        Self {
+            agent,
+            cwd: cwd.into(),
+            next: 0,
+            pending: HashMap::new(),
+            session: None,
+            opening_updates: Vec::new(),
+            controls: Vec::new(),
+            changing: false,
+            queued: VecDeque::new(),
+            turn: 0,
+            active: false,
+            cancelling: false,
+            chunk_kind: None,
+            chunk_group: 0,
+            tools: HashMap::new(),
+            permissions: HashMap::new(),
+        }
+    }
+
+    fn serial(&mut self) -> u64 {
+        self.next += 1;
+        self.next
+    }
+
+    fn request(&mut self, method: &str, params: Value, req: Request, io: &mut Wire) -> u64 {
+        let id = self.serial();
+        self.pending.insert(id, req);
+        io.send(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}));
+        id
+    }
+
+    fn note(&mut self, kind: Kind, text: impl Into<String>, io: &mut Wire) {
+        io.emit(Event::Text {
+            kind,
+            key: format!("acp:note:{}", self.serial()),
+            text: text.into(),
+            append: false,
+        });
+    }
+
+    fn closed(&mut self, reason: String, io: &mut Wire) {
+        self.opening_updates.clear();
+        io.emit(Event::Busy(false));
+        io.emit(Event::Closed(reason));
+    }
+
+    fn publish_options(&self, io: &mut Wire) {
+        io.emit(Event::Options(
+            self.controls.iter().map(|c| c.setting.clone()).collect(),
+        ));
+    }
+
+    fn legacy_value(&mut self, route: Route, value: &str, io: &mut Wire) {
+        if let Some(c) = self.controls.iter_mut().find(|c| c.route == route)
+            && c.setting.value != value
+        {
+            c.setting.value = value.to_owned();
+            self.publish_options(io);
+        }
+    }
+
+    fn config_snapshot(&mut self, v: &Value, io: &mut Wire) -> bool {
+        let Some(options) = v["configOptions"].as_array() else {
+            return false;
+        };
+        self.controls = options::configs(options);
+        self.publish_options(io);
+        true
+    }
+
+    fn cancel_permission(id: Value, io: &mut Wire) {
+        io.send(json!({"jsonrpc":"2.0", "id":id, "result":{"outcome":{"outcome":"cancelled"}}}));
+    }
+
+    fn cancel_permissions(&mut self, io: &mut Wire) {
+        for (handle, ask) in self.permissions.drain() {
+            Self::cancel_permission(ask.rpc_id, io);
+            io.emit(Event::DismissAsk(handle));
+        }
+    }
+
+    fn withdraw(&mut self, id: &Value, io: &mut Wire) -> bool {
+        let key = self
+            .permissions
+            .iter()
+            .find(|(_, ask)| &ask.rpc_id == id)
+            .map(|(k, _)| k.clone());
+        if let Some(key) = key {
+            let ask = self.permissions.remove(&key).unwrap();
+            Self::cancel_permission(ask.rpc_id, io);
+            io.emit(Event::DismissAsk(key));
+            return true;
+        }
+        false
+    }
+
+    fn permission(&mut self, rpc_id: Value, params: &mut Value, io: &mut Wire) {
+        // A JSON-RPC ID is only unique while pending. Use a fresh UI handle so a
+        // late click cannot answer a later request with the same number or string.
+        if self.withdraw(&rpc_id, io) {
+            return;
+        }
+        if !self.active
+            || self.cancelling
+            || params["sessionId"].as_str() != self.session.as_deref()
+        {
+            Self::cancel_permission(rpc_id, io);
+            return;
+        }
+        let choices: Vec<_> = params["options"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|opt| {
+                let name = opt["name"].as_str()?;
+                let scope = match opt["kind"].as_str()? {
+                    "allow_once" => "Permitir uma vez",
+                    "allow_always" => "Permitir sempre",
+                    "reject_once" => "Negar uma vez",
+                    "reject_always" => "Negar sempre",
+                    _ => return None,
+                };
+                let label = if name.eq_ignore_ascii_case(scope) {
+                    name.into()
+                } else {
+                    format!("{scope}: {name}")
+                };
+                Some(Choice {
+                    id: opt["optionId"].as_str()?.to_owned(),
+                    label,
+                })
+            })
+            .collect();
+        let Some(tool_id) = params["toolCall"]["toolCallId"]
+            .as_str()
+            .filter(|_| !choices.is_empty())
+            .map(str::to_owned)
+        else {
+            Self::cancel_permission(rpc_id, io);
+            self.note(
+                Kind::Error,
+                "Permissão cancelada: o agente não informou a ferramenta ou as opções de resposta.",
+                io,
+            );
+            return;
+        };
+        let tool = self.tools.entry(tool_id.clone()).or_default();
+        tool.patch(&mut params["toolCall"]);
+        if !tool.describes_operation() {
+            Self::cancel_permission(rpc_id, io);
+            self.note(
+                Kind::Error,
+                "Permissão cancelada: o agente não descreveu a operação.",
+                io,
+            );
+            return;
+        }
+        let title = format!("Permissão solicitada: {}", tool.render(&tool_id));
+        let handle = format!("acp:ask:{}", self.serial());
+        self.permissions.insert(
+            handle.clone(),
+            Permission {
+                rpc_id,
+                choices: choices.iter().map(|c| c.id.clone()).collect(),
+            },
+        );
+        io.emit(Event::Ask {
+            id: handle,
+            title,
+            choices,
+        });
+    }
+
+    fn discard_waiting_prompt(&mut self, reason: &str, io: &mut Wire) {
+        let len = self.queued.len();
+        self.queued.retain(|a| !matches!(a, Action::Send(_)));
+        if len != self.queued.len() {
+            self.note(Kind::Info, reason, io);
+            if !self.active {
+                io.emit(Event::Busy(false));
+            }
+        }
+    }
+
+    fn finish_turn(&mut self, io: &mut Wire) {
+        self.cancel_permissions(io);
+        self.active = false;
+        self.cancelling = false;
+        self.chunk_kind = None;
+        self.tools.clear();
+        io.emit(Event::Busy(false));
+    }
+
+    fn response(&mut self, req: Request, mut v: Value, io: &mut Wire) {
+        let failure = if let Some(err) = v.get_mut("error") {
+            let mut message = err["message"]
+                .as_str()
+                .unwrap_or("Falha na solicitação ACP")
+                .to_owned();
+            if let Some(code) = err["code"].as_i64() {
+                let _ = write!(message, " ({code})");
+                if code == -32000 {
+                    let login = if self.agent == Agent::Omp {
+                        "omp login"
+                    } else {
+                        "opencode2 acp --login"
+                    };
+                    let _ = write!(
+                        message,
+                        ". Entre com `{login}` no terminal e reabra o chat."
+                    );
+                }
+            }
+            if let Some(data) = err.get_mut("data").filter(|d| !d.is_null()) {
+                let _ = write!(message, "\n{}", raw(data));
+            }
+            Some(message)
+        } else if !v["result"].is_object() {
+            Some("Resposta ACP inválida: resultado ausente ou inválido.".into())
+        } else {
+            None
+        };
+        let result = &v["result"];
+        match req {
+            Request::Initialize => {
+                if let Some(error) = failure {
+                    self.closed(error, io);
+                    return;
+                }
+                if result["protocolVersion"].as_u64() != Some(VERSION) {
+                    self.closed(
+                        format!(
+                            "Versão ACP incompatível: {} (esperada: {VERSION}).",
+                            result["protocolVersion"]
+                        ),
+                        io,
+                    );
+                    return;
+                }
+                let Some(cwd) = self.cwd.to_str() else {
+                    self.closed(
+                        "O caminho da pasta não pode ser representado no protocolo ACP.".into(),
+                        io,
+                    );
+                    return;
+                };
+                let params = json!({"cwd":cwd, "mcpServers":[]});
+                self.request("session/new", params, Request::Open, io);
+            }
+            Request::Open => {
+                if let Some(error) = failure {
+                    self.closed(error, io);
+                    return;
+                }
+                let Some(id) = result["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+                    self.closed("O agente ACP não retornou o ID da sessão.".into(), io);
+                    return;
+                };
+                self.session = Some(id.to_owned());
+                self.controls = options::initial(result);
+                self.publish_options(io);
+                for update in std::mem::take(&mut self.opening_updates) {
+                    self.session_update(update, io);
+                }
+                io.emit(Event::Ready);
+            }
+            Request::Prompt => {
+                if let Some(error) = failure {
+                    self.note(Kind::Error, error, io);
+                } else {
+                    match result["stopReason"].as_str() {
+                        Some("end_turn") => {}
+                        Some("cancelled") => self.note(Kind::Info, "Geração interrompida.", io),
+                        Some(reason) => {
+                            self.note(Kind::Info, format!("Motivo da interrupção: {reason}"), io)
+                        }
+                        None => self.note(
+                            Kind::Error,
+                            "O agente ACP encerrou a resposta sem informar o motivo.",
+                            io,
+                        ),
+                    }
+                }
+                self.finish_turn(io);
+            }
+            Request::Set { route, key, value } => {
+                self.changing = false;
+                let failure = failure.or_else(|| match route {
+                    Route::Select | Route::Boolean => (!self.config_snapshot(result, io))
+                        .then(|| "O agente não retornou as opções atualizadas.".into()),
+                    Route::LegacyMode | Route::LegacyModel => {
+                        self.legacy_value(route, &value, io);
+                        None
+                    }
+                });
+                if let Some(error) = failure {
+                    self.note(
+                        Kind::Error,
+                        format!("Não foi possível alterar {key}: {error}"),
+                        io,
+                    );
+                    self.discard_waiting_prompt(
+                        "Mensagem não enviada: as opções solicitadas não foram aplicadas.",
+                        io,
+                    );
+                }
+                while !self.changing {
+                    let Some(next) = self.queued.pop_front() else {
+                        break;
+                    };
+                    self.action(next, io);
+                }
+            }
+        }
+    }
+
+    fn session_update(&mut self, mut params: Value, io: &mut Wire) {
+        if self.session.is_none() {
+            let tag = &params["update"]["sessionUpdate"];
+            if matches!(
+                tag.as_str(),
+                Some("config_option_update" | "current_mode_update" | "usage_update")
+            ) && self.pending.values().any(|p| matches!(p, Request::Open))
+            {
+                // A new session has no history to replay; only the latest bootstrap
+                // snapshot for each supported state matters before we know its ID.
+                self.opening_updates
+                    .retain(|p| &p["update"]["sessionUpdate"] != tag);
+                self.opening_updates.push(params);
+            }
+            return;
+        }
+        if params["sessionId"].as_str() != self.session.as_deref() {
+            return;
+        }
+        let Some(v) = params.get_mut("update") else {
+            return;
+        };
+        match v["sessionUpdate"].as_str() {
+            Some(name @ ("agent_message_chunk" | "agent_thought_chunk")) => {
+                let kind = if name == "agent_message_chunk" {
+                    Kind::Assistant
+                } else {
+                    Kind::Thought
+                };
+                let Some(text) = v
+                    .get_mut("content")
+                    .and_then(block)
+                    .filter(|s| !s.is_empty())
+                else {
+                    return;
+                };
+                let key = if let Some(message) = v["messageId"].as_str() {
+                    self.chunk_kind = None;
+                    format!("acp:{}:{kind:?}:id:{message}", self.turn)
+                } else {
+                    if self.chunk_kind != Some(kind) {
+                        self.chunk_group += 1;
+                        self.chunk_kind = Some(kind);
+                    }
+                    format!("acp:{}:stream:{}", self.turn, self.chunk_group)
+                };
+                io.emit(Event::Text {
+                    kind,
+                    key,
+                    text,
+                    append: true,
+                });
+            }
+            Some("tool_call" | "tool_call_update") => {
+                let Some(id) = v["toolCallId"].as_str().map(str::to_owned) else {
+                    return;
+                };
+                self.chunk_kind = None;
+                let tool = self.tools.entry(id.clone()).or_default();
+                tool.patch(v);
+                io.emit(Event::Text {
+                    kind: Kind::Tool,
+                    key: format!("acp:{}:tool:{id}", self.turn),
+                    text: tool.render(&id),
+                    append: false,
+                });
+            }
+            Some("plan") => {
+                let Some(entries) = v["entries"].as_array() else {
+                    return;
+                };
+                let mut text = String::from("Plano");
+                for entry in entries {
+                    if let Some(task) = entry["content"].as_str() {
+                        let state = entry["status"].as_str().unwrap_or("pending");
+                        let _ = write!(text, "\n[{state}] {task}");
+                    }
+                }
+                self.chunk_kind = None;
+                io.emit(Event::Text {
+                    kind: Kind::Info,
+                    key: format!("acp:{}:plan", self.turn),
+                    text,
+                    append: false,
+                });
+            }
+            Some("usage_update") => {
+                let mut text = usage::context(v["used"].as_u64(), v["size"].as_u64());
+                usage::cost(
+                    &mut text,
+                    v["cost"]["amount"].as_f64(),
+                    v["cost"]["currency"].as_str(),
+                );
+                if !text.is_empty() {
+                    io.emit(Event::Text {
+                        kind: Kind::Usage,
+                        key: format!("acp:{}:usage", self.turn),
+                        text,
+                        append: false,
+                    });
+                }
+            }
+            Some("notice") => {
+                if let Some(title) = v["title"].as_str() {
+                    let text = if let Some(body) = v["description"].as_str() {
+                        format!("{title}\n{body}")
+                    } else {
+                        title.into()
+                    };
+                    self.note(
+                        if v["severity"] == "error" {
+                            Kind::Error
+                        } else {
+                            Kind::Info
+                        },
+                        text,
+                        io,
+                    );
+                }
+            }
+            Some("current_mode_update") => {
+                if let Some(value) = v["currentModeId"].as_str() {
+                    self.legacy_value(Route::LegacyMode, value, io);
+                }
+            }
+            Some("config_option_update") => {
+                self.config_snapshot(v, io);
+            }
+            // The UI echoes dispatch locally. A provider's user_message_chunk is not
+            // a second user message. Unadvertised optional extensions are ignored.
+            _ => {}
+        }
+    }
+}
+
+impl Protocol for Driver {
+    fn args(&self) -> Vec<String> {
+        vec!["acp".into()]
+    }
+
+    fn start(&mut self, io: &mut Wire) {
+        if !self.cwd.is_absolute() {
+            match std::path::absolute(&self.cwd) {
+                Ok(path) => self.cwd = path,
+                Err(e) => {
+                    self.closed(
+                        format!("Não foi possível resolver o caminho da pasta: {e}"),
+                        io,
+                    );
+                    return;
+                }
+            }
+        }
+        self.request(
+            "initialize",
+            json!({"protocolVersion":VERSION,
+                "clientInfo":{"name":"phoenix", "version":env!("CARGO_PKG_VERSION")},
+                "clientCapabilities":{"session":{"configOptions":{"boolean":{}},"notices":{}}}
+            }),
+            Request::Initialize,
+            io,
+        );
+    }
+
+    fn action(&mut self, a: Action, io: &mut Wire) {
+        if self.changing && matches!(a, Action::Set { .. } | Action::Send(_)) {
+            self.queued.push_back(a);
+            return;
+        }
+        let Some(session) = self.session.as_deref() else {
+            self.note(Kind::Error, "A sessão ACP ainda não está pronta.", io);
+            io.emit(Event::Busy(false));
+            return;
+        };
+        match a {
+            Action::Send(text) => {
+                if self.active {
+                    self.note(Kind::Error, "Já existe uma resposta em andamento.", io);
+                    return;
+                }
+                let params = json!({"sessionId":session, "prompt":[{"type":"text", "text":text}]});
+                self.turn = self.request("session/prompt", params, Request::Prompt, io);
+                self.active = true;
+                io.emit(Event::Busy(true));
+            }
+            Action::Set { key, value } => {
+                let Some((route, method, params)) = self
+                    .controls
+                    .iter()
+                    .find(|c| c.setting.key == key)
+                    .and_then(|c| {
+                        c.change(session, &value)
+                            .map(|(method, params)| (c.route, method, params))
+                    })
+                else {
+                    self.note(Kind::Error, format!("Opção indisponível: {key}."), io);
+                    self.discard_waiting_prompt(
+                        "Mensagem não enviada: as opções solicitadas não foram aplicadas.",
+                        io,
+                    );
+                    return;
+                };
+                self.changing = true;
+                self.request(method, params, Request::Set { route, key, value }, io);
+            }
+            Action::Cancel => {
+                if self.active && !self.cancelling {
+                    self.cancelling = true;
+                    io.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":session}}));
+                    self.cancel_permissions(io);
+                    for (id, tool) in &mut self.tools {
+                        if tool.cancel() {
+                            io.emit(Event::Text {
+                                kind: Kind::Tool,
+                                key: format!("acp:{}:tool:{id}", self.turn),
+                                text: tool.render(id),
+                                append: false,
+                            });
+                        }
+                    }
+                }
+                self.discard_waiting_prompt("Mensagem cancelada antes do envio.", io);
+            }
+            Action::Reply { id, choice } => {
+                let Some(ask) = self.permissions.remove(&id) else {
+                    return;
+                };
+                if ask.choices.contains(&choice) {
+                    io.send(json!({"jsonrpc":"2.0", "id":ask.rpc_id, "result":{"outcome":{"outcome":"selected", "optionId":choice}}}));
+                } else {
+                    Self::cancel_permission(ask.rpc_id, io);
+                    self.note(
+                        Kind::Error,
+                        "Permissão cancelada: opção de resposta desconhecida.",
+                        io,
+                    );
+                }
+                io.emit(Event::DismissAsk(id));
+            }
+        }
+    }
+
+    fn frame(&mut self, mut v: Value, io: &mut Wire) {
+        if v.get("method").is_some() {
+            let id = v.get_mut("id").map(Value::take);
+            match (v["method"].as_str(), id) {
+                (Some("session/update"), None) => self.session_update(v["params"].take(), io),
+                (Some("$/cancel_request"), None) => { self.withdraw(&v["params"]["requestId"], io); }
+                (Some("session/request_permission"), Some(id)) => self.permission(id, &mut v["params"], io),
+                (_, Some(id)) => io.send(json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Unsupported client method"}})),
+                _ => {}
+            }
+        } else if let Some(id) = v["id"].as_u64()
+            && let Some(req) = self.pending.remove(&id)
+        {
+            self.response(req, v, io);
+        }
+    }
+}

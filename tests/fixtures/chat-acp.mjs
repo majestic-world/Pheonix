@@ -1,0 +1,57 @@
+// Offline wire peer for the native chat window scenario. No model, tools or network access.
+import { appendFileSync, existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { setTimeout as delay } from 'node:timers/promises';
+
+const trace = (value) => appendFileSync(process.env.PHOENIX_CHAT_TRACE, JSON.stringify(value) + '\n');
+const emit = (value) => process.stdout.write(JSON.stringify({ jsonrpc: '2.0', ...value }) + '\n');
+const sessionId = 'smoke';
+const option = (id, name, currentValue, values) => ({ id, name, type: 'select', currentValue, options: values.map(value => ({value, name:value})) });
+const options = [option('model', 'Modelo local', 'Atlas Mini', ['Atlas Mini','Atlas Pro','Atlas Code']), option('thought_level', 'Nível de pensamento', 'Baixo', ['Baixo','Médio','Alto']), option('mode','Modo','Leitura',['Leitura','Plano'])];
+const update = (value) => emit({method:'session/update',params:{sessionId, update:value}});
+// The peer cannot advance until the native window has displayed this intermediate state.
+async function displayed(stage) {
+  const deadline = Date.now() + 30000;
+  while (!existsSync(`${process.env.PHOENIX_CHAT_TRACE}.${stage}`)) {
+    if (Date.now() >= deadline) throw Error(`Window did not acknowledge ${stage}`);
+    await delay(30);
+  }
+}
+let turn, count = 0;
+for await (const line of createInterface({input:process.stdin})) {
+  const frame = JSON.parse(line);
+  trace(frame);
+  const { method, id, params } = frame;
+  const reply = result => emit({id, result});
+  switch (method) {
+    case 'initialize': reply({ protocolVersion:1, agentCapabilities:{}, authMethods:[] }); break;
+    case 'session/new': reply({sessionId, configOptions:options}); break;
+    case 'session/set_config_option': {
+      const config = options.find(o => o.id === params.configId);
+      config.currentValue = params.value;
+      reply({configOptions:options});
+      break;
+    }
+    case 'session/prompt': {
+      turn = id;
+      if (++count > 1) break; // Second turn stays in flight until cancelled.
+      const thought = 'Conferir a entrada, ler o arquivo de exemplo e verificar a ordem dos eventos. ';
+      for(let i=0;i<1000;i++) update({sessionUpdate:'agent_thought_chunk',content:{type:'text',text:i===999?'\n**Conferindo o arquivo do projeto**':thought[i%thought.length]}});
+      update({sessionUpdate:'tool_call', toolCallId:'check', title:'read: sample.txt', kind:'read', status:'in_progress',rawInput:{path:'sample.txt'}});
+      await displayed('tool');
+      update({sessionUpdate:'tool_call_update', toolCallId:'check', status:'completed',content:[{type:'content',content:{type:'text',text:'Resultado do exemplo.'}}]});
+      const answer = 'O **chat nativo** organiza as mensagens e mantém as atividades disponíveis para inspeção.\n\n'
+        + 'O seletor ao lado de enviar controla o `modelo` e o nível de raciocínio. Para ver exatamente o que foi executado, expanda a ferramenta acima.';
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'A leitura começou. '}});
+      await displayed('partial');
+      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:answer}});
+      update({sessionUpdate:'usage_update',used:19173,size:500000,cost:{amount:0.038675999999999995,currency:'USD'}});
+      emit({method:'session/request_permission',id:'approval',params:{sessionId,toolCall:{toolCallId:'next',title:'Pedido de teste'},options:[{optionId:'deny',name:'Recusar teste',kind:'reject_once'},{optionId:'allow',name:'Permitir teste',kind:'allow_once'}]}});
+      break;
+    }
+    case 'session/cancel': emit({id:turn,result:{stopReason:'cancelled'}}); break;
+    default:
+      if (id === 'approval' && frame.result) emit({id:turn,result:{stopReason:'end_turn'}});
+      else if (method && id !== undefined) emit({id,error:{code:-32601,message:`Unknown method: ${method}`}});
+  }
+}

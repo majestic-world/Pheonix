@@ -1,0 +1,521 @@
+//! A native, per-tab conversation. Only a chat tab owns a receiver, editor and virtual list.
+mod controls;
+mod timeline;
+mod transcript;
+
+use crate::{
+    chat::{Action, ChatSession, Choice, Event, Kind},
+    chrome::agent_logo,
+    theme::{
+        ACCENT, FAINT, GIT_ADDED, GIT_MODIFIED, LINE, MUTED, PANEL, RAISED, SELECTED, TEXT, UI_FONT,
+    },
+};
+use controls::{ModelPicker, Options};
+use gpui::{prelude::*, *};
+use gpui_kit::component::{
+    Disableable, Icon, Sizable,
+    button::{Button, ButtonVariants},
+    input::{InputEvent, InputState, Textarea, TextareaState},
+    scroll::Scrollbar,
+};
+use std::{
+    collections::VecDeque,
+    time::{Duration, Instant},
+};
+use timeline::Timeline;
+
+pub struct ChatClosed;
+
+struct Question {
+    serial: u64,
+    id: String,
+    title: SharedString,
+    choices: Vec<Choice>,
+    input: Option<Entity<InputState>>,
+}
+
+pub struct ChatView {
+    tool: &'static str,
+    session: ChatSession,
+    _pump: Task<()>,
+    timeline: Timeline,
+    composer: Entity<TextareaState>,
+    has_draft: bool,
+    ready: bool,
+    live: bool,
+    busy: bool,
+    work_clock: Option<(Instant, Task<()>)>,
+    cancelling: bool,
+    options: Options,
+    model_picker: Option<ModelPicker>,
+    options_open: bool,
+    editing: Option<(String, Entity<InputState>)>,
+    questions: VecDeque<Question>,
+    ask_serial: u64,
+}
+
+impl EventEmitter<ChatClosed> for ChatView {}
+
+impl ChatView {
+    pub fn new(
+        tool: &'static str,
+        session: ChatSession,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let composer = cx.new(|cx| {
+            TextareaState::new(w, cx)
+                .rows(2)
+                .submit_on_enter(true)
+                .placeholder("Pergunte ao agente sobre este projeto…")
+        });
+        cx.subscribe_in(
+            &composer,
+            w,
+            |v, field, event: &InputEvent, w, cx| match event {
+                InputEvent::PressEnter { shift: false, .. } => v.send(w, cx),
+                InputEvent::Change => {
+                    let filled = field.read(cx).text().len() != 0;
+                    if filled != v.has_draft {
+                        v.has_draft = filled;
+                        cx.notify();
+                    }
+                }
+                _ => {}
+            },
+        )
+        .detach();
+        let events = session.events.clone();
+        let pump = cx.spawn_in(w, async move |this, cx| {
+            while let Ok(first) = events.recv().await {
+                // Drain an already queued burst within a UI time budget, rather than
+                // adding another 16 ms of delay for every 512 tiny protocol frames.
+                let deadline = Instant::now() + Duration::from_millis(4);
+                let batch = std::iter::once(first).chain(std::iter::from_fn(|| {
+                    (Instant::now() < deadline)
+                        .then(|| events.try_recv().ok())
+                        .flatten()
+                }));
+                let live = this.update_in(cx, |v: &mut Self, w, cx| {
+                    v.receive(batch, w, cx);
+                    cx.notify();
+                    v.live
+                });
+                if !matches!(live, Ok(true)) {
+                    return;
+                }
+                // No idle polling. Bound repaints during a stream without delaying its first token.
+                cx.background_executor()
+                    .timer(Duration::from_millis(16))
+                    .await;
+            }
+            let _ = this.update(cx, |v, cx| {
+                v.close("A conexão com o agente foi encerrada.".into(), cx)
+            });
+        });
+        Self {
+            tool,
+            session,
+            _pump: pump,
+            timeline: Timeline::new(),
+            composer,
+            has_draft: false,
+            ready: false,
+            live: true,
+            work_clock: None,
+            busy: false,
+            cancelling: false,
+            options: Options::default(),
+            model_picker: None,
+            options_open: false,
+            editing: None,
+            questions: VecDeque::new(),
+            ask_serial: 0,
+        }
+    }
+
+    pub fn focus(&self, w: &mut Window, cx: &mut App) {
+        w.focus(&self.composer.focus_handle(cx), cx);
+    }
+    pub fn running(&self) -> bool {
+        self.live
+    }
+    pub fn pid(&self) -> Option<u32> {
+        if self.live { self.session.pid() } else { None }
+    }
+
+    fn close(&mut self, reason: String, cx: &mut Context<Self>) {
+        if !self.live {
+            return;
+        }
+        self.live = false;
+        self.finish_work();
+        self.busy = false;
+        self.options_open = false;
+        self.editing = None;
+        self.questions.clear();
+        self.timeline
+            .text(Kind::Info, String::new(), &reason, false);
+        cx.emit(ChatClosed);
+        cx.notify();
+    }
+
+    fn receive(
+        &mut self,
+        events: impl Iterator<Item = Event>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let mut events = events.peekable();
+        while let Some(event) = events.next() {
+            match event {
+                Event::Text {
+                    kind,
+                    key,
+                    mut text,
+                    mut append,
+                } => {
+                    // Coalesce consecutive deltas before touching the list's measurement tree.
+                    while !key.is_empty()
+                        && matches!(events.peek(), Some(Event::Text { kind: k, key: id, .. }) if *k == kind && *id == key)
+                    {
+                        if let Some(Event::Text {
+                            text: next,
+                            append: more,
+                            ..
+                        }) = events.next()
+                        {
+                            if more {
+                                text.push_str(&next);
+                            } else {
+                                text = next;
+                                append = false;
+                            }
+                        }
+                    }
+                    self.timeline.text(kind, key, &text, append);
+                }
+                Event::Ready => self.ready = true,
+                Event::Busy(busy) => {
+                    if busy && !self.busy {
+                        self.timeline.new_turn();
+                        self.start_work(cx);
+                    }
+                    self.busy = busy;
+                    if !busy {
+                        self.finish_work();
+                        self.cancelling = false;
+                        self.questions.clear();
+                    }
+                }
+                Event::Options(options) => {
+                    if self.editing.as_ref().is_some_and(|(key, _)| {
+                        !options
+                            .iter()
+                            .any(|s| s.key == *key && s.choices.is_empty())
+                    }) {
+                        self.editing = None;
+                    }
+                    self.options = Options::new(options);
+                    self.model_picker = self.new_model_picker(w, cx);
+                    if !self.options.has_advanced() {
+                        self.options_open = false;
+                    }
+                }
+                Event::Ask { id, title, choices } => {
+                    self.ask_serial += 1;
+                    let input = choices
+                        .is_empty()
+                        .then(|| cx.new(|cx| InputState::new(w, cx).placeholder("Sua resposta")));
+                    let question = Question {
+                        serial: self.ask_serial,
+                        id,
+                        title: title.into(),
+                        choices,
+                        input,
+                    };
+                    if let Some(old) = self.questions.iter_mut().find(|q| q.id == question.id) {
+                        *old = question;
+                    } else {
+                        self.questions.push_back(question);
+                    }
+                }
+                Event::DismissAsk(id) => self.questions.retain(|q| q.id != id),
+                Event::Closed(reason) => {
+                    self.close(reason, cx);
+                    return;
+                }
+            }
+        }
+    }
+
+    fn dispatch(&mut self, a: Action, cx: &mut Context<Self>) -> bool {
+        if !self.live {
+            return false;
+        }
+        match self.session.act(a) {
+            Ok(()) => true,
+            Err(e) => {
+                self.timeline.text(
+                    Kind::Error,
+                    String::new(),
+                    &format!("Não foi possível enviar ao agente: {e}"),
+                    false,
+                );
+                cx.notify();
+                false
+            }
+        }
+    }
+
+    fn send(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.ready || !self.live || self.busy || !self.questions.is_empty() {
+            return;
+        }
+        let text = self.composer.read(cx).value();
+        if text.trim().is_empty() || !self.dispatch(Action::Send(text.to_string()), cx) {
+            return;
+        }
+        self.busy = true;
+        self.options_open = false;
+        self.editing = None;
+        self.timeline.new_turn();
+        self.timeline.text(Kind::User, String::new(), &text, false);
+        self.start_work(cx);
+        self.composer.update(cx, |s, cx| s.set_value("", w, cx));
+        self.has_draft = false;
+        self.focus(w, cx);
+        cx.notify();
+    }
+
+    fn start_work(&mut self, cx: &mut Context<Self>) {
+        let start = Instant::now();
+        self.timeline.start_work();
+        let tick = cx.spawn(async move |view, cx| {
+            loop {
+                let next = Duration::from_secs(start.elapsed().as_secs() + 1);
+                cx.background_executor()
+                    .timer(next.saturating_sub(start.elapsed()))
+                    .await;
+                if view
+                    .update(cx, |v, cx| {
+                        v.timeline.update_work(start.elapsed().as_secs(), false);
+                        cx.notify();
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        });
+        self.work_clock = Some((start, tick));
+    }
+
+    fn finish_work(&mut self) {
+        if let Some((start, _tick)) = self.work_clock.take() {
+            self.timeline.update_work(start.elapsed().as_secs(), true);
+        }
+    }
+
+    fn cancel(&mut self, cx: &mut Context<Self>) {
+        if self.busy && !self.cancelling && self.dispatch(Action::Cancel, cx) {
+            self.cancelling = true;
+            cx.notify();
+        }
+    }
+
+    fn status(&self) -> (&'static str, u32) {
+        if !self.live {
+            ("Encerrado", FAINT)
+        } else if !self.questions.is_empty() {
+            ("Aguardando resposta", GIT_MODIFIED)
+        } else if self.cancelling {
+            ("Interrompendo…", GIT_MODIFIED)
+        } else if self.busy {
+            ("Trabalhando…", ACCENT)
+        } else if self.ready {
+            ("Pronto", GIT_ADDED)
+        } else {
+            ("Conectando…", MUTED)
+        }
+    }
+}
+
+impl Render for ChatView {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let (status, tone) = self.status();
+        let scale = w.scale_factor();
+        let body = if self.timeline.is_empty() {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(7.))
+                .child(agent_logo(self.tool, 32., scale))
+                .child(
+                    div()
+                        .text_size(px(19.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .child(format!("Conversa com {}", self.tool)),
+                )
+                .child(
+                    div()
+                        .text_size(px(13.))
+                        .text_color(rgb(MUTED))
+                        .child("Envie uma pergunta sobre este projeto."),
+                )
+                .into_any_element()
+        } else {
+            div()
+                .relative()
+                .min_h_0()
+                .flex_1()
+                .w_full()
+                .overflow_hidden()
+                .child(
+                    list(
+                        self.timeline.list.clone(),
+                        cx.processor(|v, row, w, cx| v.row(row, w.scale_factor(), cx)),
+                    )
+                    .size_full()
+                    .pb(px(12.)),
+                )
+                .child(Scrollbar::vertical(&self.timeline.list))
+                .into_any_element()
+        };
+        let stop = self.busy && !self.cancelling;
+        let enabled = stop
+            || (self.has_draft
+                && self.ready
+                && self.live
+                && !self.busy
+                && self.questions.is_empty());
+        let label = if self.busy { "Interromper" } else { "Enviar" };
+        let command = Button::new("chat-submit")
+            .ghost()
+            .small()
+            .rounded_full()
+            .size(px(32.))
+            .flex_none()
+            .accessibility_label(label)
+            .disabled(!enabled)
+            .tooltip(if self.cancelling {
+                "Interrompendo…"
+            } else if stop {
+                "Interromper resposta"
+            } else {
+                "Enviar · Enter"
+            })
+            .bg(rgb(if stop {
+                SELECTED
+            } else if enabled {
+                ACCENT
+            } else {
+                LINE
+            }))
+            .text_color(rgb(if stop {
+                TEXT
+            } else if enabled {
+                PANEL
+            } else {
+                FAINT
+            }))
+            .when(self.busy, |button| {
+                button.child(div().size(px(10.)).rounded(px(2.)).bg(rgb(TEXT)))
+            })
+            .when(!self.busy, |button| {
+                button.icon(Icon::empty().path("icons/arrow-up.svg"))
+            })
+            .on_click(cx.listener(
+                move |v, _, w, cx| {
+                    if stop { v.cancel(cx) } else { v.send(w, cx) }
+                },
+            ));
+        let footer = div()
+            .w_full()
+            .max_w(px(830.))
+            .min_w_0()
+            .rounded(px(17.))
+            .bg(rgb(RAISED))
+            .border_1()
+            .border_color(rgb(if self.composer.focus_handle(cx).is_focused(w) {
+                0x474253
+            } else {
+                0x33333b
+            }))
+            .px(px(12.))
+            .pt(px(9.))
+            .pb(px(9.))
+            .flex()
+            .flex_col()
+            .gap(px(4.))
+            .when(self.options_open, |d| d.child(self.settings(cx)))
+            .child(
+                Textarea::new(&self.composer)
+                    .appearance(false)
+                    .bordered(false)
+                    .aria_label("Mensagem ao agente")
+                    .disabled(!self.live)
+                    .h(px(54.)),
+            )
+            .child(
+                div()
+                    .flex()
+                    .w_full()
+                    .min_w_0()
+                    .items_center()
+                    .gap(px(8.))
+                    .when(self.options.has_advanced() && self.live, |d| {
+                        d.child(self.advanced_toggle(cx))
+                    })
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .overflow_hidden()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.))
+                            .child(div().size(px(5.)).rounded_full().flex_none().bg(rgb(tone)))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(rgb(MUTED))
+                                    .child(status),
+                            ),
+                    )
+                    .child(self.profile_controls(scale, cx))
+                    .child(command),
+            );
+        div()
+            .id("chat-view")
+            .role(Role::Group)
+            .aria_label("Conversa com o agente")
+            .key_context("PhoenixChat")
+            .font_family(UI_FONT)
+            .text_color(rgb(TEXT))
+            .bg(rgb(PANEL))
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(body)
+            .when_some(self.question(cx), |d, q| d.child(q))
+            .child(
+                div()
+                    .flex_none()
+                    .flex()
+                    .justify_center()
+                    .px(px(16.))
+                    .pt(px(6.))
+                    .pb(px(14.))
+                    .child(footer),
+            )
+    }
+}

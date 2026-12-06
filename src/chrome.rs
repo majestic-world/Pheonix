@@ -53,6 +53,11 @@ fn tool_logo(index: usize, dimension: f32, scale: f32) -> Img {
         .object_fit(ObjectFit::Contain)
 }
 
+pub(crate) fn agent_logo(tool: &str, dimension: f32, scale: f32) -> Img {
+    let index = TOOLS.iter().position(|&(name, _)| name == tool).expect("known session tool");
+    tool_logo(index, dimension, scale)
+}
+
 fn icon(path: &'static str, color: u32, dimension: f32) -> Svg {
     svg()
         .path(path)
@@ -113,18 +118,22 @@ fn workspace_tab(
             false,
             false,
         ),
+        Content::Chat { tool, view, .. } => (
+            SharedString::from(format!("{tool} · Chat")),
+            format!("Chat {id}: {tool}"),
+            format!("Conversa com {tool} #{id}"),
+            icon("icons/message-square.svg", ACCENT, 14.).into_any_element(),
+            true,
+            !view.read(cx).running(),
+        ),
         Content::Terminal { tool, session } => {
-            let i = TOOLS
-                .iter()
-                .position(|&(name, _)| name == *tool)
-                .expect("known terminal tool");
             let exited = !session.running();
             let state = if exited { "Encerrada" } else { "Em execução" };
             (
                 SharedString::from(*tool),
                 format!("Sessão {id}: {tool}"),
                 format!("{tool} #{id} · {state}"),
-                tool_logo(i, 14., scale).into_any_element(),
+                agent_logo(tool, 14., scale).into_any_element(),
                 true,
                 exited,
             )
@@ -241,12 +250,6 @@ fn workspace_tab(
 }
 
 impl Phoenix {
-    fn launch_from_chrome(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
-        self.launch(index, cx);
-        if self.session().is_some() && !self.launcher_open {
-            w.focus(&self.focus, cx);
-        }
-    }
 
     fn launchpad(&self, scale: f32, cx: &Context<Self>) -> Div {
         let mut list = div()
@@ -274,7 +277,7 @@ impl Phoenix {
                     .rounded(px(10.))
                     .cursor_pointer()
                     .hover(|d| d.bg(rgb(SELECTED)))
-                    .on_click(cx.listener(move |v, _, w, cx| v.launch_from_chrome(i, w, cx)))
+                    .on_click(cx.listener(move |v, _, w, cx| v.launch(i, w, cx)))
                     .child(
                         div()
                             .size(px(36.))
@@ -362,7 +365,11 @@ impl Phoenix {
                                         div()
                                             .text_size(px(14.))
                                             .text_color(rgb(MUTED))
-                                            .child("Escolha o terminal ou agente."),
+                                            .child(if self.prefs.agent_chat {
+                                                "Os agentes abrem no Chat. O PowerShell abre no terminal."
+                                            } else {
+                                                "Escolha o terminal ou agente."
+                                            }),
                                     ),
                             )
                     )
@@ -463,7 +470,7 @@ impl Phoenix {
                     false,
                 )
                 .aria_description("Atalho: Ctrl+T")
-                .on_click(cx.listener(|v, _, w, cx| v.launch_from_chrome(0, w, cx))),
+                .on_click(cx.listener(|v, _, w, cx| v.launch(0, w, cx))),
             )
             .child(
                 tool_button(
@@ -517,6 +524,8 @@ impl Phoenix {
             body.child(self.settings_page(cx))
         } else if launchpad {
             body.child(self.launchpad(w.scale_factor(), cx))
+        } else if let Some(chat) = self.active_chat() {
+            body.child(chat.clone())
         } else if let Some(doc) = document {
             body.child(doc)
         } else if let Some(diff) = diff {

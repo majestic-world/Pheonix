@@ -1,0 +1,303 @@
+use std::{collections::HashMap, fmt::Write};
+
+use serde_json::Value;
+
+use super::super::usage;
+use super::{Event, Kind, Wire, note, string};
+
+#[derive(Default)]
+pub(super) struct Output {
+    // Main thread and subagents may stream concurrently. Deltas carry the parent
+    // tool ID and block index, but the API message ID appears only on message_start.
+    streams: HashMap<String, Stream>,
+    next_block: HashMap<String, usize>,
+    serial: u64,
+    assistant_text: bool,
+}
+
+struct Stream {
+    message: String,
+    keys: HashMap<u64, String>,
+}
+
+impl Output {
+    pub(super) fn reset(&mut self) {
+        self.streams.clear();
+        self.next_block.clear();
+        self.assistant_text = false;
+    }
+
+    fn id(&mut self, frame: &Value) -> String {
+        if let Some(s) = frame["uuid"].as_str() {
+            return s.to_owned();
+        }
+        self.serial += 1;
+        format!("local:{}", self.serial)
+    }
+
+    pub(super) fn message(&mut self, mut frame: Value, io: &mut Wire) {
+        if string(&frame, "type") == "stream_event" {
+            let event = frame["event"].take();
+            return self.partial(string(&frame, "parent_tool_use_id"), event, io);
+        }
+        let assistant = string(&frame, "type") == "assistant";
+        let error = frame["error"].is_string();
+        let top_level = frame["parent_tool_use_id"].is_null();
+        let content = frame["message"].get_mut("content").map(Value::take);
+        let Some(Value::Array(blocks)) = content else {
+            return;
+        };
+        let id = frame["message"]["id"]
+            .as_str()
+            .map(str::to_owned)
+            .unwrap_or_else(|| self.id(&frame));
+        // In stream-json each finalized block usually arrives as a *separate*
+        // assistant message with the same message.id and content of length one.
+        let offset = if assistant {
+            let next = self.next_block.entry(id.clone()).or_default();
+            let start = if blocks.len() > 1 { 0 } else { *next };
+            *next = start + blocks.len();
+            start
+        } else {
+            0
+        };
+        for (i, block) in blocks.into_iter().enumerate() {
+            if !assistant && !is_result(string(&block, "type")) {
+                continue;
+            } // User echo belongs to the composer.
+            let Some((mut kind, text)) = render(block, true) else {
+                continue;
+            };
+            if top_level && kind == Kind::Assistant {
+                self.assistant_text = true;
+            }
+            if error && kind == Kind::Assistant {
+                kind = Kind::Error;
+            }
+            note(io, kind, block_key(&id, (offset + i) as u64), text);
+        }
+    }
+
+    fn partial(&mut self, parent: &str, mut event: Value, io: &mut Wire) {
+        match string(&event, "type") {
+            "message_start" => {
+                if let Some(message) = event["message"]["id"].as_str() {
+                    self.streams.insert(
+                        parent.to_owned(),
+                        Stream {
+                            message: message.to_owned(),
+                            keys: HashMap::new(),
+                        },
+                    );
+                }
+            }
+            "message_stop" => {
+                self.streams.remove(parent);
+            }
+            "content_block_start" => {
+                let (Some(s), Some(i)) = (self.streams.get_mut(parent), event["index"].as_u64())
+                else {
+                    return;
+                };
+                let key = block_key(&s.message, i);
+                if let Some((kind, text)) = render(event["content_block"].take(), false) {
+                    if parent.is_empty() && kind == Kind::Assistant {
+                        self.assistant_text = true;
+                    }
+                    note(io, kind, key.clone(), text);
+                }
+                s.keys.insert(i, key);
+            }
+            "content_block_delta" => {
+                let Some(key) = event["index"]
+                    .as_u64()
+                    .and_then(|i| self.streams.get(parent)?.keys.get(&i))
+                else {
+                    return;
+                };
+                let delta = &mut event["delta"];
+                let (kind, field) = match string(delta, "type") {
+                    "text_delta" => (Kind::Assistant, "text"),
+                    "thinking_delta" => (Kind::Thought, "thinking"),
+                    "input_json_delta" => (Kind::Tool, "partial_json"),
+                    _ => return, // signatures, citations and accounting aren't display text
+                };
+                if let Value::String(text) = delta[field].take()
+                    && !text.is_empty()
+                {
+                    if parent.is_empty() && kind == Kind::Assistant {
+                        self.assistant_text = true;
+                    }
+                    io.emit(Event::Text {
+                        kind,
+                        key: key.clone(),
+                        text,
+                        append: true,
+                    });
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(super) fn system(&mut self, frame: &Value, io: &mut Wire) {
+        let (kind, field) = match string(frame, "subtype") {
+            "local_command_output" => (Kind::Info, "content"),
+            "task_started" | "task_progress" => (Kind::Info, "description"),
+            "task_notification" => (Kind::Info, "summary"),
+            "status" if frame["compact_result"] == "failed" => (Kind::Error, "compact_error"),
+            "status" => (Kind::Info, "status"),
+            "api_retry" => (Kind::Info, "error"),
+            _ => return,
+        };
+        if let Some(text) = frame[field].as_str().filter(|s| !s.is_empty()) {
+            let id = frame["task_id"]
+                .as_str()
+                .map(|s| format!("task:{s}"))
+                .unwrap_or_else(|| self.id(frame));
+            note(io, kind, format!("claude:system:{id}"), text);
+        }
+    }
+
+    pub(super) fn result(&mut self, frame: &mut Value, io: &mut Wire) {
+        if matches!(
+            string(frame, "terminal_reason"),
+            "aborted_streaming" | "aborted_tools"
+        ) {
+            note(
+                io,
+                Kind::Info,
+                format!("claude:stop:{}", self.id(frame)),
+                "Resposta interrompida.",
+            );
+        }
+        let error = frame["is_error"] == true || string(frame, "subtype") != "success";
+        if !error && self.assistant_text {
+            return;
+        }
+        let text = if error && frame["errors"].as_array().is_some_and(|a| !a.is_empty()) {
+            let mut details = String::new();
+            append_content(&mut details, &frame["errors"]);
+            details
+        } else if let Value::String(s) = frame["result"].take() {
+            s
+        } else {
+            String::new()
+        };
+        let text = if text.is_empty() && error {
+            match (string(frame, "subtype"), frame["api_error_status"].as_u64()) {
+                (_, Some(status)) => format!("Erro da API do Claude (HTTP {status})."),
+                ("" | "success", _) => "Erro do Claude Code sem detalhes.".into(),
+                (reason, _) => format!("O Claude Code não concluiu a resposta ({reason})."),
+            }
+        } else {
+            text
+        };
+        if !text.is_empty() {
+            note(
+                io,
+                if error { Kind::Error } else { Kind::Assistant },
+                format!("claude:result:{}", self.id(frame)),
+                text,
+            );
+        }
+    }
+
+    pub(super) fn usage(&mut self, frame: &Value, io: &mut Wire) {
+        let mut text = String::new();
+        let tokens = &frame["usage"];
+        for (key, label) in [
+            ("input_tokens", "entrada"),
+            ("cache_read_input_tokens", "leitura de cache"),
+            ("cache_creation_input_tokens", "gravação de cache"),
+            ("output_tokens", "saída"),
+        ] {
+            usage::metric(&mut text, label, tokens[key].as_u64());
+        }
+        usage::cost(&mut text, frame["total_cost_usd"].as_f64(), Some("USD"));
+        if !text.is_empty() {
+            note(
+                io,
+                Kind::Usage,
+                format!("claude:usage:{}", self.id(frame)),
+                text,
+            );
+        }
+    }
+}
+
+fn block_key(message: &str, index: u64) -> String {
+    format!("claude:block:{message}:{index}")
+}
+fn is_result(t: &str) -> bool {
+    t == "tool_result" || t.ends_with("_tool_result")
+}
+
+fn render(mut block: Value, complete: bool) -> Option<(Kind, String)> {
+    let (kind, text) = match string(&block, "type") {
+        "text" => (Kind::Assistant, block["text"].take()),
+        "thinking" => (Kind::Thought, block["thinking"].take()),
+        "redacted_thinking" => {
+            return Some((Kind::Thought, "Raciocínio omitido pelo modelo.".into()));
+        }
+        "tool_use" | "server_tool_use" | "mcp_tool_use" => {
+            let mut text = format!("{} ({})\n", string(&block, "name"), string(&block, "id"));
+            if complete || block["input"].as_object().is_some_and(|o| !o.is_empty()) {
+                let _ = write!(text, "{}", block["input"]);
+            }
+            return Some((Kind::Tool, text));
+        }
+        t if is_result(t) => {
+            let mut text = format!("Resultado ({})", string(&block, "tool_use_id"));
+            if !block["content"].is_null() {
+                text.push('\n');
+                append_content(&mut text, &block["content"]);
+            }
+            return Some((
+                if block["is_error"] == true {
+                    Kind::Error
+                } else {
+                    Kind::Tool
+                },
+                text,
+            ));
+        }
+        _ => return None,
+    };
+    match text {
+        Value::String(s) if !s.is_empty() => Some((kind, s)),
+        _ => None,
+    }
+}
+
+fn append_content(out: &mut String, value: &Value) {
+    match value {
+        Value::String(s) => out.push_str(s),
+        Value::Array(parts) => {
+            for (i, part) in parts.iter().enumerate() {
+                if i > 0 {
+                    out.push('\n');
+                }
+                append_content(out, part);
+            }
+        }
+        Value::Object(_) => match string(value, "type") {
+            "text" => out.push_str(string(value, "text")),
+            "image" | "document" => {
+                // Don't lay out a base64 image/PDF as megabytes of transcript text.
+                let _ = write!(
+                    out,
+                    "[{}: {}]",
+                    string(value, "type"),
+                    value["source"]["media_type"].as_str().unwrap_or("anexo")
+                );
+            }
+            _ => {
+                let _ = write!(out, "{value}");
+            }
+        },
+        _ => {
+            let _ = write!(out, "{value}");
+        }
+    }
+}

@@ -1,0 +1,391 @@
+use super::{
+    ChatView,
+    timeline::{Face, Inline, Message, Passage},
+};
+use crate::{chat::Kind, chrome::agent_logo, theme::*};
+use gpui::{prelude::*, *};
+
+fn glyph(path: &'static str, color: u32, size: f32) -> Svg {
+    svg()
+        .path(path)
+        .size(px(size))
+        .flex_none()
+        .text_color(rgb(color))
+}
+
+fn chevron(expanded: bool) -> Svg {
+    glyph(
+        if expanded {
+            "icons/chevron-down.svg"
+        } else {
+            "icons/chevron-right.svg"
+        },
+        MUTED,
+        12.,
+    )
+}
+
+fn disclosure(
+    row: Stateful<Div>,
+    id: usize,
+    expanded: bool,
+    cx: &mut Context<ChatView>,
+) -> Stateful<Div> {
+    row.role(Role::Button)
+        .aria_expanded(expanded)
+        .tab_index(0)
+        .cursor_pointer()
+        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+        .focus_visible(|s| s.bg(rgb(FOCUS)).text_color(rgb(TEXT)))
+        .on_click(cx.listener(move |view, _, _, cx| {
+            view.timeline.toggle(id);
+            cx.notify();
+        }))
+}
+
+fn passage((index, passage): (usize, &Passage)) -> Stateful<Div> {
+    let line = div()
+        .id(("chat-passage", index))
+        .role(Role::Label)
+        .aria_label(passage.text.clone())
+        .min_w_0()
+        .w_full();
+    match passage.face {
+        Face::Prose => line.text_size(px(14.)).line_height(px(22.)),
+        Face::Heading => line
+            .pt(px(6.))
+            .pb(px(2.))
+            .text_size(px(15.))
+            .line_height(px(23.))
+            .font_weight(FontWeight::SEMIBOLD),
+        Face::Code | Face::Language => line
+            .px(px(12.))
+            .border_l_2()
+            .border_color(rgb(FOCUS))
+            .bg(rgb(RAISED))
+            .font_family("Consolas")
+            .when(passage.face == Face::Language, |d| {
+                d.pt(px(4.)).text_color(rgb(ACCENT)).text_size(px(11.))
+            })
+            .when(passage.face == Face::Code, |d| {
+                d.text_size(px(13.)).line_height(px(20.))
+            }),
+    }
+    .child(if passage.spans.is_empty() {
+        passage.text.clone().into_any_element()
+    } else {
+        StyledText::new(passage.text.clone())
+            .with_highlights(passage.spans.iter().map(|(span, style)| {
+                let highlight = match style {
+                    Inline::Strong => HighlightStyle {
+                        font_weight: Some(FontWeight::SEMIBOLD),
+                        ..Default::default()
+                    },
+                    Inline::Code => HighlightStyle {
+                        color: Some(rgb(ACCENT).into()),
+                        background_color: Some(rgb(RAISED).into()),
+                        ..Default::default()
+                    },
+                };
+                (span.clone(), highlight)
+            }))
+            .into_any_element()
+    })
+}
+
+fn work_summary(message: &mut Message, id: usize, cx: &mut Context<ChatView>) -> Div {
+    let label = message.part(0);
+    let row = div()
+        .id(("chat-work", id))
+        .role(Role::Group)
+        .aria_label(label.clone())
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(5.))
+        .py(px(4.))
+        .rounded(px(5.))
+        .text_color(rgb(MUTED))
+        .text_size(px(13.))
+        .font_weight(FontWeight::MEDIUM)
+        .when(message.has_activity, |d| {
+            disclosure(d, id, message.expanded, cx).child(chevron(message.expanded))
+        })
+        .child(label);
+    div().pt(px(12.)).flex().child(row)
+}
+
+fn tool_status(raw: &str) -> Option<(&'static str, u32)> {
+    Some(match raw {
+        "pending" => ("Pendente", GIT_MODIFIED),
+        "in_progress" => ("Em andamento", ACCENT),
+        "completed" => ("Concluído", GIT_ADDED),
+        "failed" => ("Falhou", GIT_DELETED),
+        "cancelled" => ("Cancelado", MUTED),
+        _ => return None,
+    })
+}
+
+fn tool_header(line: &str) -> (SharedString, Option<(&'static str, u32)>, &'static str) {
+    let line = line.trim();
+    let (title, status) = if let Some((title, raw)) = line.rsplit_once(" · ")
+        && let Some(status) = tool_status(raw)
+    {
+        (title, Some(status))
+    } else {
+        (line, None)
+    };
+    let (title, kind) = title
+        .strip_suffix(']')
+        .and_then(|s| s.rsplit_once(" ["))
+        .filter(|(_, kind)| {
+            matches!(
+                *kind,
+                "read"
+                    | "edit"
+                    | "delete"
+                    | "move"
+                    | "search"
+                    | "execute"
+                    | "think"
+                    | "fetch"
+                    | "switch_mode"
+                    | "other"
+            )
+        })
+        .unwrap_or((title, ""));
+    let file_icon = "icons/file-text.svg";
+    let (title, icon) = if let Some((verb, target)) = title.split_once(':')
+        && let Some(action) = match verb.trim() {
+            "read" => Some("Ler"),
+            "write" => Some("Escrever"),
+            "edit" => Some("Editar"),
+            "search" => Some("Buscar"),
+            "delete" => Some("Excluir"),
+            "move" => Some("Mover"),
+            _ => None,
+        }
+        && !target.trim().is_empty()
+    {
+        (
+            format!("{action} {}", target.trim()).into(),
+            if kind == "read" {
+                file_icon
+            } else {
+                "icons/wrench.svg"
+            },
+        )
+    } else if kind == "read" {
+        (title.into(), file_icon)
+    } else {
+        (title.into(), "icons/wrench.svg")
+    };
+    (title, status, icon)
+}
+
+fn activity(message: &mut Message, id: usize, part: usize, cx: &mut Context<ChatView>) -> Div {
+    let tool = message.kind == Kind::Tool;
+    let expanded = message.expanded;
+    let mut detail = tool.then(|| message.part(part));
+    let mut trail = div()
+        .ml(px(11.))
+        .border_l_1()
+        .border_color(rgb(LINE))
+        .pl(px(10.))
+        .min_w_0()
+        .flex()
+        .flex_col();
+    if part == 0 {
+        let (title, status, icon) = if let Some(body) = detail.take() {
+            let (header, rest) = body.split_once('\n').unwrap_or((&body, ""));
+            if expanded && !rest.is_empty() {
+                detail = Some(rest.into());
+            }
+            tool_header(header)
+        } else {
+            let preview: SharedString = message.preview().into();
+            (preview, None, "icons/brain.svg")
+        };
+        let label = if tool { "Ferramenta" } else { "Raciocínio" };
+        let description = status.map_or_else(
+            || title.clone(),
+            |(status, _)| format!("{title}, {status}").into(),
+        );
+        let row = div()
+            .id(("chat-fold", id))
+            .aria_label(format!(
+                "{} {label}: {description}",
+                if expanded { "Recolher" } else { "Expandir" }
+            ))
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(7.))
+            .px(px(5.))
+            .py(px(4.))
+            .rounded(px(4.))
+            .text_color(rgb(MUTED));
+        let primary = if (!tool && expanded) || title.is_empty() {
+            label.into()
+        } else {
+            title
+        };
+        trail = trail.child(
+            disclosure(row, id, expanded, cx)
+                .child(glyph(icon, MUTED, 13.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .text_size(px(13.))
+                        .line_height(px(19.))
+                        .when(!expanded, |d| d.truncate())
+                        .child(primary),
+                )
+                .when_some(status, |d, (label, color)| {
+                    d.child(
+                        div()
+                            .flex_none()
+                            .text_size(px(11.))
+                            .text_color(rgb(color))
+                            .child(label),
+                    )
+                })
+                .child(chevron(expanded)),
+        );
+    }
+    if expanded {
+        let body = div()
+            .min_w_0()
+            .ml(px(25.))
+            .text_color(rgb(MUTED))
+            .when(message.last_part(part), |d| d.pb(px(4.)));
+        if tool {
+            if let Some(text) = detail.filter(|s| !s.is_empty()) {
+                trail = trail.child(
+                    body.font_family("Consolas")
+                        .text_size(px(12.))
+                        .line_height(px(18.))
+                        .child(text!(id = "chat-tool-detail", text)),
+                );
+            }
+        } else {
+            trail = trail.child(
+                body.flex()
+                    .flex_col()
+                    .children(message.passages(part).iter().enumerate().map(passage)),
+            );
+        }
+    }
+    trail
+}
+
+impl ChatView {
+    pub(super) fn row(&mut self, row: usize, scale: f32, cx: &mut Context<Self>) -> AnyElement {
+        let (id, part, message) = self.timeline.row(row);
+        let first = part == 0;
+        let last = message.last_part(part);
+        let col = div().min_w_0().w_full().max_w(px(780.));
+        let content = match message.kind {
+            Kind::User => {
+                // Short prompts size to their words. Multi-part bubbles keep one trailing edge
+                // and one width, even if a subsequent virtual fragment contains just one word.
+                let bubble = div()
+                    .min_w_0()
+                    .max_w(relative(0.82))
+                    .when(!first || !last, |d| d.w(relative(0.82)))
+                    .px(px(14.))
+                    .bg(rgb(ACCENT_SOFT))
+                    .when(first, |d| {
+                        d.pt(px(9.)).rounded_tl(px(14.)).rounded_tr(px(14.))
+                    })
+                    .when(last, |d| {
+                        d.pb(px(9.)).rounded_bl(px(14.)).rounded_br(px(4.))
+                    })
+                    .text_size(px(14.))
+                    .line_height(px(21.))
+                    .child(message.part(part));
+                col.id(("chat-prompt", row))
+                    .role(Role::Group)
+                    .aria_label("Sua mensagem")
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .when(first, |d| d.pt(px(16.)))
+                    .child(bubble)
+                    .into_any_element()
+            }
+            Kind::Assistant => {
+                let answer = col.flex().flex_col().when(first, |d| {
+                    d.pt(px(16.)).child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.))
+                            .pb(px(4.))
+                            .child(agent_logo(self.tool, 16., scale))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(self.tool),
+                            ),
+                    )
+                });
+                answer
+                    .children(message.passages(part).iter().enumerate().map(passage))
+                    .into_any_element()
+            }
+            Kind::Work => col.child(work_summary(message, id, cx)).into_any_element(),
+            Kind::Thought | Kind::Tool => col
+                .child(activity(message, id, part, cx))
+                .into_any_element(),
+            Kind::Usage => col
+                .pt(px(6.))
+                .flex()
+                .items_center()
+                .gap(px(6.))
+                .text_color(rgb(MUTED))
+                .text_size(px(11.))
+                .line_height(px(16.))
+                .child(glyph("icons/activity.svg", MUTED, 12.))
+                .child(div().min_w_0().child(message.part(part)))
+                .into_any_element(),
+            Kind::Info | Kind::Error => {
+                let error = message.kind == Kind::Error;
+                col.flex()
+                    .items_start()
+                    .gap(px(7.))
+                    .when(first, |d| {
+                        let icon = if error {
+                            "icons/triangle-alert.svg"
+                        } else {
+                            "icons/info.svg"
+                        };
+                        d.pt(px(11.)).child(div().pt(px(3.)).child(glyph(
+                            icon,
+                            if error { GIT_DELETED } else { MUTED },
+                            13.,
+                        )))
+                    })
+                    .when(!first, |d| d.pl(px(20.)))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .text_size(px(12.))
+                            .line_height(px(19.))
+                            .text_color(rgb(if error { GIT_DELETED } else { MUTED }))
+                            .child(message.part(part)),
+                    )
+                    .into_any_element()
+            }
+        };
+        div()
+            .id(("chat-row", row))
+            .w_full()
+            .px(px(16.))
+            .flex()
+            .justify_center()
+            .child(content)
+            .into_any_element()
+    }
+}

@@ -1,5 +1,6 @@
 use crate::{
     Phoenix, Session,
+    chat_view::ChatView,
     document::{Document, DocumentChanged},
     modal::confirm,
     patch_view::PatchView,
@@ -17,6 +18,11 @@ pub(crate) enum Content {
     Terminal {
         tool: &'static str,
         session: Session,
+    },
+    Chat {
+        tool: &'static str,
+        view: Entity<ChatView>,
+        _closed: Subscription,
     },
     File {
         path: PathBuf,
@@ -57,7 +63,14 @@ impl Tab {
     fn as_terminal(&self) -> Option<(&'static str, &Session)> {
         match &self.content {
             Content::Terminal { tool, session } => Some((tool, session)),
-            Content::File { .. } | Content::Diff { .. } => None,
+            _ => None,
+        }
+    }
+    fn live(&self, cx: &App) -> Option<(&'static str, Option<u32>)> {
+        match &self.content {
+            Content::Terminal { tool, session } if session.running() => Some((tool, session.pid)),
+            Content::Chat { tool, view, .. } if view.read(cx).running() => Some((tool, view.read(cx).pid())),
+            _ => None,
         }
     }
 }
@@ -69,31 +82,34 @@ impl Phoenix {
     pub(crate) fn session(&self) -> Option<&Session> {
         self.current_tab()?.as_terminal().map(|(_, s)| s)
     }
-    pub(crate) fn terminals(&self) -> impl Iterator<Item = (&Path, &'static str, &Session)> {
-        self.terminal_tabs().map(|(dir, _, tool, session)| (dir, tool, session))
-    }
-    pub(crate) fn terminal_tabs(&self) -> impl Iterator<Item = (&Path, u64, &'static str, &Session)> {
+    pub(crate) fn live_sessions<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Path, u64, &'static str, Option<u32>)> + 'a {
         std::iter::once((&self.directory, &self.tabs))
             .chain(
                 self.parked
                     .iter()
                     .map(|(folder, group)| (folder, &group.items)),
             )
-            .flat_map(|(dir, tabs)| {
+            .flat_map(move |(dir, tabs)| {
                 tabs.iter()
-                    .filter_map(move |t| t.as_terminal().map(|(n, s)| (dir.as_path(), t.id, n, s)))
+                    .filter_map(move |t| t.live(cx).map(|(n, pid)| (dir.as_path(), t.id, n, pid)))
             })
+    }
+    pub(crate) fn active_chat(&self) -> Option<&Entity<ChatView>> {
+        match &self.current_tab()?.content {
+            Content::Chat { view, .. } => Some(view),
+            _ => None,
+        }
     }
     pub(crate) fn active_document(&self) -> Option<Entity<Document>> {
         match &self.current_tab()?.content {
             Content::File { view, .. } => Some(view.clone()),
-            Content::Terminal { .. } | Content::Diff { .. } => None,
+            _ => None,
         }
     }
     pub(crate) fn active_diff(&self) -> Option<&Entity<PatchView>> {
         match &self.current_tab()?.content {
             Content::Diff { view, .. } => Some(view),
-            Content::File { .. } | Content::Terminal { .. } => None,
+            _ => None,
         }
     }
 
@@ -219,23 +235,18 @@ impl Phoenix {
         {
             self.notice = e.to_string();
         }
-        w.focus(
-            if self.session().is_some() {
-                &self.focus
-            } else {
-                &self.workspace_focus
-            },
-            cx,
-        );
+        if let Some(view) = self.active_chat().cloned() {
+            view.update(cx, |chat, cx| chat.focus(w, cx));
+        } else {
+            w.focus(if self.session().is_some() { &self.focus } else { &self.workspace_focus }, cx);
+        }
         cx.notify();
     }
     pub(crate) fn close_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
         };
-        if let Some((tool, s)) = tab.as_terminal()
-            && s.running()
-        {
+        if let Some((tool, _)) = tab.live(cx) {
             confirm(
                 "Fechar a sessão em execução?",
                 &format!("{tool} #{id} será encerrado em {}.", self.directory.display()),
@@ -285,10 +296,11 @@ impl Phoenix {
         let keep = (!matches!(which, Closing::All)).then_some(id);
         let mut losses = Vec::new();
         for tab in self.tabs.iter().filter(|t| ids.contains(&t.id)) {
+            if let Some((tool, _)) = tab.live(cx) {
+                losses.push(format!("{tool} #{} será encerrado", tab.id));
+                continue;
+            }
             match &tab.content {
-                Content::Terminal { tool, session } if session.running() => {
-                    losses.push(format!("{tool} #{} será encerrado", tab.id))
-                }
                 Content::File { title, view, .. } if view.read(cx).dirty() => {
                     losses.push(format!("{title} tem alterações não salvas"))
                 }

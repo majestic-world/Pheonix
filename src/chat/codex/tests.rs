@@ -1,0 +1,188 @@
+use super::{Action, Agent, Driver, Event, Kind, Wire};
+use crate::chat::Protocol;
+use serde_json::json;
+use std::path::Path;
+
+#[test]
+fn cancellation_before_acknowledgement_preserves_the_thread_for_the_next_turn() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, _events) = Wire::test();
+    d.thread = "conversation".into();
+    d.action(Action::Send("first".into()), &mut io);
+    let start = io.test_frames().remove(0);
+    d.action(Action::Cancel, &mut io);
+    assert!(io.test_frames().is_empty());
+    d.frame(
+        json!({"id":start["id"],"result":{"turn":{"id":"turn1"}}}),
+        &mut io,
+    );
+    let interrupt = io.test_frames().remove(0);
+    assert_eq!(interrupt["method"], "turn/interrupt");
+    assert_eq!(
+        interrupt["params"],
+        json!({"threadId":"conversation","turnId":"turn1"})
+    );
+    d.frame(json!({"method":"turn/completed","params":{"threadId":"conversation","turn":{"id":"turn1","status":"interrupted"}}}),&mut io);
+    d.action(Action::Send("second".into()), &mut io);
+    let next = io.test_frames().remove(0);
+    assert_eq!(next["method"], "turn/start");
+    assert_eq!(next["params"]["threadId"], "conversation");
+    assert_eq!(next["params"]["input"][0]["text"], "second");
+}
+
+#[test]
+fn command_approval_requires_an_offered_choice_and_preserves_rpc_id_type() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.frame(json!({"method":"item/commandExecution/requestApproval","id":"7","params":{"command":"echo hello","availableDecisions":["decline","cancel"]}}),&mut io);
+    let Event::Ask { id, choices, .. } = events.try_recv().unwrap() else {
+        panic!("expected approval prompt")
+    };
+    assert!(!choices.iter().any(|choice| choice.id == "accept"));
+    d.action(
+        Action::Reply {
+            id: id.clone(),
+            choice: "accept".into(),
+        },
+        &mut io,
+    );
+    assert!(io.test_frames().is_empty());
+    d.action(
+        Action::Reply {
+            id,
+            choice: "decline".into(),
+        },
+        &mut io,
+    );
+    assert_eq!(
+        io.test_frames(),
+        vec![json!({"id":"7","result":{"decision":"decline"}})]
+    );
+}
+
+#[test]
+fn questions_wait_for_all_answers_before_replying() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.frame(json!({"method":"item/tool/requestUserInput","id":42,"params":{"questions":[{"id":"color","question":"Color?","options":[{"label":"Red"}]},{"id":"name","question":"Name?"}]}}),&mut io);
+    let Event::Ask { id, .. } = events.try_recv().unwrap() else {
+        panic!("expected first question")
+    };
+    d.action(
+        Action::Reply {
+            id: id.clone(),
+            choice: "Red".into(),
+        },
+        &mut io,
+    );
+    assert!(io.test_frames().is_empty());
+    let Event::Ask { title, choices, .. } = events.try_recv().unwrap() else {
+        panic!("expected next question")
+    };
+    assert!(title.contains("Name?"));
+    assert!(choices.is_empty());
+    d.action(
+        Action::Reply {
+            id,
+            choice: "Phoenix".into(),
+        },
+        &mut io,
+    );
+    assert_eq!(
+        io.test_frames(),
+        vec![
+            json!({"id":42,"result":{"answers":{"color":{"answers":["Red"]},"name":{"answers":["Phoenix"]}}}})
+        ]
+    );
+}
+
+#[test]
+fn model_switch_clears_unavailable_tier_and_uses_supported_reasoning() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, _events) = Wire::test();
+    d.thread = "session".into();
+    d.model = "first".into();
+    d.pending.insert(90, "model/list");
+    d.frame(json!({"id":90,"result":{"data":[
+        {"model":"first","defaultReasoningEffort":"high","supportedReasoningEfforts":[{"reasoningEffort":"high"}],"serviceTiers":[{"id":"priority","name":"Rápido"}]},
+        {"model":"second","defaultReasoningEffort":"low","supportedReasoningEfforts":[{"reasoningEffort":"low"},{"reasoningEffort":"medium"}]}
+    ]}}),&mut io);
+    let set = |key: &str, value: &str| Action::Set {
+        key: key.into(),
+        value: value.into(),
+    };
+    d.action(set("tier", "priority"), &mut io);
+    d.action(set("summary", "detailed"), &mut io);
+    d.action(Action::Send("first".into()), &mut io);
+    let first = io.test_frames().remove(0);
+    assert_eq!(first["params"]["serviceTierForTurn"], "priority");
+    d.frame(
+        json!({"id":first["id"],"result":{"turn":{"id":"1"}}}),
+        &mut io,
+    );
+    d.frame(
+        json!({"method":"turn/completed","params":{"turn":{"id":"1"}}}),
+        &mut io,
+    );
+    d.action(set("model", "second"), &mut io);
+    d.action(set("effort", "high"), &mut io);
+    assert_eq!(d.effort, "low");
+    d.action(set("effort", "medium"), &mut io);
+    d.action(set("schema", r#"{"type":"object"}"#), &mut io);
+    d.action(Action::Send("second".into()), &mut io);
+    let second = io.test_frames().remove(0);
+    let params = &second["params"];
+    assert_eq!(params["model"], "second");
+    assert_eq!(params["effort"], "medium");
+    assert_eq!(params["summary"], "detailed");
+    assert_eq!(params["outputSchema"], json!({"type":"object"}));
+    assert!(params.get("serviceTierForTurn").is_none());
+}
+
+#[test]
+fn streamed_command_is_reconciled_with_final_output_and_usage_is_thread_scoped() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.thread = "current".into();
+    d.frame(json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"current","itemId":"cmd","delta":"Hel"}}),&mut io);
+    let Event::Text {
+        key: stream,
+        kind: Kind::Tool,
+        append: true,
+        ..
+    } = events.try_recv().unwrap()
+    else {
+        panic!("expected streamed command output")
+    };
+    d.frame(json!({"method":"item/completed","params":{"threadId":"current","item":{"type":"commandExecution","id":"cmd","command":"echo Hello","status":"completed","aggregatedOutput":"Hello","exitCode":0}}}),&mut io);
+    let _status = events.try_recv().unwrap();
+    let Event::Text {
+        key,
+        text,
+        kind: Kind::Tool,
+        append: false,
+    } = events.try_recv().unwrap()
+    else {
+        panic!("expected authoritative snapshot")
+    };
+    assert_eq!(key, stream);
+    assert_eq!(text, "Hello");
+    for thread in ["other", "current"] {
+        d.frame(json!({"method":"thread/tokenUsage/updated","params":{"threadId":thread,"turnId":"turn","tokenUsage":{"total":{"totalTokens":15400},"last":{"inputTokens":1100,"outputTokens":20},"modelContextWindow":8192}}}),&mut io);
+    }
+    let Event::Text {
+        key,
+        text,
+        kind: Kind::Usage,
+        append: false,
+    } = events.try_recv().unwrap()
+    else {
+        panic!("expected usage summary")
+    };
+    assert_eq!(key, "turn:tokens");
+    assert_eq!(
+        text,
+        "Tokens · entrada: 1.100 · saída: 20 · total da conversa: 15.400 · janela de contexto: 8.192"
+    );
+    assert!(events.try_recv().is_err());
+}

@@ -1,0 +1,317 @@
+use super::*;
+
+fn driver() -> (Driver, Wire, async_channel::Receiver<Event>) {
+    let (io, events) = Wire::test();
+    (Driver::new(Agent::Claude, Path::new(".")), io, events)
+}
+
+fn success(id: &Value, data: Value) -> Value {
+    json!({"type":"control_response","response":{"request_id":id,"subtype":"success","response":data}})
+}
+
+#[test]
+fn effort_uses_active_model_capabilities_and_reports_the_applied_level() {
+    let (mut d, mut io, events) = driver();
+    d.start(&mut io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(success(&init["request_id"], json!({"models":[
+        {"value":"a","resolvedModel":"claude-a","displayName":"A","supportedEffortLevels":["low","max"]},
+        {"value":"b","displayName":"B","supportsEffort":false}]
+    })), &mut io);
+    let read = io.test_frames().pop().unwrap();
+    d.frame(
+        success(
+            &read["request_id"],
+            json!({"applied":{"model":"claude-a","effort":"low"}}),
+        ),
+        &mut io,
+    );
+    let settings = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|e| match e {
+            Event::Options(s) => Some(s),
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    let effort = settings.iter().find(|s| s.key == "effort").unwrap();
+    assert_eq!(effort.value, "low");
+    assert_eq!(
+        effort
+            .choices
+            .iter()
+            .map(|c| c.id.as_str())
+            .collect::<Vec<_>>(),
+        ["low", "max"]
+    );
+    d.action(
+        Action::Set {
+            key: "effort".into(),
+            value: "high".into(),
+        },
+        &mut io,
+    );
+    assert!(io.test_frames().is_empty());
+    d.action(
+        Action::Set {
+            key: "effort".into(),
+            value: "max".into(),
+        },
+        &mut io,
+    );
+    let change = io.test_frames().pop().unwrap();
+    assert_eq!(
+        change["request"],
+        json!({"subtype":"apply_flag_settings","settings":{"effortLevel":"max"}})
+    );
+    d.frame(success(&change["request_id"], json!({})), &mut io);
+    let read = io.test_frames().pop().unwrap();
+    d.frame(
+        success(
+            &read["request_id"],
+            json!({"applied":{"model":"claude-a","effort":"low"}}),
+        ),
+        &mut io,
+    );
+    let latest = std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|e| match e {
+            Event::Options(s) => Some(s),
+            _ => None,
+        })
+        .last()
+        .unwrap();
+    assert_eq!(
+        latest.iter().find(|s| s.key == "effort").unwrap().value,
+        "low"
+    );
+}
+
+#[test]
+fn permission_is_scoped_to_the_displayed_request_and_cannot_be_replayed() {
+    let (mut d, mut io, events) = driver();
+    let ask = |id: &str, path: &str| {
+        json!({"type":"control_request","request_id":id,"request":{
+        "subtype":"can_use_tool","tool_name":"Read","input":{"file_path":path},"tool_use_id":"tool1"}})
+    };
+    let ui_id = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|e| match e {
+                Event::Ask { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    d.frame(ask("one", "file-a"), &mut io);
+    let stale = ui_id();
+    assert!(io.test_frames().is_empty());
+    d.frame(
+        json!({"type":"control_cancel_request","request_id":"one"}),
+        &mut io,
+    );
+    d.frame(ask("two", "file-b"), &mut io);
+    let current = ui_id();
+    d.action(
+        Action::Reply {
+            id: stale,
+            choice: "allow".into(),
+        },
+        &mut io,
+    );
+    assert!(io.test_frames().is_empty());
+    d.action(
+        Action::Reply {
+            id: current.clone(),
+            choice: "allow".into(),
+        },
+        &mut io,
+    );
+    let reply = io.test_frames().pop().unwrap();
+    assert_eq!(reply["response"]["request_id"], "two");
+    assert_eq!(
+        reply["response"]["response"],
+        json!({"behavior":"allow","updatedInput":{"file_path":"file-b"}})
+    );
+    d.action(
+        Action::Reply {
+            id: current,
+            choice: "allow".into(),
+        },
+        &mut io,
+    );
+    assert!(io.test_frames().is_empty());
+}
+
+#[test]
+fn partial_and_per_block_snapshots_do_not_duplicate_or_overwrite_other_blocks() {
+    let (mut d, mut io, events) = driver();
+    let start = json!({"type":"message_start","message":{"id":"msg1"}});
+    d.frame(json!({"type":"stream_event","event":start}), &mut io);
+    for (index, tag, field, text) in [
+        (0, "thinking", "thinking", "Reason"),
+        (1, "text", "text", "Hello"),
+    ] {
+        let start = json!({"type":"content_block_start","index":index,"content_block":{"type":tag, (field):""}});
+        let delta = json!({"type":"content_block_delta","index":index,"delta":{"type":format!("{tag}_delta"), (field):text}});
+        d.frame(json!({"type":"stream_event","event":start}), &mut io);
+        d.frame(json!({"type":"stream_event","event":delta}), &mut io);
+        d.frame(json!({"type":"assistant","message":{"id":"msg1","content":[{"type":tag,(field):text}]}}), &mut io);
+    }
+    d.frame(
+        json!({"type":"result","subtype":"success","result":"Hello","usage":{"input_tokens":19173,"output_tokens":42}}),
+        &mut io,
+    );
+    let mut rows = HashMap::<String, (Kind, String)>::new();
+    let mut ended = false;
+    while let Ok(e) = events.try_recv() {
+        match e {
+            Event::Text {
+                key,
+                kind,
+                text,
+                append,
+            } => {
+                let row = rows.entry(key).or_insert_with(|| (kind, String::new()));
+                if !append {
+                    row.1.clear();
+                }
+                row.1.push_str(&text);
+            }
+            Event::Busy(false) => ended = true,
+            _ => {}
+        }
+    }
+    assert!(ended);
+    assert_eq!(rows.len(), 3);
+    assert!(
+        rows.values()
+            .any(|(k, s)| *k == Kind::Usage && s == "Tokens · entrada: 19.173 · saída: 42")
+    );
+    assert!(
+        rows.values()
+            .any(|(k, s)| *k == Kind::Thought && s == "Reason")
+    );
+    assert!(
+        rows.values()
+            .any(|(k, s)| *k == Kind::Assistant && s == "Hello")
+    );
+}
+
+#[test]
+fn interruption_does_not_approve_an_outstanding_request_or_end_the_session() {
+    let (mut d, mut io, events) = driver();
+    d.start(&mut io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(success(&init["request_id"], json!({})), &mut io);
+    io.test_frames();
+    d.action(Action::Send("first".into()), &mut io);
+    assert_eq!(io.test_frames()[0]["message"]["content"], "first");
+    d.frame(
+        json!({"type":"control_request","request_id":"p","request":{
+        "subtype":"can_use_tool","tool_name":"Write","input":{"file_path":"a","content":"b"}}}),
+        &mut io,
+    );
+    let ui = std::iter::from_fn(|| events.try_recv().ok())
+        .find_map(|e| match e {
+            Event::Ask { id, .. } => Some(id),
+            _ => None,
+        })
+        .unwrap();
+    d.action(Action::Cancel, &mut io);
+    let sent = io.test_frames();
+    assert_eq!(sent[0]["request"]["subtype"], "interrupt");
+    assert_eq!(sent[1]["response"]["response"]["behavior"], "deny");
+    d.action(
+        Action::Reply {
+            id: ui,
+            choice: "allow".into(),
+        },
+        &mut io,
+    );
+    assert!(io.test_frames().is_empty());
+    d.frame(success(&sent[0]["request_id"], json!({})), &mut io);
+    d.frame(
+        json!({"type":"result","subtype":"success","terminal_reason":"aborted_tools"}),
+        &mut io,
+    );
+    d.action(Action::Send("follow-up".into()), &mut io);
+    assert_eq!(io.test_frames()[0]["message"]["content"], "follow-up");
+}
+
+#[test]
+fn clarifying_questions_return_the_actual_answers_in_one_response() {
+    let (mut d, mut io, events) = driver();
+    d.frame(json!({"type":"control_request","request_id":"questions","request":{
+        "subtype":"can_use_tool","tool_name":"AskUserQuestion","requires_user_interaction":true,"input":{"questions":[
+            {"question":"Which?","options":[{"label":"A"},{"label":"B"}],"multiSelect":false},
+            {"question":"Extras?","options":[{"label":"C"},{"label":"D"}],"multiSelect":true}
+        ]}}}), &mut io);
+    let next_ask = || {
+        std::iter::from_fn(|| events.try_recv().ok())
+            .find_map(|e| match e {
+                Event::Ask { id, .. } => Some(id),
+                _ => None,
+            })
+            .unwrap()
+    };
+    d.action(
+        Action::Reply {
+            id: next_ask(),
+            choice: "item:1".into(),
+        },
+        &mut io,
+    );
+    assert!(io.test_frames().is_empty());
+    d.action(
+        Action::Reply {
+            id: next_ask(),
+            choice: "C, D".into(),
+        },
+        &mut io,
+    );
+    let answer = io.test_frames().pop().unwrap();
+    assert_eq!(answer["response"]["request_id"], "questions");
+    assert_eq!(
+        answer["response"]["response"]["updatedInput"]["answers"],
+        json!({"Which?":"B","Extras?":"C, D"})
+    );
+}
+
+#[test]
+fn tool_results_preserve_text_without_rendering_binary_data_and_api_errors_remain_visible() {
+    let (mut d, mut io, events) = driver();
+    d.frame(json!({"type":"user","uuid":"tool-output","message":{"content":[{
+        "type":"tool_result","tool_use_id":"read1","content":[
+            {"type":"text","text":"preview follows"},
+            {"type":"image","source":{"type":"base64","media_type":"image/png","data":"BINARY_PAYLOAD"}}
+        ]
+    }]}}), &mut io);
+    d.frame(json!({"type":"result","subtype":"success","is_error":true,"errors":[],"result":"Rate limit exceeded","total_cost_usd":0}), &mut io);
+    let mut tool = String::new();
+    let mut error = String::new();
+    let mut usage = String::new();
+    while let Ok(event) = events.try_recv() {
+        match event {
+            Event::Text {
+                kind: Kind::Tool,
+                text,
+                ..
+            } => tool = text,
+            Event::Text {
+                kind: Kind::Error,
+                text,
+                ..
+            } => error = text,
+            Event::Text {
+                kind: Kind::Usage,
+                text,
+                ..
+            } => usage = text,
+            _ => {}
+        }
+    }
+    assert!(
+        tool.contains("read1") && tool.contains("preview follows") && tool.contains("image/png")
+    );
+    assert!(!tool.contains("BINARY_PAYLOAD"));
+    assert_eq!(error, "Rate limit exceeded");
+    assert_eq!(usage, "US$ 0,00");
+}

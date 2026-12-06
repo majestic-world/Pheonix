@@ -124,6 +124,25 @@ impl Phoenix {
         cx.notify();
     }
 
+    fn agent_mode_card(&self, cx: &Context<Self>) -> Div {
+        let mut modes = card("Interface dos agentes", "Escolha como abrir novas sessões. As abas abertas não mudam e o PowerShell continua como terminal.");
+        for (id, title, detail, chat) in [
+            ("mode-terminal", "Terminal", "Interface original da CLI (padrão).", false),
+            ("mode-chat", "Chat", "Conversa com controles do agente, raciocínio e ferramentas.", true),
+        ] {
+            modes = modes.child(choice(id, title, detail.into(), self.prefs.agent_chat == chat, true)
+                .tab_index(0)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if v.prefs.agent_chat != chat {
+                        v.prefs.agent_chat = chat;
+                        v.persist();
+                        cx.notify();
+                    }
+                })));
+        }
+        modes
+    }
+
     fn powershell_card(&self, cx: &Context<Self>) -> Div {
         let scanning = self.shells.is_none();
         let found = |family: Family| {
@@ -403,6 +422,7 @@ impl Phoenix {
                                     .child("Salvas automaticamente em %LOCALAPPDATA%\\Phoenix IDE\\projects.json."),
                             ),
                     )
+                    .child(self.agent_mode_card(cx))
                     .child(self.powershell_card(cx))
                     .child(self.worktree_card(cx))
                     .child(

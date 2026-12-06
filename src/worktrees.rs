@@ -228,12 +228,12 @@ pub struct Creator {
 }
 
 impl Phoenix {
-    pub fn uses_folder(&self, path: &Path) -> bool {
+    fn uses_folder(&self, path: &Path, cx: &App) -> bool {
         let inside = |p: &Path| {
             p.ancestors()
                 .any(|a| same_file::is_same_file(a, path).unwrap_or(true))
         };
-        self.terminals().any(|(dir, _, s)| s.running() && inside(dir))
+        self.live_sessions(cx).any(|(dir, ..)| inside(dir))
     }
 
     /// Read a project's worktrees in the background; the rail keeps the last listing meanwhile.
@@ -445,7 +445,7 @@ impl Phoenix {
     /// Ask, then remove a clean linked worktree; its branch stays.
     pub fn remove_tree(&mut self, root: PathBuf, tree: Tree, w: &mut Window, cx: &mut Context<Self>) {
         const BUSY: &str = "Encerre as sessões desta worktree antes de removê-la.";
-        if self.uses_folder(&tree.path) {
+        if self.uses_folder(&tree.path, cx) {
             self.notice = BUSY.into();
             cx.notify();
             return;
@@ -462,7 +462,7 @@ impl Phoenix {
             w,
             cx,
             move |v, w, cx| {
-                if v.uses_folder(&tree.path) {
+                if v.uses_folder(&tree.path, cx) {
                     v.notice = BUSY.into();
                     cx.notify();
                     return;

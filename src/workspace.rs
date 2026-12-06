@@ -22,6 +22,8 @@ use std::{
 pub struct Preferences {
     pub folders: Vec<PathBuf>,
     pub current: Option<PathBuf>,
+    /// New agent tabs use the structured chat instead of their terminal UI.
+    pub agent_chat: bool,
     #[serde(deserialize_with = "read_programs")]
     pub programs: [Option<PathBuf>; TOOLS.len()],
     /// Folder that holds new worktrees as `<folder>\<project>\<name>`; `None` is
@@ -388,9 +390,9 @@ impl Phoenix {
         }
         let inside = |path: &Path| folders.iter().any(|f| path.starts_with(f));
         let mut losses: Vec<String> = self
-            .terminals()
-            .filter(|(dir, _, s)| s.running() && inside(dir))
-            .map(|(dir, name, _)| format!("{name} · {}", dir.display()))
+            .live_sessions(cx)
+            .filter(|(dir, ..)| inside(dir))
+            .map(|(dir, _, name, _)| format!("{name} · {}", dir.display()))
             .collect();
         losses.extend(
             self.unsaved_documents(cx)
@@ -466,9 +468,8 @@ impl Phoenix {
     }
     pub fn may_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let active: Vec<_> = self
-            .terminals()
-            .filter(|(_, _, s)| s.running())
-            .map(|(dir, name, _)| format!("{name} · {}", dir.display()))
+            .live_sessions(cx)
+            .map(|(dir, _, name, _)| format!("{name} · {}", dir.display()))
             .collect();
         let unsaved = self.unsaved_documents(cx);
         if active.is_empty() && unsaved.is_empty() {
@@ -573,10 +574,8 @@ impl Phoenix {
             );
         }
         let mut running: HashMap<&Path, usize> = HashMap::new();
-        for (dir, _, session) in self.terminals() {
-            if session.running() {
-                *running.entry(dir).or_default() += 1;
-            }
+        for (dir, ..) in self.live_sessions(cx) {
+            *running.entry(dir).or_default() += 1;
         }
         for (i, root) in self.prefs.folders.iter().enumerate() {
             projects = projects.child(self.project_group(i, root, &running, cx));
@@ -932,8 +931,7 @@ impl Phoenix {
 
     pub fn toggle_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.settings {
-            self.settings = false;
-            cx.notify();
+            self.activate_tab(self.active, w, cx);
         } else {
             self.open_settings(w, cx);
         }
@@ -1019,6 +1017,16 @@ impl Phoenix {
 mod tests {
     use super::Preferences;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn chat_mode_is_opt_in_and_persists_for_new_sessions() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"current":"project"}"#).unwrap();
+        assert!(!prefs.agent_chat);
+        prefs.agent_chat = true;
+        let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(restored.agent_chat);
+        assert_eq!(restored.current, prefs.current);
+    }
 
     #[test]
     fn existing_cli_paths_survive_adding_opencode() {

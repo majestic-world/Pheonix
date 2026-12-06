@@ -1,6 +1,8 @@
 #![windows_subsystem = "windows"]
 mod art;
 mod changes;
+mod chat;
+mod chat_view;
 mod document;
 mod chrome;
 mod explorer;
@@ -91,7 +93,7 @@ struct Phoenix {
     removing: Option<PathBuf>,
 }
 impl Phoenix {
-    fn launch(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn launch(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         if self.removing.as_ref().is_some_and(|p| {
             self.directory
                 .ancestors()
@@ -121,6 +123,23 @@ impl Phoenix {
             },
             None => default.into(),
         };
+        if self.prefs.agent_chat && let Some(agent) = chat::Agent::for_command(default) {
+            match chat::ChatSession::open(agent, &program, &self.directory) {
+                Ok(session) => {
+                    let view = cx.new(|cx| chat_view::ChatView::new(name, session, w, cx));
+                    let closed = cx.subscribe(&view, |_, _, _: &chat_view::ChatClosed, cx| cx.notify());
+                    self.next += 1;
+                    self.tabs.push(tabs::Tab {
+                        id: self.next,
+                        content: tabs::Content::Chat { tool: name, view, _closed: closed },
+                    });
+                    self.activate_tab(self.next, w, cx);
+                }
+                Err(error) => self.notice = format!("{name}: {error:#}"),
+            }
+            cx.notify();
+            return;
+        }
         let opened = Session::open(&program, &self.directory, self.size);
         self.notice = fallback.unwrap_or_default();
         match opened {
@@ -134,6 +153,7 @@ impl Phoenix {
                 let updates = session.updates.clone();
                 let exit = session.exit.clone();
                 self.tabs.push(tabs::Tab::terminal(id, name, session));
+                w.focus(&self.focus, cx);
                 cx.spawn(async move |this, cx| {
                     while updates.recv().await.is_ok() {
                         if this
@@ -172,7 +192,7 @@ impl Phoenix {
             && let Ok(number) = k.key.parse::<usize>()
             && (1..=TOOLS.len()).contains(&number)
         {
-            self.launch(number - 1, cx);
+            self.launch(number - 1, window, cx);
             return;
         }
         let Some(s) = self.session() else {
@@ -248,12 +268,10 @@ impl Render for Phoenix {
                     && k.modifiers.control
                     && !k.modifiers.alt
                     && !k.modifiers.shift
-                    && let Some(index) = ["1", "2", "3", "4"].iter().position(|key| *key == k.key)
+                    && let Ok(number) = k.key.parse::<usize>()
+                    && (1..=TOOLS.len()).contains(&number)
                 {
-                    v.launch(index, cx);
-                    if v.session().is_some() && !v.launcher_open {
-                        w.focus(&v.focus, cx);
-                    }
+                    v.launch(number - 1, w, cx);
                     cx.stop_propagation();
                 }
             }))
@@ -267,10 +285,7 @@ impl Render for Phoenix {
                     cx.stop_propagation();
                     return;
                 }
-                v.launch(0, cx);
-                if v.session().is_some() && !v.launcher_open {
-                    w.focus(&v.focus, cx);
-                }
+                v.launch(0, w, cx);
                 cx.stop_propagation();
             }))
     }

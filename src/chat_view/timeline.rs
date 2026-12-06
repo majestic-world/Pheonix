@@ -1,0 +1,710 @@
+use crate::chat::Kind;
+use gpui::{FollowMode, ListAlignment, ListState, SharedString, px};
+use std::{collections::HashMap, mem, ops::Range};
+
+// Each list item is bounded in both dimensions, even for a minified JSON tool result or
+// thousands of short lines. Sealed text never changes; streaming only reshapes the tail.
+const BLOCK_BYTES: usize = 4096;
+const BLOCK_LINES: usize = 24;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Face {
+    Prose,
+    Heading,
+    Code,
+    Language,
+}
+
+pub(super) struct Passage {
+    pub face: Face,
+    pub text: SharedString,
+    pub spans: Box<[(Range<usize>, Inline)]>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum Inline {
+    Strong,
+    Code,
+}
+
+impl Passage {
+    fn new(face: Face, raw: &SharedString, range: Range<usize>) -> Self {
+        let source = &raw[range.clone()];
+        let mut spans = Vec::new();
+        let mut display = String::new();
+        let mut copied = 0;
+        if matches!(face, Face::Heading | Face::Prose) {
+            let mut cursor = 0;
+            while let Some(delta) = source[cursor..].find(['*', '`']) {
+                let start = cursor + delta;
+                let tail = &source[start..];
+                let marker = tail.as_bytes()[0];
+                let len = tail.bytes().take_while(|&c| c == marker).count();
+                cursor = start + len;
+                if (marker == b'*' && len != 2) || source[..start].ends_with('\\') {
+                    continue;
+                }
+                let after = &source[cursor..];
+                let line = after.split_once('\n').map_or(after, |(line, _)| line);
+                let Some(end) = line.find(&tail[..len]) else {
+                    continue;
+                };
+                let content = &line[..end];
+                if content.is_empty()
+                    || (marker == b'*'
+                        && (content.starts_with(char::is_whitespace)
+                            || content.ends_with(char::is_whitespace)))
+                {
+                    continue;
+                }
+                display.push_str(&source[copied..start]);
+                let left = display.len();
+                display.push_str(content);
+                spans.push((
+                    left..display.len(),
+                    if marker == b'*' {
+                        Inline::Strong
+                    } else {
+                        Inline::Code
+                    },
+                ));
+                cursor += end + len;
+                copied = cursor;
+            }
+        }
+        let text = if !spans.is_empty() {
+            display.push_str(&source[copied..]);
+            display.into()
+        } else if range == (0..raw.len()) {
+            raw.clone()
+        } else {
+            source.into()
+        };
+        Self {
+            face,
+            text,
+            spans: spans.into_boxed_slice(),
+        }
+    }
+}
+
+// Only the lexical state crosses a virtual row. A jump straight to the tail never has to
+// format the preceding answer, and a byte cut through a line cannot invent a new fence.
+#[derive(Default, Clone, Copy)]
+struct Markdown {
+    fence: Option<(u8, usize)>,
+    continued: bool,
+}
+
+impl Markdown {
+    fn scan(
+        mut self,
+        text: &str,
+        end_is_line: bool,
+        mut emit: impl FnMut(Face, Range<usize>),
+    ) -> Self {
+        let mut offset = 0;
+        for piece in text.split_inclusive('\n') {
+            let newline = piece.ends_with('\n');
+            let line = piece.trim_end_matches(['\r', '\n']);
+            let complete = !self.continued && (newline || end_is_line);
+            let start = offset;
+            offset += piece.len();
+            self.continued = !newline;
+            let trimmed = line.trim_start_matches(' ');
+            let indent = line.len() - trimmed.len();
+            if complete && indent <= 3 {
+                let bytes = trimmed.as_bytes();
+                if let Some(&mark @ (b'`' | b'~')) = bytes.first() {
+                    let count = bytes.iter().take_while(|&&b| b == mark).count();
+                    if count >= 3 {
+                        let info = trimmed[count..].trim();
+                        match self.fence {
+                            Some((m, n)) if mark == m && count >= n && info.is_empty() => {
+                                self.fence = None;
+                                continue;
+                            }
+                            None if mark != b'`' || !info.contains('`') => {
+                                self.fence = Some((mark, count));
+                                if !info.is_empty() {
+                                    let end = start + line.trim_end().len();
+                                    emit(Face::Language, end - info.len()..end);
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if self.fence.is_none() {
+                    let hashes = bytes.iter().take_while(|&&b| b == b'#').count();
+                    if (1..=6).contains(&hashes) && bytes.get(hashes) == Some(&b' ') {
+                        emit(
+                            Face::Heading,
+                            start + indent + hashes + 1..start + line.len(),
+                        );
+                        continue;
+                    }
+                    if let Some(title) = trimmed
+                        .strip_prefix("**")
+                        .and_then(|s| s.strip_suffix("**"))
+                        && !title.is_empty()
+                        && !title.contains("**")
+                    {
+                        emit(Face::Heading, start + indent + 2..start + line.len() - 2);
+                        continue;
+                    }
+                }
+            }
+            let face = if self.fence.is_some() {
+                Face::Code
+            } else {
+                Face::Prose
+            };
+            emit(face, start..start + line.len());
+        }
+        self
+    }
+}
+
+struct Block {
+    visible: SharedString,
+    newline: bool,
+    start: Markdown,
+    passages: Option<Box<[Passage]>>,
+}
+
+impl Block {
+    fn passages(&mut self, complete: bool) -> &[Passage] {
+        self.passages.get_or_insert_with(|| {
+            let raw = &self.visible;
+            let mut passages = Vec::new();
+            let mut pending: Option<(Face, Range<usize>)> = None;
+            let mut finish = |(face, range): (Face, Range<usize>)| {
+                passages.push(Passage::new(face, raw, range));
+            };
+            self.start.scan(raw, complete, |face, range| {
+                if let Some((previous, extent)) = &mut pending
+                    && *previous == face
+                    && matches!(face, Face::Code | Face::Prose)
+                    && matches!(&raw[extent.end..range.start], "\n" | "\r\n")
+                {
+                    extent.end = range.end;
+                    return;
+                }
+                if let Some(previous) = pending.replace((face, range)) {
+                    finish(previous);
+                }
+            });
+            if let Some((face, mut extent)) = pending {
+                // The list boundary accounts for one separator removed at seal time.
+                // Another trailing newline represents an actual blank line in the answer.
+                if matches!(face, Face::Prose | Face::Code)
+                    && matches!(&raw[extent.end..], "\n" | "\r\n")
+                {
+                    extent.end = raw.len();
+                }
+                finish((face, extent));
+            }
+            passages.into_boxed_slice()
+        })
+    }
+}
+
+#[derive(Default)]
+struct Body {
+    blocks: Vec<Block>,
+    tail: String,
+    lines: usize,
+    snapshot: Option<Block>,
+    // Tool output stays literal; answers and reasoning carry Markdown state across blocks.
+    markdown: Option<Markdown>,
+}
+
+impl Body {
+    fn new(kind: Kind) -> Self {
+        Self {
+            markdown: matches!(kind, Kind::Assistant | Kind::Thought).then(Markdown::default),
+            ..Self::default()
+        }
+    }
+
+    fn push(&mut self, text: &str) {
+        self.snapshot = None;
+        for mut line in text.split_inclusive('\n') {
+            while !line.is_empty() {
+                let room = BLOCK_BYTES - self.tail.len();
+                let end = line.floor_char_boundary(room.min(line.len()));
+                if end == 0
+                    || self.lines == BLOCK_LINES
+                    || (self.tail.len() >= BLOCK_BYTES / 2 && self.tail.ends_with('\n'))
+                {
+                    let mut tail = mem::take(&mut self.tail);
+                    let newline = tail.ends_with('\n');
+                    let start = self.markdown.unwrap_or_default();
+                    if let Some(state) = &mut self.markdown {
+                        *state = start.scan(&tail, false, |_, _| {});
+                    }
+                    if newline {
+                        tail.pop();
+                    }
+                    self.blocks.push(Block {
+                        visible: tail.into(),
+                        newline,
+                        start,
+                        passages: None,
+                    });
+                    self.lines = 0;
+                    continue;
+                }
+                self.tail.push_str(&line[..end]);
+                self.lines += usize::from(line[..end].ends_with('\n'));
+                line = &line[end..];
+            }
+        }
+    }
+
+    fn block(&mut self, n: usize) -> &mut Block {
+        if let Some(block) = self.blocks.get_mut(n) {
+            return block;
+        }
+        self.snapshot.get_or_insert_with(|| Block {
+            visible: SharedString::from(self.tail.as_str()),
+            newline: false,
+            start: self.markdown.unwrap_or_default(),
+            passages: None,
+        })
+    }
+
+    #[cfg(test)]
+    fn copy(&self) -> String {
+        let size = self
+            .blocks
+            .iter()
+            .map(|b| b.visible.len() + usize::from(b.newline))
+            .sum::<usize>();
+        let mut text = String::with_capacity(size + self.tail.len());
+        for b in &self.blocks {
+            text.push_str(&b.visible);
+            if b.newline {
+                text.push('\n');
+            }
+        }
+        text.push_str(&self.tail);
+        text
+    }
+}
+
+pub(super) struct Message {
+    pub kind: Kind,
+    first: usize,
+    body: Body,
+    pub expanded: bool,
+    hidden: bool,
+    pub has_activity: bool,
+}
+
+impl Message {
+    pub fn foldable(&self) -> bool {
+        matches!(self.kind, Kind::Tool | Kind::Thought)
+    }
+
+    fn rows(&self) -> usize {
+        if self.hidden {
+            0
+        } else if self.foldable() && !self.expanded {
+            1
+        } else {
+            self.body.blocks.len() + 1
+        }
+    }
+
+    pub fn part(&mut self, n: usize) -> SharedString {
+        self.body.block(n).visible.clone()
+    }
+
+    pub fn passages(&mut self, n: usize) -> &[Passage] {
+        let tail = self.last_part(n);
+        let block = self.body.block(n);
+        block.passages(tail || block.newline)
+    }
+
+    pub fn last_part(&self, n: usize) -> bool {
+        n == self.body.blocks.len()
+    }
+
+    pub fn preview(&self) -> String {
+        if self.kind == Kind::Thought {
+            let last = self.body.tail.trim_end();
+            let last = if last.is_empty() {
+                self.body
+                    .blocks
+                    .iter()
+                    .rev()
+                    .map(|b| b.visible.trim_end())
+                    .find(|s| !s.is_empty())
+                    .unwrap_or("")
+            } else {
+                last
+            };
+            let line = last
+                .rsplit('\n')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_start_matches('#')
+                .trim_start();
+            let clipped = line
+                .char_indices()
+                .rev()
+                .nth(107)
+                .filter(|(start, _)| *start != 0);
+            let (prefix, line) = clipped.map_or(("", line), |(start, _)| ("…", &line[start..]));
+            let mut preview = String::with_capacity(prefix.len() + line.len());
+            preview.push_str(prefix);
+            for segment in line.split("**") {
+                for text in segment.split('`') {
+                    preview.push_str(text);
+                }
+            }
+            return preview;
+        }
+        let first = self
+            .body
+            .blocks
+            .first()
+            .map_or(self.body.tail.as_str(), |b| b.visible.as_str());
+        first.lines().next().unwrap_or_default().trim().to_owned()
+    }
+}
+
+pub(super) struct Timeline {
+    pub list: ListState,
+    messages: Vec<Message>,
+    // A provider may reuse keys across turns or use the same key for a thought and its answer.
+    keys: HashMap<Kind, HashMap<String, usize>>,
+    work: Option<usize>,
+}
+
+impl Timeline {
+    pub fn new() -> Self {
+        let list = ListState::new(0, ListAlignment::Top, px(80.));
+        list.set_follow_mode(FollowMode::Tail);
+        Self {
+            list,
+            messages: Vec::new(),
+            keys: HashMap::new(),
+            work: None,
+        }
+    }
+
+    pub fn new_turn(&mut self) {
+        self.keys.clear();
+        self.work = None;
+        self.list.set_follow_mode(FollowMode::Tail);
+    }
+    pub fn is_empty(&self) -> bool {
+        self.messages.is_empty()
+    }
+
+    pub fn row(&mut self, row: usize) -> (usize, usize, &mut Message) {
+        let i = self.messages.partition_point(|m| m.first <= row) - 1;
+        let msg = &mut self.messages[i];
+        (i, row - msg.first, msg)
+    }
+
+    #[cfg(test)]
+    pub fn copy(&self, i: usize) -> String {
+        self.messages[i].body.copy()
+    }
+
+    pub fn start_work(&mut self) {
+        let i = self.messages.len();
+        self.text(Kind::Work, String::new(), "Trabalhando há 0s", false);
+        self.work = Some(i);
+    }
+
+    pub fn update_work(&mut self, seconds: u64, finished: bool) {
+        let Some(i) = self.work else { return };
+        let label = if finished {
+            "Trabalhou por"
+        } else {
+            "Trabalhando há"
+        };
+        let text = if seconds >= 3600 {
+            format!(
+                "{label} {}h {:02}m {:02}s",
+                seconds / 3600,
+                seconds / 60 % 60,
+                seconds % 60
+            )
+        } else if seconds >= 60 {
+            format!("{label} {}m {:02}s", seconds / 60, seconds % 60)
+        } else {
+            format!("{label} {seconds}s")
+        };
+        let msg = &mut self.messages[i];
+        msg.body.tail.clear();
+        msg.body.push(&text);
+        if finished
+            && msg.expanded
+            && msg.has_activity
+            && !self.messages[i + 1..]
+                .iter()
+                .any(|m| m.foldable() && m.expanded)
+        {
+            self.toggle(i);
+        } else {
+            let first = self.messages[i].first;
+            self.list.remeasure_items(first..first + 1);
+        }
+    }
+
+    pub fn toggle(&mut self, i: usize) {
+        if self.messages[i].kind == Kind::Work {
+            let expanded = !self.messages[i].expanded;
+            self.messages[i].expanded = expanded;
+            let first = self.messages[i].first;
+            let mut row = first + 1;
+            let mut end = i + 1;
+            while end < self.messages.len()
+                && !matches!(self.messages[end].kind, Kind::User | Kind::Work)
+            {
+                let child = &mut self.messages[end];
+                child.first = row;
+                if child.foldable() {
+                    child.hidden = !expanded;
+                }
+                row += child.rows();
+                end += 1;
+            }
+            let old_end = self
+                .messages
+                .get(end)
+                .map_or_else(|| self.list.item_count(), |m| m.first);
+            self.list.splice(first..old_end, row - first);
+            for later in &mut self.messages[end..] {
+                later.first = later.first - old_end + row;
+            }
+            return;
+        }
+        let msg = &mut self.messages[i];
+        let old = msg.rows();
+        msg.expanded = !msg.expanded;
+        self.resize(i, old, 0);
+    }
+
+    fn resize(&mut self, i: usize, old: usize, dirty_from: usize) {
+        let msg = &self.messages[i];
+        let (first, new) = (msg.first, msg.rows());
+        let same = old.min(new);
+        if dirty_from < same {
+            self.list.remeasure_items(first + dirty_from..first + same);
+        }
+        if new != old {
+            self.list.splice(first + same..first + old, new - same);
+            for next in &mut self.messages[i + 1..] {
+                next.first = next.first - old + new;
+            }
+        }
+    }
+
+    pub fn text(&mut self, kind: Kind, key: String, text: &str, append: bool) {
+        let found = if key.is_empty() {
+            None
+        } else {
+            self.keys
+                .get(&kind)
+                .and_then(|keys| keys.get(&key))
+                .copied()
+        };
+        if let Some(i) = found {
+            let msg = &mut self.messages[i];
+            let old = msg.rows();
+            let dirty = if append {
+                old.saturating_sub(1)
+            } else {
+                msg.body = Body::new(kind);
+                0
+            };
+            msg.body.push(text);
+            if !msg.hidden {
+                self.resize(i, old, dirty);
+            }
+        } else {
+            let i = self.messages.len();
+            if !key.is_empty() {
+                self.keys.entry(kind).or_default().insert(key, i);
+            }
+            let mut body = Body::new(kind);
+            body.push(text);
+            let first = self.list.item_count();
+            let mut hidden = false;
+            if matches!(kind, Kind::Tool | Kind::Thought)
+                && let Some(header) = self.work
+            {
+                let work = &mut self.messages[header];
+                hidden = !work.expanded;
+                if !work.has_activity {
+                    work.has_activity = true;
+                    self.list.remeasure_items(work.first..work.first + 1);
+                }
+            }
+            let msg = Message {
+                kind,
+                first,
+                body,
+                expanded: kind == Kind::Work,
+                has_activity: false,
+                hidden,
+            };
+            if !hidden {
+                self.list.splice(first..first, msg.rows());
+            }
+            self.messages.push(msg);
+        }
+    }
+}
+
+#[cfg(test)]
+mod work_tests {
+    use super::*;
+
+    #[test]
+    fn folding_one_turn_keeps_interleaved_answers_and_other_turns_visible() {
+        let mut t = Timeline::new();
+        t.start_work();
+        t.text(Kind::Thought, "thought".into(), "Primeira", true);
+        t.text(Kind::Assistant, "answer".into(), "A", true);
+        t.toggle(0);
+        t.text(Kind::Thought, "thought".into(), "\n**Última** etapa", true);
+        t.text(Kind::Tool, "tool".into(), "read", false);
+        t.text(Kind::Assistant, "answer".into(), "B", true);
+        assert_eq!(t.list.item_count(), 2);
+        assert_eq!(t.row(1).2.part(0).as_str(), "AB");
+        t.update_work(140, true);
+        t.new_turn();
+        t.text(Kind::User, String::new(), "Mais", false);
+        t.start_work();
+        t.update_work(3662, false);
+        t.toggle(0);
+        assert_eq!(t.row(1).2.preview(), "Última etapa");
+        assert_eq!(t.row(3).2.kind, Kind::Tool);
+        assert_eq!(t.row(4).2.kind, Kind::User);
+        assert_eq!(t.row(5).2.part(0).as_str(), "Trabalhando há 1h 01m 02s");
+        t.toggle(0);
+        assert_eq!(t.row(0).2.part(0).as_str(), "Trabalhou por 2m 20s");
+        assert_eq!(t.row(3).2.kind, Kind::Work);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Instant;
+
+    #[test]
+    fn ten_thousand_deltas_keep_two_messages_and_bound_visible_fragments() {
+        let mut t = Timeline::new();
+        let start = Instant::now();
+        for i in 0..10_000 {
+            t.text(Kind::Assistant, "stream".into(), "á\n", true);
+            if i % 100 == 0 {
+                t.text(Kind::Tool, "stream".into(), "ok\n", true);
+            }
+        }
+        eprintln!(
+            "10.000 deltas + 100 atualizações de ferramenta: {:?}",
+            start.elapsed()
+        );
+
+        assert_eq!(t.messages.len(), 2);
+        assert_eq!(t.copy(0), "á\n".repeat(10_000));
+        assert_eq!(t.copy(1), "ok\n".repeat(100));
+        let parts = 10_000_usize.div_ceil(BLOCK_LINES);
+        assert_eq!(t.list.item_count(), parts + 1);
+        assert_eq!(t.row(parts).2.kind, Kind::Tool);
+        for block in &t.messages[0].body.blocks {
+            assert!(block.visible.len() <= BLOCK_BYTES);
+            assert!(block.visible.lines().count() <= BLOCK_LINES);
+        }
+        t.toggle(1);
+        assert_eq!(t.list.item_count(), parts + 100_usize.div_ceil(BLOCK_LINES));
+        t.toggle(1);
+        assert_eq!(t.list.item_count(), parts + 1);
+    }
+
+    #[test]
+    fn unicode_and_newlines_survive_block_boundaries_and_delta_splits() {
+        let text = format!("{}{}{}", "á🙂".repeat(1300), "\r\n".repeat(57), "fim");
+        let mut body = Body::default();
+        for c in text.chars() {
+            body.push(c.encode_utf8(&mut [0; 4]));
+        }
+        assert_eq!(body.copy(), text);
+        assert!(body.blocks.iter().all(|b| b.visible.len() <= BLOCK_BYTES));
+    }
+
+    #[test]
+    fn fences_cross_virtual_rows_without_formatting_code_as_prose() {
+        let mut t = Timeline::new();
+        let prefix = format!("````rust\r\n{}", "é🙂\n".repeat(BLOCK_LINES - 1));
+        let suffix = "```\n## literal\n````\n## Résumé";
+        t.text(Kind::Assistant, "answer".into(), &prefix, false);
+        t.text(Kind::Assistant, "answer".into(), suffix, true);
+        // Read the tail first, as happens on a jump to the end of an unread answer.
+        let tail = t.messages[0].passages(1);
+        assert!(matches!(tail, [code, heading]
+            if code.face == Face::Code && code.text.as_str() == "```\n## literal"
+            && heading.face == Face::Heading && heading.text.as_str() == "Résumé"));
+        assert_eq!(t.copy(0), prefix + suffix);
+
+        t.text(
+            Kind::Assistant,
+            "answer".into(),
+            "**Outra resposta**",
+            false,
+        );
+        assert!(matches!(t.messages[0].passages(0), [h]
+            if h.face == Face::Heading && h.text.as_str() == "Outra resposta"));
+    }
+
+    #[test]
+    fn inline_markup_preserves_unicode_and_copy_source() {
+        let raw = "Use **ação** e `a*b`. Sem par: **fim";
+        let mut t = Timeline::new();
+        t.text(Kind::Assistant, String::new(), raw, false);
+        let p = &t.messages[0].passages(0)[0];
+        assert_eq!(p.text.as_str(), "Use ação e a*b. Sem par: **fim");
+        assert_eq!(&p.text[p.spans[0].0.clone()], "ação");
+        assert_eq!(&p.text[p.spans[1].0.clone()], "a*b");
+        assert_eq!(t.copy(0), raw);
+    }
+
+    #[test]
+    fn byte_cut_does_not_turn_a_literal_suffix_into_a_fence() {
+        let mut t = Timeline::new();
+        let text = format!("{}~~~\n# Título", "é".repeat(BLOCK_BYTES / 2));
+        t.text(Kind::Assistant, String::new(), &text, false);
+        assert!(matches!(t.messages[0].passages(1), [literal, heading]
+            if literal.face == Face::Prose && literal.text.as_str() == "~~~"
+            && heading.face == Face::Heading && heading.text.as_str() == "Título"));
+        assert_eq!(t.copy(0), text);
+    }
+
+    #[test]
+    fn expanding_and_replacing_an_earlier_result_preserves_later_rows() {
+        let mut t = Timeline::new();
+        t.text(Kind::Tool, "a".into(), &"feito\n".repeat(80), false);
+        t.text(Kind::Assistant, "a".into(), "resposta", false);
+        assert_eq!(t.list.item_count(), 2);
+        t.toggle(0);
+        assert_eq!(t.row(4).2.kind, Kind::Assistant);
+        t.text(Kind::Tool, "a".into(), "pronto", false);
+        assert_eq!(t.row(1).2.kind, Kind::Assistant);
+        t.new_turn();
+        t.text(Kind::Assistant, "a".into(), "nova resposta", true);
+        assert_eq!(t.copy(1), "resposta");
+        assert_eq!(t.copy(2), "nova resposta");
+    }
+}
