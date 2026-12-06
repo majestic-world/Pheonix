@@ -155,6 +155,9 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
       await field.click(); await win.type('/skills'); await win.press('tab'); await win.press('enter');
       await get('/skill:revisar');
       assert.ok(await win.expect('A command menu is visible above the chat input and offers /skill:revisar.'));
+      await win.press('escape'); await win.press('ctrl+a');
+      await win.type('olá, use a skill /'); await get('/skill:revisar');
+      assert.equal(await find('/config'),undefined,'a session setting is not an inline skill');
       await click('/skill:revisar'); await win.type('confira @guia');
       await get('docs/guia rápido.md');
       await win.press('escape');
@@ -165,7 +168,7 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
       assert.equal((await prompts()).length,0,'selecting a file must not send a turn');
       await win.type('agora'); await win.press('enter');
       const sent = await until(async ()=>(await prompts())[0], 'completed prompt reached agent');
-      assert.equal(sent.params.prompt.map(p=>p.text).join(''),'/skill:revisar confira @\"docs/guia rápido.md\" agora');
+      assert.equal(sent.params.prompt.map(p=>p.text).join(''),'olá, use a skill skill://revisar confira @\"docs/guia rápido.md\" agora');
       return {settings:true,skills:true,mentions:true};
     }
     await get('Uso de contexto não informado pelo agente');

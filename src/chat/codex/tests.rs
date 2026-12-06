@@ -131,14 +131,14 @@ fn skill_discovery_through_turn_start_preserves_user_input_and_resolves_only_uni
     let [command] = commands.as_slice() else { panic!("unexpected skill choices: {commands:?}") };
     assert_eq!((&*command.name, &*command.description, &*command.invocation), ("check", "Run checks", "$check"));
     let mut prompt = mixed_fixture();
-    prompt.0[0] = PromptPart::Text(format!("{} inspect @src/main.rs", command.invocation));
+    prompt.0[2] = PromptPart::Text(format!("please use {} then {} again", command.invocation, command.invocation));
     d.action(Action::Send(prompt), &mut io);
     let turn = io.test_frames().pop().unwrap();
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["input"], json!([
-        {"type":"text","text":"$check inspect @src/main.rs","text_elements":[]},
+        {"type":"text","text":"before","text_elements":[]},
         {"type":"image","url":"data:image/png;base64,+/8="},
-        {"type":"text","text":"after","text_elements":[]},
+        {"type":"text","text":"please use $check then $check again","text_elements":[]},
         {"type":"skill","name":"check","path":path}
     ]));
 }

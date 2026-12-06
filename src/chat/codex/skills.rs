@@ -60,13 +60,19 @@ impl Driver {
         let mut content = prompt.into_content(Agent::Codex);
         if !self.skills.is_empty()
             && let Some(blocks) = content.as_array_mut()
-            && let Some(text) = blocks.first().and_then(|part| part["text"].as_str())
-            && let Some(rest) = text.trim_start().strip_prefix('$')
+            && blocks.iter().any(|part| part["text"].as_str().is_some_and(|s| s.contains('$')))
         {
-            let name = rest.split(char::is_whitespace).next().unwrap_or_default();
-            if let Ok(i) = self.skills.binary_search_by(|(known, _)| known.as_str().cmp(name)) {
+            let mut selected = Vec::new();
+            for word in blocks.iter().filter_map(|part| part["text"].as_str()).flat_map(str::split_whitespace) {
+                if let Some(name) = word.strip_prefix('$')
+                    && let Ok(i) = self.skills.binary_search_by(|(known, _)| known.as_str().cmp(name))
+                    && !selected.contains(&i)
+                {
+                    selected.push(i);
+                }
+            }
+            for i in selected {
                 let (name, path) = &self.skills[i];
-                // Codex expects both the original $name in text and an explicit skill input.
                 blocks.push(json!({"type":"skill","name":name,"path":path}));
             }
         }

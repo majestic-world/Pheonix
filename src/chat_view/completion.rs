@@ -30,7 +30,7 @@ impl Target {
         }
         let (start, prefix) = first?;
         let source = match prefix {
-            '/' if start == 0 => Source::Commands,
+            '/' => Source::Commands,
             '@' => Source::Files,
             _ => return None,
         };
@@ -149,7 +149,9 @@ impl Completion {
                     // Exact names first; a longer prefix match must never hijack a typed command.
                     let query = t.query.as_bytes();
                     let mut exact = None;
-                    for row in &self.commands {
+                    // /config and /skills are whole-message UI actions, not inline references.
+                    let entries = if t.range.start == 0 { &self.commands[..] } else { &self.commands[2..] };
+                    for row in entries {
                         let name = &row.title.as_bytes()[1..];
                         if name.eq_ignore_ascii_case(query) {
                             if exact.is_none() { exact = Some(self.rows.len()); }
@@ -258,11 +260,19 @@ impl ChatView {
             Source::Commands => {
                 let label = entry.value.strip_prefix("/skill:").filter(|s| !s.is_empty())
                     .map_or_else(|| entry.value.clone(), |name| name.to_owned().into());
-                (entry.value.clone(), label)
+                let literal = if t.range.start != 0 && self.session.agent == crate::chat::Agent::Omp
+                    && let Some(name) = entry.value.strip_prefix("/skill:")
+                {
+                    format!("skill://{name}").into()
+                } else {
+                    entry.value.clone()
+                };
+                (literal, label)
             }
         };
         let end = t.range.start + literal.len();
-        let token = InlineToken::new(literal.clone(), literal).with_label(label);
+        let id = if t.source == Source::Commands { entry.value.clone() } else { literal.clone() };
+        let token = InlineToken::new(id, literal).with_label(label);
         let range = t.range.clone();
         self.composer.update(cx, |s, cx| {
             let whitespace = s.text().chars_at(range.end).next().filter(|c| c.is_whitespace());
@@ -356,7 +366,14 @@ mod tests {
         let t = Target::at(&Rope::from(prompt), caret, &[]).unwrap();
         assert_eq!(t.query, "src/");
         assert_eq!(&prompt[t.range], "@src/old.rs");
-        for (s, caret) in [("user@site", 9), ("src/@name", 9), ("x /help", 7), ("/tmp/bin", 4), ("/help arg", 9)] {
+        for prompt in ["olá, use a skill /", "primeira linha\n/revisar depois"] {
+            let start = prompt.find('/').unwrap();
+            let end = prompt[start..].find(' ').map_or(prompt.len(), |i| start + i);
+            let target = Target::at(&Rope::from(prompt), start + 1, &[]).unwrap();
+            assert_eq!(target.range, start..end);
+            assert_eq!(target.query, "");
+        }
+        for (s, caret) in [("user@site", 9), ("src/@name", 9), ("src/help", 8), ("https://example", 15), ("/tmp/bin", 4), ("/help arg", 9)] {
             assert!(Target::at(&Rope::from(s), caret, &[]).is_none(), "{s}");
         }
     }
