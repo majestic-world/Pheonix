@@ -1,0 +1,321 @@
+//! The Commits pane at the bottom of the Git panel: the branch history, newest first, like
+//! VS Code's graph. Opening a commit lists its files, each opening the usual comparison.
+use super::{Review, Section};
+use crate::{
+    repository::{self, Commit, Snapshot},
+    theme::*,
+    workspace::{Entry, menu_entry},
+};
+use gpui::{prelude::*, *};
+use gpui_kit::component::{
+    Icon, IconName,
+    menu::{ContextMenuExt, PopupMenu},
+    tooltip::Tooltip,
+};
+use std::ops::Range;
+
+/// Commits no remote has yet, in the warm tone Orca gives its push count.
+pub(super) const UNPUSHED: u32 = 0xe8a35a;
+
+/// File rows of an opened commit get ids clear of the commit rows.
+const FILE_IDS: usize = 1 << 20;
+
+enum HistoryRow {
+    Commit(usize),
+    File(usize, usize),
+    Note(&'static str),
+}
+
+impl Review {
+    fn history_rows(&self) -> Vec<HistoryRow> {
+        let Some(repo) = &self.repo else {
+            return Vec::new();
+        };
+        let mut rows = Vec::new();
+        for (i, commit) in repo.history.iter().enumerate() {
+            rows.push(HistoryRow::Commit(i));
+            if self.open_commit.as_deref() != Some(commit.sha.as_str()) {
+                continue;
+            }
+            match self.commit_files.get(&commit.sha) {
+                None => rows.push(HistoryRow::Note("Carregando arquivos…")),
+                Some(Err(_)) => rows.push(HistoryRow::Note("Não foi possível ler os arquivos deste commit.")),
+                Some(Ok(files)) if files.is_empty() => {
+                    rows.push(HistoryRow::Note("Nenhum arquivo alterado."))
+                }
+                Some(Ok(files)) => rows.extend((0..files.len()).map(|j| HistoryRow::File(i, j))),
+            }
+        }
+        rows
+    }
+
+    /// Open or close a commit; its files are read once, since a commit never changes.
+    fn toggle_commit(&mut self, index: usize, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let Some(commit) = repo.history.get(index).cloned() else {
+            return;
+        };
+        if self.open_commit.as_deref() == Some(commit.sha.as_str()) {
+            self.open_commit = None;
+            cx.notify();
+            return;
+        }
+        self.open_commit = Some(commit.sha.clone());
+        if !self.commit_files.contains_key(&commit.sha) {
+            let root = repo.root.clone();
+            let task = cx.background_spawn(async move {
+                let files = repository::commit_changes(&root, &commit).map_err(|e| e.to_string());
+                (commit.sha, files)
+            });
+            cx.spawn(async move |this, cx| {
+                let (sha, files) = task.await;
+                let _ = this.update(cx, |v, cx| {
+                    v.commit_files.insert(sha, files);
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        cx.notify();
+    }
+
+    fn history_list_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+        let Some(repo) = &self.repo else {
+            return Vec::new();
+        };
+        let rows = self.history_rows();
+        range
+            .filter_map(|n| match rows.get(n)? {
+                HistoryRow::Commit(i) => Some(self.commit_row(*i, &repo.history, cx)),
+                HistoryRow::File(i, j) => {
+                    let commit = repo.history.get(*i)?;
+                    let change = self.commit_files.get(&commit.sha)?.as_ref().ok()?.get(*j)?;
+                    Some(self.change_row(FILE_IDS + n, Section::History, change, cx))
+                }
+                HistoryRow::Note(text) => Some(
+                    div()
+                        .h(px(28.))
+                        .pl(px(34.))
+                        .flex()
+                        .items_center()
+                        .text_size(px(12.))
+                        .text_color(rgb(FAINT))
+                        .child(*text)
+                        .into_any_element(),
+                ),
+            })
+            .collect()
+    }
+
+    fn commit_row(&self, index: usize, history: &[Commit], cx: &Context<Self>) -> AnyElement {
+        let commit = &history[index];
+        let open = self.open_commit.as_deref() == Some(commit.sha.as_str());
+        let (first, last) = (index == 0, index + 1 == history.len());
+        let dot = if commit.local { UNPUSHED } else { ACCENT };
+        let tip: SharedString = format!(
+            "{}\n{} <{}>\n{} · {}{}",
+            commit.subject,
+            commit.author,
+            commit.email,
+            commit.short(),
+            commit.date,
+            if commit.local { "\nAinda não enviado" } else { "" }
+        )
+        .into();
+        // A rail through every commit, with a dot on each; HEAD's dot is a ring.
+        let graph = div()
+            .absolute()
+            .left_0()
+            .top_0()
+            .bottom_0()
+            .w(px(28.))
+            .child(
+                div()
+                    .absolute()
+                    .left(px(14.))
+                    .w(px(1.))
+                    .top(px(if first { 13. } else { 0. }))
+                    .bottom(px(if last { 13. } else { 0. }))
+                    .bg(rgb(0x3b3c48)),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .left(px(10.))
+                    .top(px(9.))
+                    .size(px(9.))
+                    .rounded_full()
+                    .border_2()
+                    .border_color(rgb(dot))
+                    .bg(rgb(if first { PANEL } else { dot })),
+            );
+        let refs = commit.refs.iter().take(2).map(|name| {
+            let remote = name.contains('/') && !name.starts_with("tag: ");
+            div()
+                .flex_none()
+                .max_w(px(110.))
+                .truncate()
+                .px(px(6.))
+                .rounded_full()
+                .text_size(px(11.))
+                .bg(rgb(if remote { RAISED } else { ACCENT_SOFT }))
+                .text_color(rgb(if remote { MUTED } else { ACCENT }))
+                .child(name.clone())
+        });
+        let (sha, subject) = (commit.sha.clone(), commit.subject.clone());
+        div()
+            .id(("git-commit", index))
+            .role(Role::Button)
+            .aria_label(format!("Commit {}: {}", commit.short(), commit.subject))
+            .aria_expanded(open)
+            .relative()
+            .w_full()
+            .h(px(28.))
+            .pl(px(30.))
+            .pr(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .cursor_pointer()
+            .when(open, |d| d.bg(rgb(RAISED)))
+            .hover(|s| s.bg(rgb(RAISED)))
+            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+            .on_click(cx.listener(move |v, _, _, cx| v.toggle_commit(index, cx)))
+            .child(graph)
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .truncate()
+                    .text_color(rgb(TEXT))
+                    .when(first, |d| d.font_weight(FontWeight::MEDIUM))
+                    .child(commit.subject.clone()),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .max_w(relative(0.35))
+                    .truncate()
+                    .text_size(px(12.))
+                    .text_color(rgb(FAINT))
+                    .child(commit.author.clone()),
+            )
+            .child(div().flex_1())
+            .children(refs)
+            .when(commit.local, |d| {
+                d.child(
+                    svg()
+                        .path("icons/arrow-up.svg")
+                        .size(px(12.))
+                        .flex_none()
+                        .text_color(rgb(UNPUSHED)),
+                )
+            })
+            .context_menu(move |menu: PopupMenu, _, _| {
+                let (hash, message) = (sha.clone(), subject.clone());
+                menu.min_w(px(200.))
+                    .item(menu_entry("Copiar hash", "icons/hash.svg", Entry::Normal).on_click(
+                        move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(hash.clone())),
+                    ))
+                    .item(
+                        menu_entry("Copiar mensagem", "icons/message-square.svg", Entry::Normal).on_click(
+                            move |_, _, cx| {
+                                cx.write_to_clipboard(ClipboardItem::new_string(message.clone()))
+                            },
+                        ),
+                    )
+            })
+            .into_any_element()
+    }
+
+    /// The pane under the changes: a header that folds it and the commit list.
+    pub(super) fn history_pane(&self, repo: &Snapshot, cx: &Context<Self>) -> Option<Div> {
+        if repo.history.is_empty() {
+            return None;
+        }
+        let collapsed = self.collapsed.contains(&Section::History);
+        let local = repo.history.iter().filter(|c| c.local).count();
+        let header = div()
+            .id("git-history")
+            .role(Role::Button)
+            .aria_label(format!("Commits ({})", repo.history.len()))
+            .aria_expanded(!collapsed)
+            .flex_none()
+            .w_full()
+            .h(px(32.))
+            .px(px(10.))
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .cursor_pointer()
+            .hover(|s| s.bg(rgb(RAISED)))
+            .on_click(cx.listener(|v, _, _, cx| {
+                if !v.collapsed.remove(&Section::History) {
+                    v.collapsed.insert(Section::History);
+                }
+                cx.notify();
+            }))
+            .child(
+                Icon::new(if collapsed {
+                    IconName::ChevronRight
+                } else {
+                    IconName::ChevronDown
+                })
+                .size(px(13.))
+                .text_color(rgb(MUTED)),
+            )
+            .child(
+                div()
+                    .text_size(px(12.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(rgb(MUTED))
+                    .child(Section::History.title()),
+            )
+            .child(div().flex_1())
+            .when(local > 0, |d| {
+                let label = match local {
+                    1 => "1 commit ainda não enviado".to_owned(),
+                    n => format!("{n} commits ainda não enviados"),
+                };
+                d.child(
+                    div()
+                        .id("git-unpushed")
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .text_size(px(12.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .aria_label(label.clone())
+                        .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                        .child(
+                            svg()
+                                .path("icons/arrow-up.svg")
+                                .size(px(12.))
+                                .text_color(rgb(UNPUSHED)),
+                        )
+                        .child(local.to_string()),
+                )
+            });
+        let pane = div().flex().flex_col().min_h_0().child(header);
+        if collapsed {
+            return Some(pane.flex_none());
+        }
+        let count = self.history_rows().len();
+        Some(
+            pane.flex_1().child(
+                uniform_list(
+                    "git-history-list",
+                    count,
+                    cx.processor(|v, range, _, cx| v.history_list_rows(range, cx)),
+                )
+                .w_full()
+                .min_h_0()
+                .flex_1(),
+            ),
+        )
+    }
+}

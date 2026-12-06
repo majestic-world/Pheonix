@@ -53,6 +53,10 @@ impl Columns {
                 format!("Base {}", fork.get(..7).unwrap_or(fork)),
                 "HEAD".into(),
             ),
+            Side::Commit { parent, sha } => (
+                format!("Pai {}", parent.get(..7).unwrap_or(parent)),
+                format!("Commit {}", sha.get(..7).unwrap_or(sha)),
+            ),
         };
         let old_path = change.previous.as_ref().unwrap_or(&change.path);
         match change.code {

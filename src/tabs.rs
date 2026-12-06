@@ -108,10 +108,11 @@ impl Phoenix {
             tab.id
         } else {
             let title = Path::new(&change.path).file_name().unwrap_or(change.path.as_ref()).to_string_lossy();
-            let kind = match change.side {
-                Side::Index => "diff do índice",
-                Side::Worktree => "diff",
-                Side::Branch(_) => "diff da branch",
+            let kind = match &change.side {
+                Side::Index => "diff do índice".to_owned(),
+                Side::Worktree => "diff".to_owned(),
+                Side::Branch(_) => "diff da branch".to_owned(),
+                Side::Commit { sha, .. } => sha.get(..7).unwrap_or(sha).to_owned(),
             };
             let title: SharedString = format!("{title} ({kind})").into();
             let path = change.path.clone();
@@ -143,10 +144,14 @@ impl Phoenix {
                 .iter()
                 .chain(&repo.committed)
                 .find(|c| c.path == *path && c.side == *side);
+            // A commit never changes; its open comparison stays as it is.
+            let fixed = matches!(side, Side::Commit { .. });
             if let Some(review) = &self.review {
                 review.update(cx, |r, cx| r.select_comparison(change, cx));
             }
-            view.update(cx, |v, cx| v.reload(change.cloned(), cx));
+            if !fixed {
+                view.update(cx, |v, cx| v.reload(change.cloned(), cx));
+            }
         }
         if let Some(explorer) = &self.explorer {
             explorer.update(cx, |e, cx| e.sync_git(repo, cx));

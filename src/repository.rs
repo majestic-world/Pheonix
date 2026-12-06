@@ -43,6 +43,32 @@ pub enum Side {
     Worktree,
     /// Committed on this branch since it left its base: merge-base → HEAD.
     Branch(String),
+    /// One commit against its first parent (the empty tree for a root commit).
+    Commit { parent: String, sha: String },
+}
+
+/// Git's empty tree, the "parent" of a root commit.
+const EMPTY_TREE: &str = "4b825dc642cb6eb9a060e54bf8d69288fbee4904";
+
+/// One entry of the branch history.
+#[derive(Clone, Debug)]
+pub struct Commit {
+    pub sha: String,
+    pub parent: String,
+    pub author: String,
+    pub email: String,
+    pub date: String,
+    /// Branches and tags pointing here, such as `main` or `origin/main`.
+    pub refs: Vec<String>,
+    pub subject: String,
+    /// On no remote yet: committed locally and not pushed.
+    pub local: bool,
+}
+
+impl Commit {
+    pub fn short(&self) -> &str {
+        self.sha.get(..7).unwrap_or(&self.sha)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -105,6 +131,8 @@ pub struct Snapshot {
     pub files: Vec<Change>,
     pub base: Option<Base>,
     pub committed: Vec<Change>,
+    /// The latest commits reachable from HEAD, newest first.
+    pub history: Vec<Commit>,
     index: Option<Vec<u8>>,
     head: Option<String>,
 }
@@ -282,7 +310,20 @@ fn find_base(root: &Path, branch: &str) -> Option<String> {
 
 /// Changes committed on this branch since it forked from `base`.
 fn committed_changes(root: &Path, fork: &str) -> Result<Vec<Change>> {
-    let range = [fork, "HEAD"];
+    range_changes(root, fork, "HEAD", Side::Branch(fork.to_owned()))
+}
+
+/// The files one commit changed, against its first parent.
+pub fn commit_changes(root: &Path, commit: &Commit) -> Result<Vec<Change>> {
+    let side = Side::Commit {
+        parent: commit.parent.clone(),
+        sha: commit.sha.clone(),
+    };
+    range_changes(root, &commit.parent, &commit.sha, side)
+}
+
+fn range_changes(root: &Path, from: &str, to: &str, side: Side) -> Result<Vec<Change>> {
+    let range = [from, to];
     let names = run(root, &[&["diff", "-z", "--name-status", "--find-renames"][..], &range].concat())?;
     let stats = numstat(&run(root, &[&["diff", "-z", "--numstat", "--find-renames"][..], &range].concat())?)?;
     let mut records = names.split(|&c| c == 0);
@@ -301,10 +342,69 @@ fn committed_changes(root: &Path, fork: &str) -> Result<Vec<Change>> {
             stat: stats.get(&path).copied(),
             path,
             previous,
-            side: Side::Branch(fork.to_owned()),
+            side: side.clone(),
         });
     }
     Ok(changes)
+}
+
+/// The latest commits from HEAD, with which ones no remote has yet.
+fn history(root: &Path) -> Result<Vec<Commit>> {
+    const LIMIT: &str = "300";
+    let raw = run(
+        root,
+        &[
+            "log",
+            "-n",
+            LIMIT,
+            "--date=format:%d/%m/%Y %H:%M",
+            "--format=%H%x00%P%x00%an%x00%ae%x00%ad%x00%D%x00%s%x1e",
+            "HEAD",
+            "--",
+        ],
+    )?;
+    let has_remote = !text(root, &["remote"])?.trim().is_empty();
+    let local: std::collections::HashSet<String> = if has_remote {
+        text(root, &["rev-list", "-n", LIMIT, "HEAD", "--not", "--remotes"])?
+            .lines()
+            .map(str::to_owned)
+            .collect()
+    } else {
+        Default::default()
+    };
+    let raw = String::from_utf8_lossy(&raw);
+    Ok(raw
+        .split('\x1e')
+        .filter_map(|record| {
+            let mut f = record.trim_start_matches(['\n', '\r']).split('\0');
+            let sha = f.next().filter(|s| !s.is_empty())?.to_owned();
+            let parent = f
+                .next()?
+                .split(' ')
+                .next()
+                .filter(|p| !p.is_empty())
+                .unwrap_or(EMPTY_TREE)
+                .to_owned();
+            let (author, email, date) = (f.next()?.to_owned(), f.next()?.to_owned(), f.next()?.to_owned());
+            let refs = f
+                .next()?
+                .split(", ")
+                .filter(|r| !r.is_empty() && *r != "HEAD" && !r.ends_with("/HEAD"))
+                .map(|r| r.strip_prefix("HEAD -> ").unwrap_or(r).to_owned())
+                .collect();
+            let subject = f.next().unwrap_or_default().trim_end().to_owned();
+            Some(Commit {
+                local: local.contains(&sha),
+                sha,
+                parent,
+                author,
+                email,
+                date,
+                refs,
+                subject,
+            })
+        })
+        .collect())
 }
 
 impl Snapshot {
@@ -326,7 +426,7 @@ impl Snapshot {
         let head = info.oid.clone();
         // Each Git process costs tens of milliseconds to start on Windows, so the reads
         // that only depend on the status run side by side.
-        let (staged_stats, working_stats, index, branch, based, remote, untracked) =
+        let (staged_stats, working_stats, index, branch, based, remote, untracked, history) =
             std::thread::scope(|s| {
                 let root = &root;
                 let staged_stats = s.spawn(move || match has_staged {
@@ -371,6 +471,11 @@ impl Snapshot {
                         .or(names.first())
                         .map(|r| r.to_string()))
                 });
+                // A repository without commits has no history.
+                let history = s.spawn(|| match &head {
+                    Some(_) => history(root),
+                    None => Ok(Vec::new()),
+                });
                 let untracked: HashMap<String, Option<Stat>> = files
                     .iter()
                     .filter(|c| c.code == '?')
@@ -384,11 +489,12 @@ impl Snapshot {
                     based.join().expect("git reader panicked"),
                     remote.join().expect("git reader panicked"),
                     untracked,
+                    history.join().expect("git reader panicked"),
                 )
             });
         let (staged_stats, working_stats, branch) = (staged_stats?, working_stats?, branch?);
         let (base, committed) = based?;
-        let (remote, index) = (remote?, index?);
+        let (remote, index, history) = (remote?, index?, history?);
         let mut untracked = untracked;
         for change in &mut files {
             change.stat = match (&change.side, change.code) {
@@ -407,6 +513,7 @@ impl Snapshot {
             files,
             base,
             committed,
+            history,
             index,
             head,
         })
@@ -460,6 +567,7 @@ impl Snapshot {
             files: index,
             base: self.base.clone(),
             committed: self.committed.clone(),
+            history: self.history.clone(),
             index: self.index.clone(),
             head: self.head.clone(),
         }
@@ -551,6 +659,9 @@ fn patch_bytes(dir: &Path, change: &Change, context: &str) -> Result<Option<Vec<
             Side::Branch(fork) => {
                 command.args([fork.as_str(), "HEAD"]);
             }
+            Side::Commit { parent, sha } => {
+                command.args([parent.as_str(), sha.as_str()]);
+            }
             Side::Worktree => {}
         }
         command.arg("--").args(change.paths());
@@ -595,7 +706,9 @@ pub fn stage(dir: &Path, c: &Change) -> Result<()> {
     let mut args = match c.side {
         Side::Worktree => vec!["add", "-A", "--"],
         Side::Index => vec!["reset", "-q", "--"],
-        Side::Branch(_) => bail!("Alterações já commitadas não podem ser preparadas."),
+        Side::Branch(_) | Side::Commit { .. } => {
+            bail!("Alterações já commitadas não podem ser preparadas.")
+        }
     };
     args.extend(c.paths());
     run(dir, &args)?;
@@ -754,6 +867,57 @@ mod tests {
         // Unchanged HEAD and base reuse the branch comparison.
         let again = Snapshot::load(root, Some(&snapshot))?;
         assert_eq!(again.committed, snapshot.committed);
+        Ok(())
+    }
+
+    #[test]
+    fn history_marks_unpushed_commits_and_opens_each_commit_against_its_parent() -> Result<()> {
+        let dir = tempdir()?;
+        let (origin, root) = (dir.path().join("origin.git"), dir.path().join("work"));
+        fs::create_dir_all(&root)?;
+        let git = |args: &[&str]| run(&root, args).map(drop);
+        run(dir.path(), &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()])?;
+        git(&["init", "-q", "-b", "main"])?;
+        git(&["config", "user.name", "Phoenix"])?;
+        git(&["config", "user.email", "phoenix@example.invalid"])?;
+        git(&["config", "commit.gpgsign", "false"])?;
+        git(&["remote", "add", "origin", origin.to_str().unwrap()])?;
+        fs::write(root.join("a.txt"), "um\n")?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-qm", "primeiro"])?;
+        git(&["push", "-q", "-u", "origin", "main"])?;
+        fs::write(root.join("a.txt"), "um\ndois\n")?;
+        fs::write(root.join("b.txt"), "novo\n")?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-qm", "segundo, com vírgula"])?;
+
+        let snapshot = Snapshot::load(&root, None)?;
+        let [second, first] = snapshot.history.as_slice() else {
+            panic!("two commits, newest first");
+        };
+        assert_eq!(second.subject, "segundo, com vírgula");
+        assert_eq!((second.author.as_str(), second.email.as_str()), ("Phoenix", "phoenix@example.invalid"));
+        assert!(second.local && !first.local, "only the second commit is unpushed");
+        assert_eq!(second.refs, ["main"]);
+        assert_eq!(first.refs, ["origin/main"]);
+        assert_eq!(second.parent, first.sha);
+        assert_eq!(first.parent, EMPTY_TREE);
+
+        let files = commit_changes(&root, second)?;
+        let summary: Vec<_> = files.iter().map(|c| (c.code, c.path.as_str(), c.stat)).collect();
+        assert_eq!(
+            summary,
+            [
+                ('M', "a.txt", Some(Stat { added: 1, deleted: 0 })),
+                ('A', "b.txt", Some(Stat { added: 1, deleted: 0 })),
+            ]
+        );
+        let shown = patch(&root, &files[0], None)?.unwrap();
+        assert_eq!(&**shown.files[0].path(), "a.txt");
+        // The root commit compares against the empty tree.
+        let [root_file] = commit_changes(&root, first)?.try_into().unwrap();
+        assert_eq!((root_file.code, root_file.path.as_str()), ('A', "a.txt"));
+        assert!(patch(&root, &root_file, None)?.is_some());
         Ok(())
     }
 

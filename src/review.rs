@@ -11,8 +11,8 @@ use crate::{
     modal::confirm,
     repository::{self, Change, Snapshot, Stat},
     theme::{
-        ACCENT, ACCENT_SOFT, FAINT, GIT_ADDED, GIT_DELETED, LINE, MUTED, PANEL, RAISED, SELECTED,
-        TEXT, UI_FONT, git_status,
+        ACCENT, ACCENT_SOFT, FAINT, GIT_ADDED, GIT_DELETED, GIT_RENAMED, LINE, MUTED, PANEL, RAISED,
+        SELECTED, TEXT, UI_FONT, git_status,
     },
     workspace::{Entry, action, menu_entry, primary_action},
 };
@@ -27,12 +27,15 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use std::{
-    collections::{HashSet, VecDeque},
+    collections::{HashMap, HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
+
+mod history;
+use history::UNPUSHED;
 
 /// Coalesce one burst of writes (an editor's atomic save, a formatter) into one nudge.
 const NUDGE_DELAY: Duration = Duration::from_millis(125);
@@ -50,6 +53,8 @@ enum Section {
     Staged,
     Changes,
     Branch,
+    /// The files of a commit opened in the Commits pane.
+    History,
 }
 
 impl Section {
@@ -58,6 +63,7 @@ impl Section {
             Self::Staged => "Preparadas",
             Self::Changes => "Alterações",
             Self::Branch => "Commitado na branch",
+            Self::History => "Commits",
         }
     }
     fn row_label(self) -> &'static str {
@@ -65,6 +71,7 @@ impl Section {
             Self::Staged => "Preparada",
             Self::Changes => "Alteração",
             Self::Branch => "Na branch",
+            Self::History => "No commit",
         }
     }
 }
@@ -133,6 +140,10 @@ pub struct Review {
     last_finish: Option<Instant>,
     last_duration: Duration,
     collapsed: HashSet<Section>,
+    /// The commit whose files the Commits pane lists.
+    open_commit: Option<String>,
+    /// Files of commits opened before; a commit never changes.
+    commit_files: HashMap<String, Result<Vec<Change>, String>>,
 }
 
 impl Review {
@@ -193,6 +204,8 @@ impl Review {
             last_finish: None,
             last_duration: Duration::ZERO,
             collapsed: HashSet::new(),
+            open_commit: None,
+            commit_files: HashMap::new(),
         }
     }
 
@@ -615,7 +628,7 @@ impl Review {
         let bulk = match section {
             Section::Staged => Some(("Despreparar tudo", "icons/minus.svg", true)),
             Section::Changes => Some(("Preparar tudo", "icons/plus.svg", false)),
-            Section::Branch => None,
+            Section::Branch | Section::History => None,
         };
         let base = (section == Section::Branch)
             .then(|| self.repo.as_ref()?.base.as_ref().map(|b| b.name.clone()))
@@ -721,7 +734,7 @@ impl Review {
         if let Some(previous) = &change.previous {
             tip = format!("{previous} → {tip}");
         }
-        let toggle = (section != Section::Branch).then(|| {
+        let toggle = matches!(section, Section::Staged | Section::Changes).then(|| {
             let target = change.clone();
             let (label, glyph) = if section == Section::Staged {
                 ("Despreparar", "icons/minus.svg")
@@ -840,7 +853,7 @@ impl Review {
                     Box::new(move |v, w, cx| v.open_file(&file, w, cx)),
                 ));
             }
-            if section != Section::Branch {
+            if matches!(section, Section::Staged | Section::Changes) {
                 menu = menu.separator().item(item(
                     if section == Section::Staged {
                         "Despreparar"
@@ -902,18 +915,39 @@ impl Review {
 
     fn summary(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
         let totals = repo.totals();
-        let sync: Option<SharedString> = match (&repo.upstream, repo.ahead, repo.behind) {
-            (None, _, _) => Some("Sem upstream".into()),
+        let sync: Option<AnyElement> = match (&repo.upstream, repo.ahead, repo.behind) {
+            (None, _, _) => Some(div().child("Sem upstream").into_any_element()),
             (Some(_), 0, 0) => None,
-            (Some(_), ahead, behind) => Some(
-                [(ahead, "↑"), (behind, "↓")]
-                    .into_iter()
-                    .filter(|(n, _)| *n > 0)
-                    .map(|(n, arrow)| format!("{arrow}{n}"))
-                    .collect::<Vec<_>>()
-                    .join(" ")
-                    .into(),
-            ),
+            (Some(_), ahead, behind) => {
+                let count = |glyph: &'static str, tint: u32, n: u32| {
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(rgb(TEXT))
+                        .child(svg().path(glyph).size(px(12.)).text_color(rgb(tint)))
+                        .child(n.to_string())
+                };
+                let label = match (ahead, behind) {
+                    (a, 0) => format!("{a} para enviar"),
+                    (0, b) => format!("{b} para receber"),
+                    (a, b) => format!("{a} para enviar, {b} para receber"),
+                };
+                Some(
+                    div()
+                        .id("git-sync")
+                        .flex()
+                        .gap(px(8.))
+                        .aria_label(label.clone())
+                        .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
+                        .when(ahead > 0, |d| d.child(count("icons/arrow-up.svg", UNPUSHED, ahead)))
+                        .when(behind > 0, |d| {
+                            d.child(count("icons/arrow-down.svg", GIT_RENAMED, behind))
+                        })
+                        .into_any_element(),
+                )
+            }
         };
         let root: SharedString = repo.root.display().to_string().into();
         div()
@@ -1072,7 +1106,15 @@ impl Review {
                     .size(px(14.))
                     .text_color(rgb(if enabled { MUTED } else { FAINT })),
             )
-            .child(text);
+            .child(text)
+            .when(enabled && !pulls && tracked && repo.ahead > 0, |d| {
+                d.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(rgb(UNPUSHED))
+                        .child(format!("↑{}", repo.ahead)),
+                )
+            });
         let this = cx.weak_entity();
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             let item = |label: &'static str,
@@ -1180,18 +1222,16 @@ impl Render for Review {
             );
         }
         let count = self.rows().len();
-        if count == 0 {
-            return panel.child(
-                div()
-                    .flex_1()
-                    .p_3()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .text_color(rgb(MUTED))
-                    .child("Nenhuma alteração local."),
-            );
-        }
-        panel.child(
+        let changes = if count == 0 {
+            div()
+                .flex_none()
+                .p_3()
+                .border_t_1()
+                .border_color(rgb(LINE))
+                .text_color(rgb(MUTED))
+                .child("Nenhuma alteração local.")
+                .into_any_element()
+        } else {
             uniform_list(
                 "git-changes",
                 count,
@@ -1201,8 +1241,18 @@ impl Render for Review {
             .border_t_1()
             .border_color(rgb(LINE))
             .min_w_0()
-            .min_h_0()
-            .flex_1(),
-        )
+            .min_h(px(90.))
+            .flex_1()
+            .into_any_element()
+        };
+        let history = self.history_pane(&repo, cx);
+        // Without the Commits pane open, the changes take the remaining height.
+        let fill = history
+            .as_ref()
+            .is_none_or(|_| self.collapsed.contains(&Section::History));
+        panel
+            .child(changes)
+            .when(fill && count == 0, |d| d.child(div().flex_1()))
+            .children(history)
     }
 }
