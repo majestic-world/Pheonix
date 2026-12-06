@@ -1,25 +1,29 @@
 use anyhow::{Context, Result, bail, ensure};
 use gpui_kit::component::diff::DiffFile;
 use std::{
+    io::Read,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
-    process::Command,
+    process::{Command, Stdio},
 };
 
-pub fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    execute(dir, args, false)
-}
-fn execute(dir: &Path, args: &[&str], diff_exit: bool) -> Result<Vec<u8>> {
-    let out = Command::new("git")
+fn git(dir: &Path) -> Command {
+    let mut command = Command::new("git");
+    command
         .args(["--literal-pathspecs", "-c", "color.ui=false"])
-        .args(args)
         .current_dir(dir)
         .creation_flags(0x08000000)
         .env("GIT_TERMINAL_PROMPT", "0")
-        .env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_OPTIONAL_LOCKS", "0");
+    command
+}
+
+pub fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    let out = git(dir)
+        .args(args)
         .output()
         .context("Git unavailable: check the installation and PATH")?;
-    if !out.status.success() && !(diff_exit && out.status.code() == Some(1)) {
+    if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim_end());
     }
     Ok(out.stdout)
@@ -79,7 +83,11 @@ impl Snapshot {
                 files.push(Change {
                     code: code as char,
                     path: path.clone(),
-                    previous: if i == 0 { previous.clone() } else { None },
+                    previous: if matches!(code, b'R' | b'C') {
+                        previous.clone()
+                    } else {
+                        None
+                    },
                     staged: i == 0,
                 });
             }
@@ -122,33 +130,103 @@ fn index_signature(dir: &Path) -> Result<Vec<u8>> {
         ],
     )
 }
-pub fn patch(dir: &Path, c: &Change) -> Result<Vec<DiffFile>> {
-    let raw = if c.code == '?' {
-        execute(
-            dir,
-            &[
-                "diff",
-                "--no-ext-diff",
-                "--no-textconv",
-                "--no-index",
-                "--",
-                "/dev/null",
-                &c.path,
-            ],
-            true,
-        )?
-    } else {
-        let mut args = vec!["diff", "--no-ext-diff", "--no-textconv", "--find-renames"];
-        if c.staged {
-            args.push("--cached");
-        }
-        args.push("--");
-        args.extend(c.paths());
-        run(dir, &args)?
-    };
-    Ok(DiffFile::parse(&String::from_utf8_lossy(&raw))
-        .map_err(|e| anyhow::anyhow!("Cannot display patch: {e}"))?)
+
+const PATCH_BYTES: usize = 4 * 1024 * 1024;
+const PATCH_LINES: usize = 64_000;
+const PATCH_LIMIT: &str = "A comparação excede o limite de 4 MiB ou 64 mil linhas.";
+
+pub struct Patch {
+    pub bytes: Vec<u8>,
+    pub files: Vec<DiffFile>,
 }
+
+/// None means the exact patch is already installed, including its metadata.
+pub fn patch(dir: &Path, change: &Change, cached: Option<&[u8]>) -> Result<Option<Patch>> {
+    let bytes = match patch_bytes(dir, change, "--unified=4096")? {
+        Some(bytes) => bytes,
+        None if matches!(change.code, 'M' | 'R' | 'C' | 'T') => {
+            patch_bytes(dir, change, "--unified=12")?.context(PATCH_LIMIT)?
+        }
+        None => bail!("{PATCH_LIMIT}"),
+    };
+    if cached == Some(bytes.as_slice()) {
+        return Ok(None);
+    }
+    let text = std::str::from_utf8(&bytes).context("O arquivo não contém texto UTF-8.")?;
+    ensure!(
+        !text.contains('\0'),
+        "O conteúdo binário não pode ser exibido como texto."
+    );
+    let mut files = DiffFile::parse(text).map_err(|err| {
+        anyhow::anyhow!("Não foi possível interpretar a comparação do Git: {err}")
+    })?;
+    // A copy's source can have its own independent patch within these pathspecs.
+    files.retain(|file| &**file.path() == change.path.as_str());
+    Ok(Some(Patch { bytes, files }))
+}
+
+fn patch_bytes(dir: &Path, change: &Change, context: &str) -> Result<Option<Vec<u8>>> {
+    let untracked = change.code == '?';
+    let mut command = git(dir);
+    command.env("LC_ALL", "C").args([
+        "diff",
+        "--patch",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--no-relative",
+        "--src-prefix=a/",
+        "--dst-prefix=b/",
+        context,
+    ]);
+    if untracked {
+        command.args(["--no-index", "--", "/dev/null", &change.path]);
+    } else {
+        command.arg(if change.code == 'C' {
+            "--find-copies-harder"
+        } else {
+            "--find-renames"
+        });
+        if change.staged {
+            command.arg("--cached");
+        }
+        command.arg("--").args(change.paths());
+    }
+    // Do not collect unbounded output (or parse a cut hunk as if it were complete).
+    let mut child = command
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .context("Não foi possível iniciar o Git.")?;
+    let mut bytes = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .expect("piped stdout")
+        .take((PATCH_BYTES + 1) as u64)
+        .read_to_end(&mut bytes);
+    if read.is_err() || bytes.len() > PATCH_BYTES {
+        let _ = child.kill();
+    }
+    let status = child.wait()?;
+    read?;
+    if bytes.len() > PATCH_BYTES {
+        return Ok(None);
+    }
+    ensure!(
+        status.success() || (untracked && status.code() == Some(1)),
+        "O Git não conseguiu ler a alteração ({status})."
+    );
+    if bytes
+        .iter()
+        .filter(|&&byte| byte == b'\n')
+        .nth(PATCH_LINES)
+        .is_some()
+    {
+        return Ok(None);
+    }
+    Ok(Some(bytes))
+}
+
 pub fn stage(dir: &Path, c: &Change) -> Result<()> {
     let mut args = if !c.staged {
         vec!["add", "-A", "--"]
@@ -168,4 +246,53 @@ pub fn commit_index(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str)
     );
     run(dir, &["commit", "-m", message])?;
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui_kit::component::diff::DiffFileStatus;
+    use std::fs;
+    use tempfile::tempdir;
+
+    #[test]
+    fn staged_add_keeps_index_content_after_worktree_edit() -> Result<()> {
+        let repo = tempdir()?;
+        let root = repo.path();
+        run(root, &["init"])?;
+        let path = "ação [prévia] do arquivo.txt";
+        fs::write(root.join(path), "preparada\n")?;
+        let mut change = Change {
+            path: path.into(),
+            code: '?',
+            staged: false,
+            previous: None,
+        };
+        for quote in ["true", "false"] {
+            run(root, &["config", "core.quotePath", quote])?;
+            let patch = patch(root, &change, None)?.unwrap();
+            let file = &patch.files[0];
+            assert_eq!(file.status(), DiffFileStatus::Added);
+            assert_eq!(&**file.path(), path);
+            assert_eq!(
+                file.source_lines().next().map(|(_, text)| &**text),
+                Some("preparada")
+            );
+        }
+        run(root, &["add", "--", path])?;
+        change.code = 'A';
+        change.staged = true;
+        let staged = patch(root, &change, None)?.unwrap();
+        fs::write(root.join(path), "editada depois\n")?;
+        assert!(patch(root, &change, Some(&staged.bytes))?.is_none());
+        change.code = 'M';
+        change.staged = false;
+        let working = patch(root, &change, None)?.unwrap();
+        let lines: Vec<_> = working.files[0]
+            .source_lines()
+            .map(|(_, text)| &**text)
+            .collect();
+        assert_eq!(lines, ["preparada", "editada depois"]);
+        Ok(())
+    }
 }

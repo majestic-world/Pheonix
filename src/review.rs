@@ -1,26 +1,22 @@
 use crate::{
+    Phoenix,
     repository::{self, Change, Snapshot},
     workspace::action,
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
-use gpui_kit::component::{
-    diff::{Diff, DiffMode, DiffState},
-    input::{Input, InputState},
-};
-use std::{ops::Range, path::PathBuf};
+use gpui_kit::component::input::{Input, InputState};
+use std::{ops::Range, path::PathBuf, rc::Rc};
 
 pub struct Review {
     pub folder: PathBuf,
-    pub(crate) repo: Option<Snapshot>,
+    pub(crate) repo: Option<Rc<Snapshot>>,
     pub(crate) trees: crate::worktrees::Trees,
-    diff: Option<Entity<DiffState>>,
+    owner: WeakEntity<Phoenix>,
     message: Entity<InputState>,
     selected: Option<Change>,
     pub(crate) info: String,
     visible: bool,
-    split: bool,
-    request: u64,
     pub(crate) busy: bool,
     reading: bool,
     revision: u64,
@@ -30,7 +26,7 @@ pub struct Review {
 impl Review {
     pub fn new(
         folder: PathBuf,
-        owner: WeakEntity<crate::Phoenix>,
+        owner: WeakEntity<Phoenix>,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -43,15 +39,13 @@ impl Review {
         .detach();
         Self {
             folder,
-            trees: crate::worktrees::Trees::new(owner, w, cx),
+            trees: crate::worktrees::Trees::new(owner.clone(), w, cx),
+            owner,
             repo: None,
-            diff: None,
             message,
             selected: None,
             info: String::new(),
             visible: false,
-            split: false,
-            request: 0,
             busy: false,
             reading: false,
             revision: 0,
@@ -68,7 +62,6 @@ impl Review {
             self.refresh(cx);
         } else {
             self.revision += 1;
-            self.request += 1;
             self.watcher = None;
             self.pending = false;
         }
@@ -85,7 +78,6 @@ impl Review {
         self.pending = false;
         self.reading = true;
         let revision = self.revision;
-        self.request += 1;
         let folder = self.folder.clone();
         let open = self.trees.open;
         let watch = self.watcher.is_none();
@@ -107,6 +99,7 @@ impl Review {
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
+            let mut sync = None;
             let _ = this.update(cx, |v, cx| {
                 v.reading = false;
                 if !v.visible {
@@ -149,20 +142,22 @@ impl Review {
                             None => {}
                         }
                         v.trees.rows = rows;
-                        v.repo = Some(repo);
-                        if let Some(c) = v.selected.clone().filter(|_| !v.trees.open) {
-                            if v.repo.as_ref().is_some_and(|r| r.files.contains(&c)) {
-                                v.select(c, cx)
-                            } else {
-                                v.diff = None;
-                                v.selected = None;
+                        if let Some(selected) = &v.selected {
+                            let current = repo
+                                .files
+                                .iter()
+                                .find(|c| c.path == selected.path && c.staged == selected.staged);
+                            if current != Some(selected) {
+                                v.selected = current.cloned();
                             }
                         }
+                        let repo = Rc::new(repo);
+                        sync = Some((v.owner.clone(), v.folder.clone(), Rc::clone(&repo)));
+                        v.repo = Some(repo);
                     }
                     Err(e) => {
                         v.repo = None;
                         v.selected = None;
-                        v.diff = None;
                         v.info = format!("Não foi possível ler o repositório.\n{e}");
                     }
                 }
@@ -171,46 +166,60 @@ impl Review {
                 }
                 cx.notify()
             });
+            if let Some((owner, folder, repo)) = sync {
+                let _ = owner.update(cx, |p, cx| {
+                    if p.directory == folder {
+                        p.sync_diff(&repo, cx);
+                    }
+                });
+            }
         })
         .detach();
         cx.notify();
     }
-    fn select(&mut self, c: Change, cx: &mut Context<Self>) {
-        let Some(r) = &self.repo else { return };
-        if self.selected.as_ref() != Some(&c) {
-            self.diff = None;
-            self.info.clear();
-            self.selected = Some(c.clone());
+    pub(crate) fn select_comparison(&mut self, change: Option<&Change>, cx: &mut Context<Self>) {
+        if self.selected.as_ref() != change {
+            self.selected = change.cloned();
+            cx.notify();
         }
-        self.request += 1;
-        let id = self.request;
-        let dir = r.root.clone();
-        let task = cx.background_spawn(async move { repository::patch(&dir, &c) });
-        cx.spawn(async move |this, cx| {
-            let result = task.await;
-            let _ = this.update(cx, |v, cx| {
-                if v.request != id {
-                    return;
-                }
-                match result {
-                    Ok(files) => {
-                        let mode = if v.split {
-                            DiffMode::Split
-                        } else {
-                            DiffMode::Unified
-                        };
-                        v.diff = Some(cx.new(|cx| DiffState::new(files, cx).with_mode(mode)))
-                    }
-                    Err(e) => {
-                        v.diff = None;
-                        v.info = format!("Não foi possível exibir o diff: {e}");
-                    }
-                }
-                cx.notify();
-            });
-        })
-        .detach();
-        cx.notify();
+    }
+    fn open_change(
+        this: &WeakEntity<Self>,
+        index: usize,
+        change: &Change,
+        w: &mut Window,
+        cx: &mut App,
+    ) {
+        let Ok(Some((owner, root))) = this.update(cx, |v, cx| {
+            let repo = v.repo.as_ref()?;
+            let owner = v.owner.upgrade()?;
+            if repo.files.get(index) != Some(change) || owner.read(cx).directory != v.folder {
+                return None;
+            }
+            v.selected = Some(change.clone());
+            cx.notify();
+            Some((owner, repo.root.clone()))
+        }) else {
+            return;
+        };
+        owner.update(cx, |p, cx| p.open_diff(root, change.clone(), w, cx));
+    }
+    fn toggle_staged(&mut self, target: &Change, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        if self.selected.as_ref() != Some(target) {
+            return;
+        }
+        let root = repo.root.clone();
+        let change = target.clone();
+        self.modify(cx, move || {
+            repository::stage(&root, &change)?;
+            Ok(if change.staged {
+                "Alteração retirada da preparação."
+            } else {
+                "Alteração preparada."
+            }
+            .into())
+        });
     }
     pub(crate) fn modify(
         &mut self,
@@ -230,8 +239,6 @@ impl Review {
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 v.info = result.unwrap_or_else(|e| format!("Falha na operação do Git: {e}"));
-                v.selected = None;
-                v.diff = None;
                 v.refresh(cx);
             });
         })
@@ -257,9 +264,11 @@ impl Review {
                 if let Some((label, count)) = section {
                     return Some(
                         div()
+                            .w_full()
                             .h(px(32.))
                             .px_3()
                             .flex()
+                            .gap_2()
                             .items_center()
                             .justify_between()
                             .text_sm()
@@ -278,31 +287,57 @@ impl Review {
                     "Alteração"
                 };
                 let item = change.clone();
+                let review = cx.weak_entity();
+                let selected = self.selected.as_ref() == Some(change);
+                let file = div()
+                    .id(("git-file", index))
+                    .role(Role::Button)
+                    .aria_label(format!("{side}: {}", change.path))
+                    .h(px(32.))
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .items_center()
+                    .px_3()
+                    .gap_2()
+                    .cursor_pointer()
+                    .hover(|s| s.bg(rgb(0x26252d)))
+                    .on_click(move |_, w, cx| Self::open_change(&review, index, &item, w, cx))
+                    .child(
+                        div()
+                            .w(px(18.))
+                            .flex_shrink_0()
+                            .text_color(rgb(0xb8aaef))
+                            .child(change.code.to_string()),
+                    )
+                    .child(div().min_w_0().truncate().child(change.path.clone()));
                 Some(
                     div()
-                        .id(("git-file", index))
-                        .role(Role::Button)
-                        .aria_label(format!("{side}: {}", change.path))
-                        .h(px(32.))
                         .w_full()
-                        .min_w_0()
                         .flex()
                         .items_center()
-                        .px_3()
-                        .gap_2()
-                        .cursor_pointer()
-                        .hover(|s| s.bg(rgb(0x26252d)))
-                        .on_click(cx.listener(move |v, _, _, cx| {
-                            v.select(item.clone(), cx);
-                        }))
-                        .child(
-                            div()
-                                .w(px(18.))
-                                .flex_shrink_0()
-                                .text_color(rgb(0xb8aaef))
-                                .child(change.code.to_string()),
-                        )
-                        .child(div().min_w_0().truncate().child(change.path.clone()))
+                        .min_w_0()
+                        .h(px(32.))
+                        .when(selected, |row| {
+                            row.bg(rgb(0x302d3b)).text_color(rgb(0xb8aaef))
+                        })
+                        .child(file)
+                        .when(selected && !self.busy, |row| {
+                            let target = change.clone();
+                            let label = if change.staged {
+                                "Despreparar"
+                            } else {
+                                "Preparar"
+                            };
+                            row.child(
+                                action(
+                                    "change-index",
+                                    label,
+                                    cx.listener(move |v, _, _, cx| v.toggle_staged(&target, cx)),
+                                )
+                                .flex_shrink_0(),
+                            )
+                        })
                         .into_any_element(),
                 )
             })
@@ -353,99 +388,6 @@ impl Review {
                 .into_any_element()
         };
         footer.child(div().flex().justify_end().child(button))
-    }
-
-    fn diff_view(&self, change: &Change, cx: &Context<Self>) -> Div {
-        let toolbar = div()
-            .flex()
-            .flex_col()
-            .flex_shrink_0()
-            .p_3()
-            .gap_2()
-            .child(div().flex().child(action(
-                "back-changes",
-                "Voltar às alterações",
-                cx.listener(|v, _, _, cx| {
-                    v.request += 1;
-                    v.selected = None;
-                    v.diff = None;
-                    v.info.clear();
-                    cx.notify();
-                }),
-            )))
-            .child(div().min_w_0().truncate().child(change.path.clone()))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_2()
-                    .child(action(
-                        "change-index",
-                        if change.staged {
-                            "Despreparar"
-                        } else {
-                            "Preparar"
-                        },
-                        cx.listener(|v, _, _, cx| {
-                            let (Some(repo), Some(change)) = (&v.repo, v.selected.clone()) else {
-                                return;
-                            };
-                            let root = repo.root.clone();
-                            v.modify(cx, move || {
-                                repository::stage(&root, &change)?;
-                                Ok(if change.staged {
-                                    "Alteração retirada da preparação."
-                                } else {
-                                    "Alteração preparada."
-                                }
-                                .into())
-                            });
-                        }),
-                    ))
-                    .child(action(
-                        "mode",
-                        if self.split {
-                            "Unificar diff"
-                        } else {
-                            "Dividir diff"
-                        },
-                        cx.listener(|v, _, _, cx| {
-                            v.split = !v.split;
-                            if let Some(diff) = &v.diff {
-                                diff.update(cx, |s, cx| {
-                                    s.set_mode(
-                                        if v.split {
-                                            DiffMode::Split
-                                        } else {
-                                            DiffMode::Unified
-                                        },
-                                        cx,
-                                    )
-                                });
-                            }
-                            cx.notify();
-                        }),
-                    )),
-            );
-        let content = div().min_w_0().min_h_0().flex_1().overflow_hidden();
-        let content = if let Some(diff) = &self.diff {
-            content.child(Diff::new(diff).size_full())
-        } else if self.info.is_empty() {
-            content
-                .p_3()
-                .text_color(rgb(0xa5a6b2))
-                .child("Carregando diff…")
-        } else {
-            content
-        };
-        div()
-            .flex()
-            .flex_col()
-            .min_w_0()
-            .min_h_0()
-            .flex_1()
-            .child(toolbar)
-            .child(content)
     }
 }
 
@@ -553,9 +495,6 @@ impl Render for Review {
                     cx.listener(move |v, _, _, cx| {
                         if v.trees.open != trees {
                             v.trees.open = trees;
-                            v.request += 1;
-                            v.selected = None;
-                            v.diff = None;
                             v.refresh(cx);
                         }
                     }),
@@ -566,9 +505,6 @@ impl Render for Review {
         panel = panel.child(tabs);
         if self.trees.open {
             return panel.child(self.trees_view(cx));
-        }
-        if let Some(change) = &self.selected {
-            return panel.child(self.diff_view(change, cx));
         }
         if repo.files.is_empty() {
             panel = panel.child(
@@ -585,6 +521,7 @@ impl Render for Review {
                     repo.files.len() + 2,
                     cx.processor(|v, range, _, cx| v.change_rows(range, cx)),
                 )
+                .w_full()
                 .min_w_0()
                 .min_h_0()
                 .flex_1(),

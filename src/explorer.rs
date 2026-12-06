@@ -1,7 +1,8 @@
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    Icon, IconName, Sizable,
+    ActiveTheme, Icon, IconName, Rope, Sizable,
     button::{Button, ButtonVariants},
+    highlighter::{HighlightTheme, Language, SyntaxHighlighter},
     input::{Input, InputEvent, InputState},
 };
 #[cfg(windows)]
@@ -139,11 +140,42 @@ enum DocumentBody {
     Text {
         text: SharedString,
         numbers: SharedString,
+        highlights: Vec<(Range<usize>, HighlightStyle)>,
         truncated: bool,
     },
 }
 
-fn read_document(root: &Path, path: &Path) -> io::Result<DocumentBody> {
+fn document_highlights(
+    path: &Path,
+    text: &str,
+    theme: &HighlightTheme,
+) -> Vec<(Range<usize>, HighlightStyle)> {
+    let Some((_, extension)) = path
+        .file_name()
+        .and_then(|name| name.to_str())
+        .and_then(|name| name.rsplit_once('.'))
+    else {
+        return Vec::new();
+    };
+    // Diff recognizes these file extensions in addition to the registry's language aliases.
+    let language = Language::from_str(match extension.to_ascii_lowercase().as_str() {
+        "jsx" | "mjs" | "cjs" => "javascript",
+        "mts" | "cts" => "typescript",
+        "htm" => "html",
+        "pyi" => "python",
+        other => other,
+    });
+    if language == Language::Plain {
+        return Vec::new();
+    }
+    let mut highlighter = SyntaxHighlighter::new(language.name());
+    highlighter.update(None, &Rope::from_str(text), None);
+    let mut highlights = highlighter.styles(&(0..text.len()), theme);
+    highlights.retain(|(_, style)| *style != HighlightStyle::default());
+    highlights
+}
+
+fn read_document(root: &Path, path: &Path, theme: &HighlightTheme) -> io::Result<DocumentBody> {
     let _guards = guard_folders(root, path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
     let unsupported = |kind| {
         DocumentBody::Notice(if kind == Kind::Link {
@@ -200,6 +232,7 @@ fn read_document(root: &Path, path: &Path) -> io::Result<DocumentBody> {
     }
     Ok(DocumentBody::Text {
         numbers: numbers.into(),
+        highlights: document_highlights(path, &text, theme),
         text: text.into(),
         truncated,
     })
@@ -539,8 +572,10 @@ impl Document {
             .unwrap_or(&path)
             .display()
             .to_string();
+        let theme = cx.theme().highlight_theme.clone();
         let task = cx.background_spawn(async move {
-            read_document(&root, &path).unwrap_or_else(|error| DocumentBody::Notice(reason(error)))
+            read_document(&root, &path, &theme)
+                .unwrap_or_else(|error| DocumentBody::Notice(reason(error)))
         });
         cx.spawn(async move |this, cx| {
             let body = task.await;
@@ -588,7 +623,12 @@ impl Render for Document {
                 .text_color(rgb(MUTED))
                 .child(*note)
                 .into_any_element(),
-            DocumentBody::Text { text, numbers, .. } => div()
+            DocumentBody::Text {
+                text,
+                numbers,
+                highlights,
+                ..
+            } => div()
                 .id("document-content")
                 .track_scroll(&self.scroll)
                 .overflow_scroll()
@@ -613,7 +653,13 @@ impl Render for Document {
                         .text_right()
                         .child(numbers.clone()),
                 )
-                .child(div().flex_none().px_3().child(text.clone()))
+                .child(div().flex_none().px_3().child(if highlights.is_empty() {
+                    text.clone().into_any_element()
+                } else {
+                    StyledText::new(text.clone())
+                        .with_highlights(highlights.iter().cloned())
+                        .into_any_element()
+                }))
                 .into_any_element(),
         };
         div()
@@ -631,5 +677,39 @@ impl Render for Document {
             .text_color(rgb(TEXT))
             .child(header)
             .child(content)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{DOCUMENT_BYTES, DocumentBody, HighlightTheme, fs, read_document};
+
+    #[test]
+    fn highlights_use_displayed_utf8_offsets_in_a_truncated_document() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example.JSON");
+        let mut bytes = "{\r\n  \"ação\": 42\r\n}\r\n".as_bytes().to_vec();
+        bytes.resize(DOCUMENT_BYTES - 1, b' ');
+        bytes.extend_from_slice("é".as_bytes());
+        fs::write(&path, bytes).unwrap();
+
+        let theme = HighlightTheme::default_dark();
+        let DocumentBody::Text {
+            text,
+            numbers,
+            highlights,
+            truncated,
+        } = read_document(dir.path(), &path, &theme).unwrap()
+        else {
+            panic!("a truncated UTF-8 character must not hide the valid prefix");
+        };
+        assert!(truncated);
+        assert_eq!(numbers.as_str(), "1\n2\n3\n4");
+        assert_eq!(text.trim_end(), "{\n  \"ação\": 42\n}");
+        let start = text.find("42").unwrap();
+        let number = theme.style("number").unwrap();
+        assert!(highlights.iter().any(|(range, style)| {
+            range.contains(&start) && range.contains(&(start + 1)) && *style == number
+        }));
     }
 }

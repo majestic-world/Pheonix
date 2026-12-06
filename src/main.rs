@@ -3,6 +3,7 @@ mod changes;
 mod chrome;
 mod explorer;
 mod input;
+mod patch_view;
 mod repository;
 mod review;
 mod session;

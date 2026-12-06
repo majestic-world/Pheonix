@@ -69,6 +69,15 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Div {
             false,
             false,
         ),
+        Content::Diff { title, path, .. } => (
+            title.clone(),
+            format!("Comparação: {title}"),
+            path.clone(),
+            "icons/git-compare.svg",
+            0x9bc6b4,
+            false,
+            false,
+        ),
         Content::Terminal { tool, session } => {
             let i = TOOLS
                 .iter()
@@ -340,12 +349,14 @@ impl Phoenix {
             self.explorer = None;
         }
         let git_visible = inspect && self.git_tab;
-        if git_visible && self.review.is_none() {
+        let diff = self.active_diff().cloned();
+        let git_observed = git_visible || (diff.is_some() && !self.launcher_open);
+        if git_observed && self.review.is_none() {
             let owner = cx.weak_entity();
             self.review = Some(cx.new(|cx| Review::new(self.directory.clone(), owner, w, cx)));
         }
         if let Some(review) = &self.review {
-            review.update(cx, |r, cx| r.set_visible(git_visible, cx));
+            review.update(cx, |r, cx| r.set_visible(git_observed, cx));
         }
         if inspect && !self.git_tab && self.explorer.is_none() {
             let owner = cx.weak_entity();
@@ -355,6 +366,7 @@ impl Phoenix {
         let launchpad = self.launcher_open || self.tabs.is_empty();
         let session = self.session();
         let (status, light) = match session {
+            None if diff.is_some() => ("Comparação Git".into(), 0x9bc6b4),
             None if document.is_some() => ("Arquivo aberto".into(), IRIS),
             None => ("Sem sessão".to_string(), 0x83838e),
             Some(s) => match s.exit.lock().unwrap().clone() {
@@ -473,6 +485,8 @@ impl Phoenix {
             body.child(self.launchpad(cx))
         } else if let Some(doc) = document {
             body.child(doc)
+        } else if let Some(diff) = diff {
+            body.child(diff)
         } else {
             body.role(Role::Group)
                 .aria_label("Área do terminal")

@@ -24,7 +24,7 @@ public static class WindowTiming {
  public static void Click(IntPtr h,int x,int y){IntPtr l=(IntPtr)((y<<16)|x);PostMessage(h,0x200,IntPtr.Zero,l);PostMessage(h,0x201,(IntPtr)1,l);PostMessage(h,0x202,IntPtr.Zero,l);}
  public static void Key(IntPtr h,char c){PostMessage(h,0x100,(IntPtr)Char.ToUpperInvariant(c),(IntPtr)1);PostMessage(h,0x102,(IntPtr)c,(IntPtr)1);PostMessage(h,0x101,(IntPtr)Char.ToUpperInvariant(c),(IntPtr)1);}
  public static uint Pixel(IntPtr h,int x,int y){var p=new POINT{x=x,y=y};ClientToScreen(h,ref p);if(WindowFromPoint(p)!=h)return UInt32.MaxValue;var dc=GetDC(IntPtr.Zero);try{return GetPixel(dc,p.x,p.y);}finally{ReleaseDC(IntPtr.Zero,dc);}}
- public static double Until(IntPtr h,int x,int y,uint color,Stopwatch time){while(time.ElapsedMilliseconds<4000){if(Pixel(h,x,y)==color)return time.Elapsed.TotalMilliseconds;Thread.Sleep(1);}throw new Exception("No visible target pixel; check occlusion, scaling and coordinates.");}
+ public static double Until(IntPtr h,int x,int y,uint color,Stopwatch time){uint actual=0;while(time.ElapsedMilliseconds<4000){actual=Pixel(h,x,y);if(actual==color)return time.Elapsed.TotalMilliseconds;Thread.Sleep(1);}throw new Exception($"At client ({x},{y}) expected 0x{color:x}, got 0x{actual:x} (ffffffff = occluded).");}
  public static void Close(IntPtr h){PostMessage(h,0x10,IntPtr.Zero,IntPtr.Zero);}
 }
 '@
