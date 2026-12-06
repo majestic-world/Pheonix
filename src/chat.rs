@@ -84,6 +84,8 @@ pub(crate) enum Event {
     ImageSupport(bool),
     Ready,
     Busy(bool),
+    /// Key of the top-level assistant answer to a successfully completed turn.
+    FinalAnswer(String),
     Text {
         kind: Kind,
         key: String,

@@ -238,6 +238,11 @@ impl ChatView {
                     self.timeline.code(key, path, &text, append, done);
                 }
                 Event::EndThought(key) => self.timeline.end_thought(&key),
+                Event::FinalAnswer(key) => {
+                    if !self.cancelling {
+                        self.timeline.mark_final_answer(&key);
+                    }
+                }
                 Event::ImageSupport(supported) => self.image_support = Some(supported),
                 Event::Ready => self.ready = true,
                 Event::Busy(busy) => {

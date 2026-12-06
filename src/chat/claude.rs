@@ -5,7 +5,10 @@ mod prompts;
 #[cfg(test)]
 mod tests;
 
-use std::{collections::HashMap, path::Path};
+use std::{
+    collections::{HashMap, HashSet},
+    path::Path,
+};
 
 use serde_json::{Value, json};
 
@@ -23,6 +26,8 @@ pub(super) struct Driver {
     output: Output,
     ready: bool,
     busy: bool,
+    cancelling: bool,
+    results: HashSet<String>,
     readback: bool,
 }
 
@@ -170,6 +175,7 @@ impl Protocol for Driver {
                 io.emit(Event::Busy(self.busy));
             }
             Action::Cancel if self.busy => {
+                self.cancelling = true;
                 self.request(Request::Interrupt, json!({"subtype":"interrupt"}), io);
                 self.prompts.deny_pending(io);
             }
@@ -226,10 +232,20 @@ impl Protocol for Driver {
                     );
                 }
             }
-            "result" => {
-                self.output.result(&mut frame, io);
+            "result" if frame["parent_tool_use_id"].is_null() && (self.busy || !self.ready) => {
+                if let Some(uuid) = frame["uuid"].as_str()
+                    && !self.results.insert(uuid.to_owned())
+                {
+                    return;
+                }
+                if let Some(key) = self.output.result(&mut frame, io)
+                    && self.busy && !self.cancelling
+                {
+                    io.emit(Event::FinalAnswer(key));
+                }
                 self.output.usage(&frame, io);
                 self.busy = false;
+                self.cancelling = false;
                 self.output.reset();
                 io.emit(Event::Busy(false));
             }

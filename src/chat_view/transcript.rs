@@ -407,6 +407,50 @@ fn patch(message: &mut Message, id: usize, part: usize, cx: &mut Context<ChatVie
     )
 }
 
+fn copy_surface(
+    surface: Div,
+    label: &'static str,
+    area: &'static str,
+    id: usize,
+    row: usize,
+    top: f32,
+    cx: &mut Context<ChatView>,
+) -> Stateful<Div> {
+    const GROUP: &str = "chat-copy-surface";
+    surface
+        .id(("chat-copy-area", row))
+        .role(Role::Group)
+        .aria_label(area)
+        .relative()
+        .group(GROUP)
+        .pr(px(32.))
+        .child(
+            div()
+                .id(("chat-copy", row))
+                .role(Role::Button)
+                .aria_label(label)
+                .absolute()
+                .right(px(4.))
+                .top(px(top))
+                .size(px(24.))
+                .rounded(px(5.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .cursor_pointer()
+                .invisible()
+                .group_hover(GROUP, |s| s.visible())
+                .hover(|s| s.bg(rgb(LINE)))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    cx.stop_propagation();
+                    if let Some(text) = view.timeline.copy_message(id) {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                }))
+                .child(glyph("icons/copy.svg", MUTED, 14.)),
+        )
+}
+
 impl ChatView {
     pub(super) fn row(&mut self, row: usize, scale: f32, cx: &mut Context<Self>) -> AnyElement {
         let (id, part, message) = self.timeline.row(row);
@@ -441,14 +485,19 @@ impl ChatView {
                             )
                         })
                         .child(message.part(part));
-                col.id(("chat-prompt", row))
-                    .role(Role::Group)
-                    .aria_label("Sua mensagem")
-                    .flex()
+                col.flex()
                     .items_center()
                     .justify_end()
                     .when(first, |d| d.pt(px(16.)))
-                    .child(bubble)
+                    .child(copy_surface(
+                        bubble,
+                        "Copiar prompt",
+                        "Sua mensagem",
+                        id,
+                        row,
+                        4.,
+                        cx,
+                    ))
                     .into_any_element()
             }
             Kind::Assistant => {
@@ -468,9 +517,26 @@ impl ChatView {
                             ),
                     )
                 });
-                answer
-                    .children(message.passages(part).iter().enumerate().map(passage))
+                let answer =
+                    answer.children(message.passages(part).iter().enumerate().map(passage));
+                if message.can_copy() {
+                    copy_surface(
+                        answer,
+                        "Copiar resposta final",
+                        "Resposta final",
+                        id,
+                        row,
+                        if first { 14. } else { 0. },
+                        cx,
+                    )
                     .into_any_element()
+                } else {
+                    answer
+                        .id(("chat-reply", row))
+                        .role(Role::Group)
+                        .aria_label("Mensagem do agente")
+                        .into_any_element()
+                }
             }
             Kind::Work => col.child(work_summary(message, id, cx)).into_any_element(),
             Kind::Code => col.child(patch(message, id, part, cx)).into_any_element(),
@@ -478,6 +544,9 @@ impl ChatView {
                 .child(activity(message, id, part, cx))
                 .into_any_element(),
             Kind::Usage => col
+                .id(("chat-usage", row))
+                .role(Role::Group)
+                .aria_label("Uso de tokens")
                 .pt(px(6.))
                 .flex()
                 .items_center()
@@ -490,7 +559,11 @@ impl ChatView {
                 .into_any_element(),
             Kind::Info | Kind::Error => {
                 let error = message.kind == Kind::Error;
-                col.flex()
+                let text = message.part(part);
+                col.id(("chat-notice", row))
+                    .role(Role::Group)
+                    .aria_label(text.clone())
+                    .flex()
                     .items_start()
                     .gap(px(7.))
                     .when(first, |d| {
@@ -512,7 +585,7 @@ impl ChatView {
                             .text_size(px(12.))
                             .line_height(px(19.))
                             .text_color(rgb(if error { GIT_DELETED } else { MUTED }))
-                            .child(message.part(part)),
+                            .child(text),
                     )
                     .into_any_element()
             }

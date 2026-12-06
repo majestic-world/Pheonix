@@ -300,7 +300,6 @@ impl Body {
         })
     }
 
-    #[cfg(test)]
     fn copy(&self) -> String {
         let size = self
             .blocks
@@ -332,6 +331,7 @@ pub(super) struct Message {
     body: Body,
     pub expanded: bool,
     disclosure: Disclosure,
+    final_answer: bool,
     pub(super) code_path: Option<SharedString>,
     hidden: bool,
     pub has_activity: bool,
@@ -339,6 +339,10 @@ pub(super) struct Message {
 }
 
 impl Message {
+    pub fn can_copy(&self) -> bool {
+        self.kind == Kind::User || self.final_answer
+    }
+
     pub fn foldable(&self) -> bool {
         matches!(self.kind, Kind::Tool | Kind::Thought | Kind::Code)
     }
@@ -467,6 +471,20 @@ impl Timeline {
     #[cfg(test)]
     pub fn copy(&self, i: usize) -> String {
         self.messages[i].body.copy()
+    }
+
+    pub fn copy_message(&self, id: usize) -> Option<String> {
+        let message = self.messages.get(id)?;
+        message.can_copy().then(|| message.body.copy())
+    }
+
+    pub fn mark_final_answer(&mut self, key: &str) {
+        if let Some(i) = self.keyed(Kind::Assistant, key) {
+            let answer = &mut self.messages[i];
+            answer.final_answer = true;
+            self.list
+                .remeasure_items(answer.first..answer.first + answer.rows());
+        }
     }
 
     pub fn start_work(&mut self) {
@@ -712,6 +730,7 @@ impl Timeline {
             kind,
             first: self.list.item_count(),
             body,
+            final_answer: false,
             expanded: live || kind == Kind::Work,
             disclosure: if live {
                 Disclosure::LiveAuto
@@ -723,7 +742,9 @@ impl Timeline {
             hidden: false,
             images: Box::default(),
         };
-        if msg.foldable() && let Some(header) = self.work {
+        if msg.foldable()
+            && let Some(header) = self.work
+        {
             let work = &mut self.messages[header];
             msg.hidden = !work.expanded;
             if !work.has_activity {
@@ -742,6 +763,33 @@ impl Timeline {
 #[cfg(test)]
 mod work_tests {
     use super::*;
+
+    #[test]
+    fn copy_keeps_only_the_selected_turn_message_across_virtual_blocks() {
+        let mut t = Timeline::new();
+        let answer = "```rust\nlet custo = \"€\";\n```\n".repeat(180);
+        t.text(Kind::User, String::new(), "Meu prompt", false);
+        t.start_work();
+        t.text(Kind::Assistant, "comment".into(), "Vou verificar.", true);
+        t.text(Kind::Thought, "final".into(), "Atividade interna", true);
+        t.text(Kind::Assistant, "final".into(), &answer, true);
+        t.text(Kind::Usage, String::new(), "42 tokens", false);
+        assert_eq!(t.copy_message(0).as_deref(), Some("Meu prompt"));
+        assert!((1..=5).all(|i| t.copy_message(i).is_none()));
+        t.mark_final_answer("final");
+        assert_eq!(t.copy_message(4).as_deref(), Some(answer.as_str()));
+        assert!(
+            [1, 2, 3, 5]
+                .into_iter()
+                .all(|i| t.copy_message(i).is_none())
+        );
+        t.new_turn();
+        t.start_work();
+        t.text(Kind::Assistant, "comment".into(), "Outra etapa", false);
+        t.mark_final_answer("final");
+        assert!(t.copy_message(7).is_none());
+        assert_eq!(t.copy_message(4).as_deref(), Some(answer.as_str()));
+    }
 
     fn state(t: &mut Timeline, row: usize) -> (bool, bool) {
         let message = t.row(row).2;
@@ -822,7 +870,13 @@ mod work_tests {
         t.text(Kind::Thought, "reason".into(), "Ask before writing", true);
         t.finish_thought();
         assert_eq!(state(&mut t, 1), (false, false));
-        t.code("write".into(), Some("src/a.rs".into()), "+new", false, false);
+        t.code(
+            "write".into(),
+            Some("src/a.rs".into()),
+            "+new",
+            false,
+            false,
+        );
         t.text(Kind::Thought, "more".into(), "Next", true);
         t.update_work(12, true);
         assert_eq!(t.list.item_count(), 1);

@@ -17,7 +17,8 @@ pub(super) struct Output {
     streams: HashMap<String, Stream>,
     next_block: HashMap<String, usize>,
     serial: u64,
-    assistant_text: bool,
+    // Compare the SDK result with the last top-level text, never a nested agent's.
+    answer: Option<(String, String)>,
 }
 
 struct Stream {
@@ -35,7 +36,7 @@ impl Output {
     pub(super) fn reset(&mut self) {
         self.streams.clear();
         self.next_block.clear();
-        self.assistant_text = false;
+        self.answer = None;
     }
 
     fn id(&mut self, frame: &Value) -> String {
@@ -77,6 +78,9 @@ impl Output {
                 continue;
             } // User echo belongs to the composer.
             let index = (offset + i) as u64;
+            if top_level && (!assistant || error || block["type"] != "text") {
+                self.answer = None;
+            }
             if let Some(tool) = CodeTool::from_block(&block) {
                 let key = code::key(&block, &id, index);
                 tool.snapshot(key, block["input"].take(), true, io);
@@ -85,13 +89,13 @@ impl Output {
             let Some((mut kind, text)) = render(block, true) else {
                 continue;
             };
-            if top_level && kind == Kind::Assistant {
-                self.assistant_text = true;
-            }
             if error && kind == Kind::Assistant {
                 kind = Kind::Error;
             }
             let key = block_key(&id, index);
+            if top_level && kind == Kind::Assistant {
+                Self::remember(&mut self.answer, &key, &text, false);
+            }
             if kind == Kind::Thought {
                 note(io, kind, key.clone(), text);
                 io.emit(Event::EndThought(key));
@@ -101,9 +105,24 @@ impl Output {
         }
     }
 
+    fn remember(answer: &mut Option<(String, String)>, key: &str, text: &str, append: bool) {
+        if let Some((current, body)) = answer && current.as_str() == key {
+            if append {
+                body.push_str(text);
+            } else if body.as_str() != text {
+                text.clone_into(body);
+            }
+        } else {
+            *answer = Some((key.into(), text.into()));
+        }
+    }
+
     fn partial(&mut self, parent: &str, mut event: Value, io: &mut Wire) {
         match string(&event, "type") {
             "message_start" => {
+                if parent.is_empty() {
+                    self.answer = None;
+                }
                 if let Some(message) = event["message"]["id"].as_str() {
                     self.streams.insert(
                         parent.to_owned(),
@@ -123,6 +142,9 @@ impl Output {
                     return;
                 };
                 let mut content = event["content_block"].take();
+                if parent.is_empty() {
+                    self.answer = None;
+                }
                 let thought = matches!(string(&content, "type"), "thinking" | "redacted_thinking");
                 let tool = CodeTool::from_block(&content);
                 let key = if tool.is_some() {
@@ -138,7 +160,7 @@ impl Output {
                     && let Some((kind, text)) = render(content, false)
                 {
                     if parent.is_empty() && kind == Kind::Assistant {
-                        self.assistant_text = true;
+                        Self::remember(&mut self.answer, &key, &text, false);
                     }
                     io.emit(Event::Text {
                         kind,
@@ -175,7 +197,7 @@ impl Output {
                     && !text.is_empty()
                 {
                     if parent.is_empty() && kind == Kind::Assistant {
-                        self.assistant_text = true;
+                        Self::remember(&mut self.answer, &block.key, &text, true);
                     }
                     io.emit(Event::Text {
                         kind,
@@ -227,11 +249,10 @@ impl Output {
         }
     }
 
-    pub(super) fn result(&mut self, frame: &mut Value, io: &mut Wire) {
-        if matches!(
-            string(frame, "terminal_reason"),
-            "aborted_streaming" | "aborted_tools"
-        ) {
+    pub(super) fn result(&mut self, frame: &mut Value, io: &mut Wire) -> Option<String> {
+        let terminal = string(frame, "terminal_reason");
+        let aborted = terminal.starts_with("aborted") || matches!(terminal, "interrupted" | "cancelled");
+        if aborted {
             note(
                 io,
                 Kind::Info,
@@ -240,8 +261,16 @@ impl Output {
             );
         }
         let error = frame["is_error"] == true || string(frame, "subtype") != "success";
-        if !error && self.assistant_text {
-            return;
+        let complete = !aborted
+            && !error
+            && terminal != "failed"
+            && matches!(frame["stop_reason"].as_str(), None | Some("end_turn" | "stop_sequence"));
+        if !error && let Some((key, body)) = self.answer.take() {
+            match frame["result"].as_str() {
+                Some(result) if result == body => return complete.then_some(key),
+                None => return complete.then_some(key),
+                _ => {}
+            }
         }
         let text = if error && frame["errors"].as_array().is_some_and(|a| !a.is_empty()) {
             let mut details = String::new();
@@ -262,13 +291,16 @@ impl Output {
             text
         };
         if !text.is_empty() {
+            let key = format!("claude:result:{}", self.id(frame));
             note(
                 io,
                 if error { Kind::Error } else { Kind::Assistant },
-                format!("claude:result:{}", self.id(frame)),
+                key.clone(),
                 text,
             );
+            return complete.then_some(key);
         }
+        None
     }
 
     pub(super) fn usage(&mut self, frame: &Value, io: &mut Wire) {

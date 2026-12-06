@@ -296,6 +296,36 @@ fn cancelling_answers_all_permissions_and_keeps_turn_busy_until_prompt_reply() {
 }
 
 #[test]
+fn completion_selects_only_the_last_uninterrupted_answer_of_the_matching_request() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    let say = |id: &str| json!({"sessionUpdate":"agent_message_chunk","messageId":id,"content":{"type":"text","text":id}});
+    let first = peer.prompt();
+    peer.update("s", say("preface"));
+    peer.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"t","title":"Read"}));
+    peer.answer(&first, json!({"stopReason":"end_turn"}));
+    assert!(!peer.drain().iter().any(|e| matches!(e, Event::FinalAnswer(_))));
+
+    let second = peer.prompt();
+    peer.update("s", say("answer"));
+    peer.update("foreign", say("unrelated"));
+    peer.answer(&first, json!({"stopReason":"end_turn"}));
+    let messages = peer.drain();
+    let key = messages.iter().find_map(|e| match e {
+        Event::Text { key, text, kind: Kind::Assistant, .. } if text == "answer" => Some(key),
+        _ => None,
+    }).unwrap();
+    assert!(!messages.iter().any(|e| matches!(e, Event::FinalAnswer(_))));
+    peer.answer(&second, json!({"stopReason":"end_turn"}));
+    assert!(matches!(peer.drain().as_slice(), [Event::FinalAnswer(k), Event::Busy(false)] if k == key));
+
+    let third = peer.prompt();
+    peer.update("s", say("partial"));
+    peer.action(Action::Cancel);
+    peer.answer(&third, json!({"stopReason":"end_turn"}));
+    assert!(!peer.drain().iter().any(|e| matches!(e, Event::FinalAnswer(_))));
+}
+
+#[test]
 fn tool_patches_keep_inputs_replace_outputs_and_break_anonymous_text_groups() {
     let mut peer = Peer::open(json!({"sessionId":"s"}));
     peer.prompt();

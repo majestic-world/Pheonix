@@ -64,18 +64,20 @@ for await (const line of createInterface({input:process.stdin})) {
       update({sessionUpdate:'tool_call', toolCallId:'check', title:'read: sample.txt', kind:'read', status:'in_progress',rawInput:{path:'sample.txt'}});
       await displayed('tool');
       update({sessionUpdate:'tool_call_update', toolCallId:'check', status:'completed',content:[{type:'content',content:{type:'text',text:'Resultado do exemplo.'}}]});
-      const answer = 'O **chat nativo** organiza as mensagens e mantém as atividades disponíveis para inspeção.\n\n'
-        + 'O seletor ao lado de enviar controla o `modelo` e o nível de raciocínio. Para ver exatamente o que foi executado, expanda a ferramenta acima.';
-      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:'A leitura começou. '}});
+      update({sessionUpdate:'agent_message_chunk',messageId:'commentary',content:{type:'text',text:'A leitura começou.'}});
       await displayed('partial');
-      update({sessionUpdate:'agent_message_chunk',content:{type:'text',text:answer}});
-      update({sessionUpdate:'usage_update',used:19173,size:500000,cost:{amount:0.038675999999999995,currency:'USD'}});
+      update({sessionUpdate:'plan',entries:[{content:'Conferir o exemplo',status:'completed'}]});
       emit({method:'session/request_permission',id:'approval',params:{sessionId,toolCall:{toolCallId:'next',title:'Pedido de teste'},options:[{optionId:'deny',name:'Recusar teste',kind:'reject_once'},{optionId:'allow',name:'Permitir teste',kind:'allow_once'}]}});
       break;
     }
     case 'session/cancel': emit({id:turn,result:{stopReason:'cancelled'}}); break;
     default:
-      if (id === 'approval' && frame.result) emit({id:turn,result:{stopReason:'end_turn'}});
-      else if (method && id !== undefined) emit({id,error:{code:-32601,message:`Unknown method: ${method}`}});
+      if (id === 'approval' && frame.result) {
+        for (const text of process.env.PHOENIX_CHAT_ANSWER.split(/(?=\n\n)/)) {
+          update({sessionUpdate:'agent_message_chunk',messageId:'answer',content:{type:'text',text}});
+        }
+        update({sessionUpdate:'usage_update',used:19173,size:500000,cost:{amount:0.038675999999999995,currency:'USD'}});
+        emit({id:turn,result:{stopReason:'end_turn'}});
+      } else if (method && id !== undefined) emit({id,error:{code:-32601,message:`Unknown method: ${method}`}});
   }
 }

@@ -17,6 +17,8 @@ pub(super) struct Driver {
     turn: Option<String>,
     starting: bool,
     cancel: bool,
+    answer: Option<Answer>,
+    started_phase: Option<(String, bool)>,
     models: Vec<Value>,
     modes: Vec<Value>,
     model: String,
@@ -32,6 +34,11 @@ pub(super) struct Driver {
     changes: HashMap<String, String>,
     output: output::Output,
     prompts: HashMap<String, Prompt>,
+}
+
+enum Answer {
+    Final(String),
+    Unphased(String),
 }
 
 fn s<'a>(v: &'a Value, field: &str) -> &'a str {
@@ -75,6 +82,8 @@ impl Driver {
             turn: None,
             starting: false,
             cancel: false,
+            answer: None,
+            started_phase: None,
             models: vec![],
             modes: vec![],
             model: String::new(),
@@ -233,7 +242,44 @@ impl Driver {
                 json!({"threadId":self.thread,"turnId":id}),
                 io,
             );
-            self.cancel = false;
+        }
+    }
+
+    fn observe_turn(&mut self, turn: &Value, io: &mut Wire) {
+        if self.turn.is_none() && let Some(id) = turn["id"].as_str() {
+            self.turn = Some(id.into());
+            if self.cancel {
+                self.interrupt(io);
+            }
+        }
+    }
+
+    fn observe_item(&mut self, item: &Value, starting: bool) {
+        // Older servers omit phase. Infer an answer only from their last agent
+        // message, not a preamble followed by a tool, plan or reasoning item.
+        if matches!(self.answer, Some(Answer::Unphased(_))) {
+            self.answer = None;
+        }
+        if item["type"] != "agentMessage" {
+            return;
+        }
+        let id = s(item, "id");
+        if id.is_empty() {
+            return;
+        }
+        // A start may already identify the phase even when the snapshot omits it.
+        let explicit = item["phase"].as_str().map(|phase| phase == "final_answer");
+        if starting {
+            self.started_phase = explicit.map(|is_final| (id.into(), is_final));
+        } else if !s(item, "text").is_empty() {
+            let started = self.started_phase.take_if(|(key, _)| key.as_str() == id);
+            match explicit.or_else(|| started.map(|(_, is_final)| is_final)) {
+                Some(true) => self.answer = Some(Answer::Final(id.into())),
+                None if !matches!(self.answer, Some(Answer::Final(_))) => {
+                    self.answer = Some(Answer::Unphased(id.into()));
+                }
+                _ => {}
+            }
         }
     }
 }
@@ -303,8 +349,10 @@ impl super::Protocol for Driver {
                 io.emit(Event::Busy(self.starting || self.turn.is_some()));
             }
             Action::Cancel => {
-                self.cancel = self.starting;
-                self.interrupt(io);
+                if !self.cancel && (self.starting || self.turn.is_some()) {
+                    self.cancel = true;
+                    self.interrupt(io);
+                }
             }
             Action::Reply { id, choice } => self.reply(&id, &choice, io),
             Action::Set { key, value } => {
@@ -446,8 +494,9 @@ impl super::Protocol for Driver {
             }
             "turn/start" if self.starting => {
                 self.starting = false;
-                self.turn = r["turn"]["id"].as_str().map(str::to_owned);
+                self.observe_turn(&r["turn"], io);
                 if self.turn.is_none() {
+                    self.cancel = false;
                     text(
                         io,
                         Kind::Error,
@@ -456,8 +505,6 @@ impl super::Protocol for Driver {
                         false,
                     );
                     io.emit(Event::Busy(false));
-                } else if self.cancel {
-                    self.interrupt(io);
                 }
             }
             _ => {}
@@ -467,6 +514,11 @@ impl super::Protocol for Driver {
 
 impl Driver {
     fn notice(&mut self, method: &str, p: &Value, io: &mut Wire) {
+        if method.starts_with("item/")
+            && p["turnId"].as_str().is_some_and(|id| Some(id) != self.turn.as_deref())
+        {
+            return;
+        }
         let id = s(p, "itemId");
         match method {
             "thread/tokenUsage/updated" => {
@@ -529,10 +581,7 @@ impl Driver {
                 false,
             ),
             "turn/started" => {
-                self.turn = p["turn"]["id"].as_str().map(str::to_owned);
-                if self.cancel {
-                    self.interrupt(io);
-                }
+                self.observe_turn(&p["turn"], io);
                 io.emit(Event::Busy(true));
             }
             "turn/completed" => {
@@ -550,6 +599,11 @@ impl Driver {
                     .as_deref()
                     .is_some_and(|turn| turn == s(&p["turn"], "id"))
                 {
+                    if !self.cancel && p["turn"]["status"] == "completed" && p["turn"]["error"].is_null()
+                        && let Some(Answer::Final(key) | Answer::Unphased(key)) = self.answer.take()
+                    {
+                        io.emit(Event::FinalAnswer(key));
+                    }
                     self.finish(io);
                 }
             }
@@ -622,6 +676,9 @@ impl Driver {
             }
             "item/started" | "item/completed" => {
                 let item = &p["item"];
+                if self.turn.is_some() {
+                    self.observe_item(item, method == "item/started");
+                }
                 if s(item, "type") == "fileChange" {
                     let key = s(item, "id");
                     if method == "item/completed" {
@@ -650,6 +707,8 @@ impl Driver {
         self.turn = None;
         self.starting = false;
         self.cancel = false;
+        self.answer = None;
+        self.started_phase = None;
         self.pending.retain(|_, method| *method != "turn/start");
         for (id, _) in self.prompts.drain() {
             io.emit(Event::DismissAsk(id));

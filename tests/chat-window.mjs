@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { spawn } from 'node:child_process';
+import { execFileSync, spawn } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
@@ -12,20 +13,100 @@ async function until(check, label) {
   throw Error(`Not observed: ${label}`);
 }
 
-async function pasteFixture(win, color, visible) {
-  const helper = spawn('powershell.exe',['-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',resolve('tests/fixtures/chat-clipboard.ps1')],{windowsHide:true,stdio:['pipe','pipe','pipe']});
+async function clipboardFixture(args, action) {
+  const helper = spawn('powershell.exe',['-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',resolve('tests/fixtures/chat-clipboard.ps1'),...args],{windowsHide:true,stdio:['pipe','pipe','pipe']});
   let error = '';
   helper.stderr.on('data',chunk=>{ error += chunk; });
+  helper.stdin.on('error', chunk=>{ error += chunk.message; });
   const closed = new Promise((ok,fail)=>{ helper.once('close',ok); helper.once('error',fail); });
   const lines = createInterface({input:helper.stdout})[Symbol.asyncIterator]();
   try {
     assert.equal((await lines.next()).value,'ready',error || 'clipboard fixture did not start');
-    helper.stdin.write(`${color}\n`); assert.equal((await lines.next()).value,'image',error);
-    await win.press('ctrl+v'); await visible();
+    await action(async (command, reply) => {
+      helper.stdin.write(`${command}\n`);
+      assert.equal((await lines.next()).value,reply,error || 'clipboard fixture stopped');
+    });
   } finally {
     helper.stdin.end('quit\n');
     assert.equal(await closed,0,error);
   }
+}
+
+function pasteFixture(win, color, visible) {
+  return clipboardFixture([],async command => {
+    await command(color,'image');
+    await win.press('ctrl+v'); await visible();
+  });
+}
+
+// The GPUI list is virtual; UIA bounds are on the desktop, whereas window input
+// uses the last captured PNG's coordinates (including any capture downscaling).
+function chatHover(win, find, get, marker, pid) {
+  const capture = async () => {
+    const shot = await win.screenshot({silent:true});
+    assert.ok(!shot.covered,'uncover the isolated Phoenix test window');
+    return shot;
+  };
+  const box = async (node, shot) => {
+    const r = await node.bounds(), w = win.bounds;
+    const sx = shot.width/w.width, sy = shot.height/w.height;
+    return {x:(r.x-w.x)*sx, y:(r.y-w.y)*sy, width:r.width*sx, height:r.height*sy};
+  };
+  const center = r => [Math.round(r.x+r.width/2),Math.round(r.y+r.height/2)];
+  const field = 'Mensagem ao agente';
+  const locate = async title => {
+    const shot = await capture();
+    const chat = await box(await get('Conversa com o agente'),shot);
+    const composer = await box(await get(field),shot);
+    const viewport = {x:chat.x,y:chat.y,width:chat.width,height:composer.y-chat.y};
+    const at = async () => {
+      const node = await find(title);
+      if (!node) return;
+      const r = await box(node,shot), [x,y] = center(r);
+      if (r.width > 0 && r.height > 0 && (title===field ||
+          (x>=viewport.x && x<viewport.x+viewport.width && y>=viewport.y && y<composer.y))) return r;
+    };
+    let rect = await at();
+    if (!rect) {
+      const [x,y] = center(viewport);
+      await win.scroll(x,y,{dy:-Math.round(3*viewport.height)});
+      await until(async () => {
+        rect = await at();
+        if (!rect) await win.scroll(x,y,{dy:Math.max(50,Math.round(viewport.height/3))});
+        return rect;
+      },`visible transcript row: ${title}`);
+    }
+    return rect;
+  };
+  const hover = async title => { await win.move(...center(await locate(title))); };
+  const buttons = async () => (await win.find({role:'button',limit:128})).filter(n=>['Copiar prompt','Copiar resposta final','Copiar mensagem'].includes(n.title));
+  const hidden = async target => {
+    await hover(target);
+    await until(()=>win.expect('No copy icon (two overlapping sheets) is visible anywhere in the chat transcript, including beside the prompt, assistant messages and activity rows. Ignore toolbar icons outside the transcript.'),`no copy icon over ${target}`);
+  };
+  const copy = async (target,label,text) => {
+    const rect = await locate(target);
+    await hover(field);
+    const before = await capture();
+    await win.move(...center(rect));
+    await until(()=>win.expect(`Exactly one copy icon (two overlapping sheets) is visible in the chat transcript, attached to ${target==='Sua mensagem'?'the user prompt bubble':'the final assistant answer'}, not to any other message or activity.`),`${label} painted on hover`);
+    const visible = (await buttons()).filter(b=>b.title===label);
+    let clickCopy;
+    if (visible.length) {
+      assert.deepEqual(visible.map(b=>b.title),[label],`only the hovered ${target} can be copied`);
+      assert.ok(visible[0].enabled);
+      clickCopy = () => visible[0].click();
+    } else {
+      // Some UIA bridges omit paint-only hover controls. Click the actual icon
+      // revealed inside this surface, not a hardcoded layout offset.
+      const after = await capture();
+      const point = JSON.parse(execFileSync('powershell.exe',['-NoProfile','-ExecutionPolicy','Bypass','-File',resolve('tests/fixtures/chat-hover-point.ps1'),
+        before.path,after.path,...[rect.x,rect.y,rect.width,rect.height].map(n=>String(Math.round(n)))],{encoding:'utf8',windowsHide:true}));
+      clickCopy = () => win.click(point[0],point[1]);
+    }
+    await clipboardFixture(['-Expected64',Buffer.from(text).toString('base64'),'-Marker',marker,'-SourcePid',String(pid)],clickCopy);
+  };
+  return {hidden,copy};
 }
 
 // Replay a real ACP handshake offline, including a burst, a declined permission and cancellation.
@@ -34,10 +115,13 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
   const profile = join(root, 'profile'), project = join(root, 'workspace');
   const settings = join(profile, 'Phoenix IDE', 'projects.json');
   const shim = join(root, 'fixture.cmd'), trace = join(root, 'wire.jsonl');
+  const marker = `amostra-${randomUUID().slice(0,18)}`;
+  const prompt = `Como funciona o **chat nativo**? ${marker}`;
+  const answer = `O **chat nativo** organiza ${marker}.\n\nConsulte o \`modelo\` para ${marker}.`;
   await Promise.all([mkdir(join(profile,'Phoenix IDE'),{recursive:true}), mkdir(project)]);
   await writeFile(shim, `@echo off\r\nnode.exe "${resolve('tests/fixtures/chat-acp.mjs')}" %*\r\n`);
   await writeFile(settings, JSON.stringify({folders:[project],current:project,programs:[null,process.env.ComSpec,null,shim]}));
-  const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace},stdio:'ignore'});
+  const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer},stdio:'ignore'});
   const exited = new Promise(resolve => app.once('exit',resolve));
   let win;
   try {
@@ -67,7 +151,7 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await click('Fechar opções');
     const send = async (text, button=false) => { const field=await get('Mensagem ao agente'); await field.click(); await win.type(text); if(button) await click('Enviar'); else await win.press('enter'); };
     const start = performance.now();
-    await send('Como funciona o chat nativo?', true);
+    await send(prompt, true);
     const tool = () => find('Expandir Ferramenta');
     const description = async () => (await tool())?.title ?? '';
     await until(async () => (await description()).includes('Em andamento'), 'live tool start before its result');
@@ -78,6 +162,8 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     await writeFile(`${trace}.tool`, '');
     await until(async () => (await description()).includes('Concluído'), 'tool completion within the same turn');
     await until(async () => (await win.ax({all:true})).includes('A leitura começou.') || await win.expect('A resposta do agente já exibe o texto “A leitura começou.”'), 'partial response visible before the next frame');
+    const hover = chatHover(win,find,get,marker,app.pid);
+    await hover.hidden('Mensagem do agente');
     await writeFile(`${trace}.partial`, '');
     await get('Negar uma vez: Recusar teste');
     await click('Expandir Ferramenta'); await get('Recolher Ferramenta');
@@ -89,7 +175,11 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     const receipt = await until(async () => (await win.ax()).match(/Trabalhou por \d+s/)?.[0], 'elapsed receipt');
     assert.equal(await tool(), undefined, 'finished activity collapses without hiding the answer');
     await click(receipt); await get('Expandir Ferramenta'); await get('Expandir Raciocínio');
-    assert.equal(await find('Copiar mensagem'), undefined, 'no copy buttons in the transcript');
+    await hover.hidden('Mensagem ao agente');
+    await hover.copy('Sua mensagem','Copiar prompt',prompt);
+    await hover.hidden('Mensagem do agente');
+    await hover.copy('Resposta final','Copiar resposta final',answer);
+    for (const row of [receipt,'Plano\n[completed] Conferir o exemplo','Expandir Ferramenta','Expandir Raciocínio','Uso de tokens']) await hover.hidden(row);
     assert.equal((await get('Enviar')).enabled, false, 'clearing the submitted draft disables send');
     await get('Modelo local: Atlas Pro');
     if (inspect) await inspect(win, 'finished');

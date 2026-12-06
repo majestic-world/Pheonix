@@ -380,6 +380,62 @@ fn interruption_does_not_approve_an_outstanding_request_or_end_the_session() {
 }
 
 #[test]
+fn successful_results_select_top_level_text_or_supply_a_distinct_final_answer() {
+    let (mut d, mut io, events) = driver();
+    d.ready = true;
+    let say = |id: &str, parent: Option<&str>, text: &str| json!({"type":"assistant",
+        "parent_tool_use_id":parent,"message":{"id":id,"content":[{"type":"text","text":text}]}});
+    let result = |id: &str, body: Option<&str>| json!({"type":"result","subtype":"success","uuid":id,"result":body});
+    for (id, body, expected_key) in [
+        ("a", Some("top"), "claude:block:main:0"),
+        ("b", Some("distinct result"), "claude:result:b"),
+        ("c", None, "claude:block:main:0"),
+    ] {
+        d.action(Action::Send("question".into()), &mut io);
+        d.frame(say("main", None, "top"), &mut io);
+        d.frame(say("nested", Some("tool"), "child"), &mut io);
+        if id != "a" {
+            d.frame(result("a", Some("top")), &mut io);
+        }
+        d.frame(result(id, body), &mut io);
+        d.frame(result(id, body), &mut io);
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let markers: Vec<_> = events.iter().filter_map(|e| match e {
+            Event::FinalAnswer(key) => Some(key.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(markers, [expected_key]);
+        assert!(matches!(events.last(), Some(Event::Busy(false))));
+        assert!(events.iter().any(|e| matches!(e, Event::Text {kind:Kind::Assistant,key,text,..}
+            if key == expected_key && text == body.unwrap_or("top"))));
+    }
+}
+
+#[test]
+fn nested_only_cancelled_aborted_and_failed_results_never_promote_partial_text() {
+    let (mut d, mut io, events) = driver();
+    d.ready = true;
+    for (nested, cancel, result) in [
+        (true, false, json!({"subtype":"success"})),
+        (false, true, json!({"subtype":"success","result":"partial"})),
+        (false, false, json!({"subtype":"success","result":"partial","terminal_reason":"aborted_streaming"})),
+        (false, false, json!({"subtype":"success","result":"partial","stop_reason":"max_tokens"})),
+        (false, false, json!({"subtype":"success","is_error":true,"result":"partial"})),
+    ] {
+        d.action(Action::Send("question".into()), &mut io);
+        d.frame(json!({"type":"assistant","parent_tool_use_id":nested.then_some("tool"),
+            "message":{"content":[{"type":"text","text":"partial"}]}}), &mut io);
+        if cancel {
+            d.action(Action::Cancel, &mut io);
+        }
+        let mut frame = result;
+        frame["type"] = json!("result");
+        d.frame(frame, &mut io);
+        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::FinalAnswer(_))));
+    }
+}
+
+#[test]
 fn clarifying_questions_return_the_actual_answers_in_one_response() {
     let (mut d, mut io, events) = driver();
     d.frame(json!({"type":"control_request","request_id":"questions","request":{

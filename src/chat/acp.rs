@@ -52,6 +52,7 @@ pub(super) struct Driver {
     chunk_kind: Option<Kind>,
     chunk_id: Option<String>,
     chunk_group: u64,
+    answer_key: Option<String>,
     tools: HashMap<String, Tool>,
     permissions: HashMap<String, Permission>,
 }
@@ -75,6 +76,7 @@ impl Driver {
             chunk_kind: None,
             chunk_id: None,
             chunk_group: 0,
+            answer_key: None,
             tools: HashMap::new(),
             permissions: HashMap::new(),
         }
@@ -247,6 +249,7 @@ impl Driver {
             },
         );
         self.end_chunk(io);
+        self.answer_key = None;
         io.emit(Event::Ask {
             id: handle,
             title,
@@ -283,6 +286,7 @@ impl Driver {
             tool.close_code(self.turn, id, io);
         }
         self.tools.clear();
+        self.answer_key = None;
         io.emit(Event::Busy(false));
     }
 
@@ -366,7 +370,11 @@ impl Driver {
                     self.note(Kind::Error, error, io);
                 } else {
                     match result["stopReason"].as_str() {
-                        Some("end_turn") => {}
+                        Some("end_turn") => {
+                            if !self.cancelling && let Some(key) = self.answer_key.take() {
+                                io.emit(Event::FinalAnswer(key));
+                            }
+                        }
                         Some("cancelled") => self.note(Kind::Info, "Geração interrompida.", io),
                         Some(reason) => {
                             self.note(Kind::Info, format!("Motivo da interrupção: {reason}"), io)
@@ -448,7 +456,8 @@ impl Driver {
                     return;
                 };
                 let message = v["messageId"].as_str();
-                if self.chunk_kind != Some(kind) || self.chunk_id.as_deref() != message {
+                let new_chunk = self.chunk_kind != Some(kind) || self.chunk_id.as_deref() != message;
+                if new_chunk {
                     self.end_chunk(io);
                     self.chunk_group += 1;
                     self.chunk_kind = Some(kind);
@@ -459,6 +468,9 @@ impl Driver {
                 } else {
                     format!("acp:{}:stream:{}", self.turn, self.chunk_group)
                 };
+                if new_chunk {
+                    self.answer_key = (kind == Kind::Assistant).then(|| key.clone());
+                }
                 io.emit(Event::Text {
                     kind,
                     key,
@@ -470,6 +482,9 @@ impl Driver {
                 let Some(id) = v["toolCallId"].as_str().map(str::to_owned) else {
                     return;
                 };
+                if tag == "tool_call" {
+                    self.answer_key = None;
+                }
                 if tag == "tool_call" || self.chunk_kind != Some(Kind::Thought) {
                     self.end_chunk(io);
                 }
@@ -481,6 +496,7 @@ impl Driver {
                 let Some(entries) = v["entries"].as_array() else {
                     return;
                 };
+                self.answer_key = None;
                 let mut text = String::from("Plano");
                 for entry in entries {
                     if let Some(task) = entry["content"].as_str() {
@@ -599,7 +615,9 @@ impl Protocol for Driver {
                 }
                 let mut params = json!({"sessionId":session});
                 params["prompt"] = prompt.into_content(self.agent);
+                self.end_chunk(io);
                 self.turn = self.request("session/prompt", params, Request::Prompt, io);
+                self.answer_key = None;
                 self.active = true;
                 io.emit(Event::Busy(true));
             }

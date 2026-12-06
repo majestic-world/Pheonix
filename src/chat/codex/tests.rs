@@ -91,6 +91,44 @@ fn cancellation_before_acknowledgement_preserves_the_thread_for_the_next_turn() 
 }
 
 #[test]
+fn only_the_final_agent_item_in_a_successfully_completed_turn_is_copyable() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.thread = "current".into();
+    let start = |id: &str| json!({"method":"turn/started","params":{"threadId":"current","turn":{"id":id}}});
+    let end = |id: &str, status: &str| json!({"method":"turn/completed","params":{"threadId":"current","turn":{"id":id,"status":status}}});
+    let item = |turn: &str, id: &str, phase: &str| json!({"method":"item/completed","params":{
+        "threadId":"current","turnId":turn,"item":{"type":"agentMessage","id":id,"text":id,"phase":phase}
+    }});
+    for (turn, status, cancel, expected) in [
+        ("commentary", "completed", false, None),
+        ("success", "completed", false, Some("answer")),
+        ("failure", "failed", false, None),
+        ("cancelled", "completed", true, None),
+    ] {
+        d.frame(start(turn), &mut io);
+        if turn != "commentary" {
+            d.frame(item(turn, "answer", "final_answer"), &mut io);
+        }
+        d.frame(item(turn, "preface", "commentary"), &mut io);
+        d.frame(item("old", "stale", "final_answer"), &mut io);
+        d.frame(end("old", "completed"), &mut io);
+        if cancel {
+            d.action(Action::Cancel, &mut io);
+        }
+        d.frame(end(turn, status), &mut io);
+        d.frame(end(turn, status), &mut io);
+        let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        let answers: Vec<_> = events.iter().filter_map(|e| match e {
+            Event::FinalAnswer(key) => Some(key.as_str()),
+            _ => None,
+        }).collect();
+        assert_eq!(answers.as_slice(), expected.as_slice());
+        assert!(matches!(events.last(), Some(Event::Busy(false))));
+    }
+}
+
+#[test]
 fn command_approval_requires_an_offered_choice_and_preserves_rpc_id_type() {
     let mut d = Driver::new(Agent::Codex, Path::new("."));
     let (mut io, events) = Wire::test();
