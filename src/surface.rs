@@ -1,8 +1,8 @@
 use crate::{Phoenix, Size};
-use alacritty_terminal::grid::Dimensions;
+use alacritty_terminal::grid::{Dimensions, Indexed};
 use alacritty_terminal::index::{Column, Line, Point as CellPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{TermMode, cell::Flags};
+use alacritty_terminal::term::{TermMode, cell::Cell, cell::Flags};
 use alacritty_terminal::vte::ansi::{Color, NamedColor};
 use alacritty_terminal::Term;
 use gpui::{prelude::*, *};
@@ -32,6 +32,72 @@ fn color(c: Color) -> u32 {
     }
 }
 const HEIGHT: f32 = 20.;
+const FACE: &str = "Consolas";
+
+/// Characters Consolas draws itself at one cell's advance, so a run of them shapes as one
+/// line without drifting off the grid. Anything else is shaped on its own cell.
+fn uniform(c: char) -> bool {
+    matches!(c, '!'..='~' | '\u{a0}'..='\u{17f}' | '\u{2500}'..='\u{257f}')
+}
+
+/// Neighboring cells on one row with the same color and style, shaped as one line.
+/// Blank cells inside the run become spaces; trailing ones are never shaped.
+struct Batch {
+    row: i32,
+    start: usize,
+    /// The column after the last cell the run has reached, blanks included.
+    end: usize,
+    /// Blank cells after the last character, written only if the run continues.
+    gap: usize,
+    fg: u32,
+    style: Flags,
+    text: String,
+}
+
+impl Batch {
+    fn new(row: i32, col: usize, fg: u32, style: Flags, c: char) -> Self {
+        Self { row, start: col, end: col + 1, gap: 0, fg, style, text: c.into() }
+    }
+
+    fn push(&mut self, c: char) {
+        self.text.extend(std::iter::repeat_n(' ', self.gap));
+        self.text.push(c);
+        self.gap = 0;
+        self.end += 1;
+    }
+}
+
+/// Shape `text` in the terminal font and paint it from `origin`. `cell` pins each glyph to
+/// its grid column when the text spans several cells.
+#[allow(clippy::too_many_arguments)]
+fn paint_text(
+    text: String,
+    origin: Point<Pixels>,
+    fg: u32,
+    style: Flags,
+    size: Pixels,
+    cell: Option<Pixels>,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    let mut face = font(FACE);
+    if style.contains(Flags::BOLD) {
+        face = face.bold();
+    }
+    if style.contains(Flags::ITALIC) {
+        face = face.italic();
+    }
+    let run = TextRun {
+        len: text.len(),
+        font: face,
+        color: rgb(fg).into(),
+        background_color: None,
+        underline: None,
+        strikethrough: None,
+    };
+    let line = w.text_system().shape_line(text.into(), size, &[run], cell);
+    let _ = line.paint(origin, px(HEIGHT), TextAlign::Left, None, w, cx);
+}
 
 /// Emit the solid parts of a Unicode block element in eighths of a terminal cell.
 /// Shaded blocks and ordinary text still use the font renderer.
@@ -230,10 +296,9 @@ impl Phoenix {
                     move |b, _, w, cx| {
                         w.handle_input(&focus, ElementInputHandler::new(b, view.clone()), cx);
                         view.update(cx, |v, cx| {
-                            let face = font("Consolas");
                             let fs = px(15.);
                             let cw = w.text_system().layout_width(
-                                w.text_system().resolve_font(&face),
+                                w.text_system().resolve_font(&font(FACE)),
                                 fs,
                                 'M',
                             );
@@ -253,91 +318,158 @@ impl Phoenix {
                             }
                             let Some(s) = v.session() else { return };
                             let t = s.grid.lock().unwrap();
-                            let content = t.renderable_content();
                             let scale = w.scale_factor();
                             let snap = |p: Pixels| px((f32::from(p) * scale).round() / scale);
-                            for it in content.display_iter {
-                                let cell = it.cell;
-                                let col = it.point.column.0;
-                                let row = it.point.line.0 + content.display_offset as i32;
-                                let origin =
-                                    b.origin + point(cw * col as f32, px(HEIGHT) * row as f32);
-                                let selected =
-                                    content.selection.is_some_and(|r| r.contains(it.point));
-                                let cursor = content.mode.contains(TermMode::SHOW_CURSOR)
-                                    && it.point == content.cursor.point;
-                                let (mut fg, mut bg) = (color(cell.fg), color(cell.bg));
-                                if cell.flags.contains(Flags::INVERSE) {
+                            // Adjacent rectangles must share a physical pixel edge, even at
+                            // fractional DPI. `x` counts cells and `y` eighths of the row.
+                            let corner = |x: f32, row: i32, y: u8| {
+                                point(
+                                    snap(b.origin.x + cw * x),
+                                    snap(b.origin.y + px(HEIGHT) * (row as f32 + f32::from(y) / 8.)),
+                                )
+                            };
+                            let at = |col: usize, row: i32| {
+                                b.origin + point(cw * col as f32, px(HEIGHT) * row as f32)
+                            };
+                            let content = t.renderable_content();
+                            let offset = content.display_offset as i32;
+                            let selection = content.selection;
+                            let cursor = content
+                                .mode
+                                .contains(TermMode::SHOW_CURSOR)
+                                .then_some(content.cursor.point);
+                            let colors = |it: &Indexed<&Cell>| {
+                                let (mut fg, mut bg) = (color(it.cell.fg), color(it.cell.bg));
+                                if it.cell.flags.contains(Flags::INVERSE) {
                                     std::mem::swap(&mut fg, &mut bg);
                                 }
-                                if selected {
+                                if selection.is_some_and(|r| r.contains(it.point)) {
                                     bg = 0x4b4668;
                                 }
-                                if cursor {
+                                if cursor == Some(it.point) {
                                     fg = 0x16151b;
                                     bg = 0xd0c8ea;
                                 }
-                                // Adjacent rectangles must share a physical pixel edge, even at fractional DPI.
-                                let corner = |x: u8, y: u8| point(
-                                    snap(b.origin.x + cw * (col as f32 + f32::from(x) / 8.)),
-                                    snap(b.origin.y + px(HEIGHT) * (row as f32 + f32::from(y) / 8.)),
-                                );
-                                if bg != color(Color::Named(NamedColor::Background)) {
-                                    w.paint_quad(fill(
-                                        Bounds::from_corners(corner(0, 0), corner(8, 8)),
-                                        rgb(bg),
-                                    ));
+                                (fg, bg)
+                            };
+                            // Backgrounds first, one rectangle per band of equal neighbors, so
+                            // block glyphs and text always land on top of them.
+                            let default_bg = color(Color::Named(NamedColor::Background));
+                            let mut band: Option<(i32, usize, usize, u32)> = None;
+                            let mut paint_band = |(row, start, end, bg): (i32, usize, usize, u32)| {
+                                w.paint_quad(fill(
+                                    Bounds::from_corners(
+                                        corner(start as f32, row, 0),
+                                        corner(end as f32, row, 8),
+                                    ),
+                                    rgb(bg),
+                                ))
+                            };
+                            for it in content.display_iter {
+                                let row = it.point.line.0 + offset;
+                                let col = it.point.column.0;
+                                let (_, bg) = colors(&it);
+                                if let Some((r, _, end, c)) = &mut band
+                                    && (*r, *end, *c) == (row, col, bg)
+                                {
+                                    *end += 1;
+                                    continue;
                                 }
+                                if let Some(done) = band.take() {
+                                    paint_band(done);
+                                }
+                                if bg != default_bg {
+                                    band = Some((row, col, col + 1, bg));
+                                }
+                            }
+                            if let Some(done) = band {
+                                paint_band(done);
+                            }
+                            let mut batch: Option<Batch> = None;
+                            let flush = |batch: Batch, w: &mut Window, cx: &mut App| {
+                                paint_text(
+                                    batch.text,
+                                    at(batch.start, batch.row),
+                                    batch.fg,
+                                    batch.style,
+                                    fs,
+                                    Some(cw),
+                                    w,
+                                    cx,
+                                )
+                            };
+                            for it in t.renderable_content().display_iter {
+                                let cell = it.cell;
+                                let col = it.point.column.0;
+                                let row = it.point.line.0 + offset;
+                                let (fg, _) = colors(&it);
                                 if let Some(link) = &v.link
                                     && link.line == it.point.line.0
                                     && link.columns.contains(&col)
                                 {
                                     w.paint_quad(fill(
                                         Bounds::new(
-                                            origin + point(px(0.), px(HEIGHT - 3.)),
+                                            at(col, row) + point(px(0.), px(HEIGHT - 3.)),
                                             gpui::size(cw, px(1.)),
                                         ),
                                         rgb(fg),
                                     ));
                                 }
-                                if cell.c == ' '
-                                    || cell
-                                        .flags
-                                        .intersects(Flags::WIDE_CHAR_SPACER | Flags::HIDDEN)
+                                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                                    continue;
+                                }
+                                let blank = cell.c == ' ' || cell.flags.contains(Flags::HIDDEN);
+                                let solid = !blank
+                                    && cell.zerowidth().is_none()
+                                    && block_rects(cell.c, |x, y, right, bottom| {
+                                        let left = col as f32 + f32::from(x) / 8.;
+                                        let right = col as f32 + f32::from(right) / 8.;
+                                        w.paint_quad(fill(
+                                            Bounds::from_corners(
+                                                corner(left, row, y),
+                                                corner(right, row, bottom),
+                                            ),
+                                            rgb(fg),
+                                        ));
+                                    });
+                                if blank || solid {
+                                    // Nothing to shape here, but a run may continue past it.
+                                    if let Some(run) = &mut batch
+                                        && (run.row, run.end) == (row, col)
+                                    {
+                                        run.end += 1;
+                                        run.gap += 1;
+                                    }
+                                    continue;
+                                }
+                                let style = cell.flags & (Flags::BOLD | Flags::ITALIC);
+                                if cell.zerowidth().is_none()
+                                    && !cell.flags.contains(Flags::WIDE_CHAR)
+                                    && uniform(cell.c)
                                 {
+                                    if let Some(run) = &mut batch
+                                        && (run.row, run.end, run.fg, run.style) == (row, col, fg, style)
+                                    {
+                                        run.push(cell.c);
+                                    } else if let Some(done) =
+                                        batch.replace(Batch::new(row, col, fg, style, cell.c))
+                                    {
+                                        flush(done, w, cx);
+                                    }
                                     continue;
                                 }
-                                if cell.zerowidth().is_none() && block_rects(cell.c, |x, y, right, bottom| {
-                                    w.paint_quad(fill(
-                                        Bounds::from_corners(corner(x, y), corner(right, bottom)),
-                                        rgb(fg),
-                                    ));
-                                }) {
-                                    continue;
+                                if let Some(done) = batch.take() {
+                                    flush(done, w, cx);
                                 }
+                                // Wide, combined and fallback-font glyphs keep a cell of their own.
                                 let mut text = cell.c.to_string();
                                 if let Some(extra) = cell.zerowidth() {
                                     text.extend(extra);
                                 }
-                                let mut font = face.clone();
-                                if cell.flags.contains(Flags::BOLD) {
-                                    font = font.bold();
-                                }
-                                if cell.flags.contains(Flags::ITALIC) {
-                                    font = font.italic();
-                                }
-                                let run = TextRun {
-                                    len: text.len(),
-                                    font,
-                                    color: rgb(fg).into(),
-                                    background_color: None,
-                                    underline: None,
-                                    strikethrough: None,
-                                };
-                                let line =
-                                    w.text_system().shape_line(text.into(), fs, &[run], None);
-                                let _ =
-                                    line.paint(origin, px(HEIGHT), TextAlign::Left, None, w, cx);
+                                paint_text(text, at(col, row), fg, style, fs, None, w, cx);
+                            }
+                            if let Some(done) = batch {
+                                flush(done, w, cx);
                             }
                         });
                     },
