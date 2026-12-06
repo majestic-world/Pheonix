@@ -24,6 +24,7 @@ pub struct Preferences {
     pub current: Option<PathBuf>,
     /// New agent tabs use the structured chat instead of their terminal UI.
     pub agent_chat: bool,
+    pub(super) inspector_mode: crate::InspectorMode,
     /// CLI identifiers, independent of display names and executable paths.
     pub full_access_agents: BTreeSet<String>,
     #[serde(deserialize_with = "read_programs")]

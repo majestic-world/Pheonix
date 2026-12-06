@@ -48,8 +48,10 @@ const TOOLS: &[(&str, &str)] = &[
     ("OpenCode", "opencode2"),
 ];
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
 enum InspectorMode {
+    #[default]
     Files,
     Git,
     Split,
@@ -81,7 +83,6 @@ struct Phoenix {
     review: Option<Entity<review::Review>>,
     explorer: Option<Entity<explorer::Explorer>>,
     context_folder: Option<PathBuf>,
-    inspector_mode: InspectorMode,
     show_nav: Option<bool>,
     show_inspector: Option<bool>,
     /// Projects whose worktrees are hidden in the rail; the rest show them.
@@ -394,7 +395,6 @@ fn main() {
                         review: None,
                         explorer: None,
                         context_folder: None,
-                        inspector_mode: InspectorMode::Files,
                         show_nav: None,
                         show_inspector: None,
                         collapsed_projects: HashSet::new(),

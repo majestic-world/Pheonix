@@ -426,8 +426,8 @@ impl Phoenix {
             self.review = None;
             self.explorer = None;
         }
-        let show_files = inspect && self.inspector_mode != InspectorMode::Git;
-        let show_git = inspect && self.inspector_mode != InspectorMode::Files;
+        let show_files = inspect && self.prefs.inspector_mode != InspectorMode::Git;
+        let show_git = inspect && self.prefs.inspector_mode != InspectorMode::Files;
         let diff = self.active_diff().cloned();
         // The file tree colors files by Git status, so it observes the repository too.
         let git_observed = inspect || (diff.is_some() && !self.launcher_open);
@@ -638,14 +638,15 @@ impl Phoenix {
             for (mode, label, glyph) in [
                 (InspectorMode::Files, "Arquivos", "icons/folder-tree.svg"),
                 (InspectorMode::Git, "Git", "icons/git-branch.svg"),
-                (InspectorMode::Split, "Dividido", "icons/rows-2.svg"),
+                (InspectorMode::Split, "Split", "icons/rows-2.svg"),
             ] {
-                let on = mode == self.inspector_mode;
+                let on = mode == self.prefs.inspector_mode;
                 segments = segments.child(
                     div()
                         .id(label)
                         .role(Role::Button)
                         .aria_label(label)
+                        .aria_selected(on)
                         .tab_index(0)
                         .focus_visible(|d| d.bg(rgb(FOCUS)))
                         .cursor_pointer()
@@ -659,8 +660,11 @@ impl Phoenix {
                         .when(on, |d| d.bg(rgb(SELECTED)))
                         .when(!on, |d| d.hover(|d| d.bg(rgb(RAISED)).text_color(rgb(TEXT))))
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            v.inspector_mode = mode;
-                            cx.notify()
+                            if v.prefs.inspector_mode != mode {
+                                v.prefs.inspector_mode = mode;
+                                v.persist();
+                                cx.notify();
+                            }
                         }))
                         .child(icon(glyph, if on { ACCENT } else { MUTED }, 14.))
                         .child(label),
@@ -694,7 +698,7 @@ impl Phoenix {
                     let explorer = self.explorer.as_ref().unwrap().clone();
                     d.child(section().child(explorer.cached(StyleRefinement::default().size_full())))
                 })
-                .when(self.inspector_mode == InspectorMode::Split, |d| {
+                .when(self.prefs.inspector_mode == InspectorMode::Split, |d| {
                     d.child(div().h(px(1.)).flex_none().bg(rgb(LINE)))
                 })
                 .when(show_git, |d| {
