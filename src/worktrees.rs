@@ -2,6 +2,7 @@ use crate::{
     Phoenix,
     repository::{run, text},
     review::Review,
+    theme::{ACCENT, ACCENT_SOFT, LINE, MUTED},
     workspace::{action, confirm},
 };
 use anyhow::{Context as _, Result, ensure};
@@ -172,7 +173,7 @@ impl Review {
                     }),
                 )
                 .when(ts.existing == existing, |b| {
-                    b.bg(rgb(0x302d3b)).text_color(rgb(0xb8aaef))
+                    b.bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT))
                 }),
             );
         }
@@ -192,7 +193,7 @@ impl Review {
             .child(
                 div()
                     .text_xs()
-                    .text_color(rgb(0xa5a6b2))
+                    .text_color(rgb(MUTED))
                     .child("Sem destino, a nova pasta fica ao lado do repositório."),
             )
             .child(div().flex().child(action(
@@ -274,7 +275,7 @@ impl Review {
             .justify_center()
             .gap_1()
             .border_b_1()
-            .border_color(rgb(0x303139))
+            .border_color(rgb(LINE))
             .child(
                 div()
                     .flex()
@@ -294,7 +295,7 @@ impl Review {
                             div()
                                 .flex_shrink_0()
                                 .text_xs()
-                                .text_color(rgb(0xb8aaef))
+                                .text_color(rgb(ACCENT))
                                 .child(detail),
                         )
                     }),
@@ -304,7 +305,7 @@ impl Review {
                     .min_w_0()
                     .truncate()
                     .text_xs()
-                    .text_color(rgb(0xa5a6b2))
+                    .text_color(rgb(MUTED))
                     .child(tree.path.display().to_string()),
             );
         let path = tree.path.clone();

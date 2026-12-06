@@ -1,22 +1,25 @@
-use crate::{Phoenix, TOOLS};
+use crate::{Phoenix, TOOLS, theme::*};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_kit::{assets::IconName, component::tooltip::Tooltip};
 use rfd::{AsyncFileDialog, AsyncMessageDialog, MessageButtons, MessageDialogResult, MessageLevel};
 use serde::{Deserialize, Serialize};
 use std::{
+    collections::HashMap,
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
 };
 
-const CHARCOAL: u32 = 0x101114;
-const PANEL: u32 = 0x17181c;
-const LINE: u32 = 0x303139;
-const TEXT: u32 = 0xececf0;
-const MUTED: u32 = 0xa5a6b2;
-const ACCENT: u32 = 0xb8aaef;
-const SELECTED: u32 = 0x292632;
+/// Letter-tile tints for projects: (letter, tile).
+const AVATARS: [(u32, u32); 6] = [
+    (ACCENT, ACCENT_SOFT),
+    (0x9bc7ed, 0x1d2a35),
+    (0x9cd1bd, 0x1c2c26),
+    (0xe4ad95, 0x312521),
+    (0xe0c68e, 0x2e291c),
+    (0xd6a3c8, 0x2e212b),
+];
 
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -83,12 +86,12 @@ fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Statef
         .min_w_0()
         .border_1()
         .border_color(transparent_black())
-        .rounded(px(5.))
-        .font_family("Segoe UI")
-        .text_size(px(13.))
+        .rounded(px(8.))
+        .font_family(UI_FONT)
+        .text_size(px(14.))
         .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(LINE)))
+        .hover(|s| s.bg(rgb(RAISED)))
         .focus_visible(|s| s.border_color(rgb(ACCENT)))
 }
 
@@ -100,9 +103,13 @@ pub fn action(
     let label = label.into();
     button(id, label.clone())
         .justify_center()
-        .px(px(8.))
-        .py(px(3.))
-        .bg(rgb(0x222328))
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(7.))
+        .text_size(px(13.))
+        .border_color(rgb(LINE))
+        .bg(rgb(RAISED))
+        .hover(|s| s.bg(rgb(SELECTED)))
         .on_click(on_click)
         .child(div().min_w_0().truncate().child(label))
 }
@@ -115,17 +122,19 @@ fn nav_row(
     button(id, label)
         .w_full()
         .flex_shrink_0()
-        .gap(px(8.))
+        .min_h(px(34.))
+        .gap(px(10.))
         .px(px(8.))
-        .py(px(6.))
-        .when(selected, |r| r.bg(rgb(SELECTED)).text_color(rgb(ACCENT)))
+        .py(px(5.))
+        .text_color(rgb(if selected { TEXT } else { MUTED }))
+        .when(selected, |r| r.bg(rgb(SELECTED)))
 }
 
 fn section_title(label: &'static str) -> Div {
     div()
-        .font_weight(FontWeight::SEMIBOLD)
+        .font_weight(FontWeight::MEDIUM)
         .text_size(px(13.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(FAINT))
         .child(label)
 }
 
@@ -134,6 +143,26 @@ fn folder_name(path: &Path) -> String {
         .unwrap_or(path.as_os_str())
         .to_string_lossy()
         .into_owned()
+}
+
+fn avatar(name: &str) -> Div {
+    let hash = name
+        .bytes()
+        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
+    let (letter, tile) = AVATARS[hash % AVATARS.len()];
+    let initial: String = name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
+    div()
+        .size(px(22.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .bg(rgb(tile))
+        .text_color(rgb(letter))
+        .text_size(px(12.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .child(initial)
 }
 
 fn wordmark() -> Div {
@@ -178,16 +207,55 @@ fn wordmark() -> Div {
         .flex()
         .items_center()
         .flex_shrink_0()
-        .h(px(62.))
-        .px(px(16.))
+        .h(px(56.))
+        .px(px(12.))
         .gap(px(10.))
         .child(mark)
         .child(
             div()
-                .text_size(px(21.))
+                .text_size(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .child("Phoenix"),
         )
+}
+
+// Halftone dots across the rail, swelling into a soft iris bloom near its foot.
+fn dot_field() -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        |bounds, _, window, _| {
+            const STEP: f32 = 8.;
+            let width = f32::from(bounds.size.width);
+            let height = f32::from(bounds.size.height);
+            let (bloom_x, bloom_y, reach) = (width * 0.15, height * 0.9, (height * 0.5).max(1.));
+            let mut y = STEP / 2.;
+            while y < height {
+                let mut x = STEP / 2.;
+                while x < width {
+                    let distance = (x - bloom_x).hypot(y - bloom_y) / reach;
+                    let wave = 0.75 + 0.25 * ((x * 0.9 + y * 0.6) / 37.).sin();
+                    let bloom = ((1. - distance).max(0.) * wave).min(1.);
+                    let side = 1.2 + 2.0 * bloom;
+                    let tone = if bloom > 0.25 { ACCENT } else { 0x9496a8 };
+                    let alpha = ((0.08 + 0.62 * bloom) * 255.) as u32;
+                    window.paint_quad(
+                        fill(
+                            Bounds::new(
+                                bounds.origin + point(px(x - side / 2.), px(y - side / 2.)),
+                                size(px(side), px(side)),
+                            ),
+                            rgba(tone << 8 | alpha),
+                        )
+                        .corner_radii(px(side / 2.)),
+                    );
+                    x += STEP;
+                }
+                y += STEP;
+            }
+        },
+    )
+    .absolute()
+    .inset_0()
 }
 
 impl Phoenix {
@@ -263,9 +331,16 @@ impl Phoenix {
                 .items_center()
                 .justify_between()
                 .pl(px(8.))
+                .pb(px(4.))
                 .child(section_title("Projetos"))
                 .child(add),
         );
+        let mut running: HashMap<&Path, usize> = HashMap::new();
+        for (dir, _, session) in self.terminals() {
+            if session.running() {
+                *running.entry(dir).or_default() += 1;
+            }
+        }
         let current_only =
             (!self.prefs.folders.contains(&self.directory)).then_some(&self.directory);
         let other_open = self
@@ -283,19 +358,30 @@ impl Phoenix {
             let selected = *path == self.directory;
             let name = folder_name(path);
             let full: SharedString = path.display().to_string().into();
+            let sessions = running.get(path.as_path()).copied().unwrap_or(0);
+            let description = match sessions {
+                0 => full.to_string(),
+                1 => format!("{full}\n1 sessão em execução"),
+                n => format!("{full}\n{n} sessões em execução"),
+            };
             let path = path.clone();
             projects = projects.child(
                 nav_row(format!("folder-{i}"), format!("Projeto: {name}"), selected)
-                    .aria_description(full.clone())
+                    .aria_description(description)
                     .aria_selected(selected)
                     .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
                     .on_click(cx.listener(move |v, _, w, cx| v.choose(path.clone(), w, cx)))
-                    .child(if selected {
-                        IconName::FolderOpen
-                    } else {
-                        IconName::Folder
-                    })
-                    .child(div().min_w_0().truncate().child(name)),
+                    .child(avatar(&name))
+                    .child(div().flex_1().min_w_0().truncate().child(name))
+                    .when(sessions > 0, |r| {
+                        r.child(
+                            div()
+                                .flex_none()
+                                .text_size(px(12.))
+                                .text_color(rgb(FAINT))
+                                .child(sessions.to_string()),
+                        )
+                    }),
             );
         }
         projects
@@ -306,8 +392,13 @@ impl Phoenix {
             .id("cli-paths")
             .max_h(relative(0.52))
             .overflow_y_scroll()
-            .px(px(10.))
-            .pb(px(8.))
+            .mx(px(8.))
+            .mb(px(8.))
+            .p(px(6.))
+            .rounded(px(10.))
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
             .child(
                 div()
                     .px(px(8.))
@@ -324,12 +415,12 @@ impl Phoenix {
             let detail = div()
                 .flex_1()
                 .min_w_0()
-                .child(div().truncate().child(name))
+                .child(div().truncate().text_color(rgb(TEXT)).child(name))
                 .child(
                     div()
                         .truncate()
-                        .text_size(px(11.))
-                        .text_color(rgb(MUTED))
+                        .text_size(px(12.))
+                        .text_color(rgb(FAINT))
                         .child(file),
                 );
             let pick = nav_row(
@@ -398,53 +489,12 @@ impl Phoenix {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(CHARCOAL))
+            .bg(rgb(FRAME))
             .text_color(rgb(TEXT))
-            .font_family("Segoe UI")
-            .text_size(px(13.))
+            .font_family(UI_FONT)
+            .text_size(px(14.))
             .relative()
-            .child(
-                div()
-                    .absolute()
-                    .bottom(px(40.))
-                    .left_0()
-                    .right_0()
-                    .h(px(154.))
-                    .child(
-                        canvas(
-                            |_, _, _| (),
-                            |bounds, _, w, _| {
-                                // A sparse band of halftone ink; no texture behind the terminal grid.
-                                for x in 0..(f32::from(bounds.size.width) as usize / 9) {
-                                    let ridge = 13 - (x as i32 / 3);
-                                    for y in 0..17 {
-                                        let depth = (y - ridge).abs();
-                                        if depth > 6 || (depth > 3 && (x + y as usize) % 2 == 0) {
-                                            continue;
-                                        }
-                                        let (tone, side) = if depth < 2 {
-                                            (0x48415c, 2.)
-                                        } else {
-                                            (0x302e3d, 1.5)
-                                        };
-                                        w.paint_quad(fill(
-                                            Bounds::new(
-                                                bounds.origin
-                                                    + point(
-                                                        px(x as f32 * 9. + 3.),
-                                                        px(y as f32 * 9.),
-                                                    ),
-                                                size(px(side), px(side)),
-                                            ),
-                                            rgb(tone),
-                                        ));
-                                    }
-                                }
-                            },
-                        )
-                        .size_full(),
-                    ),
-            )
+            .child(dot_field())
             .child(wordmark())
             .child(
                 div()
@@ -455,24 +505,19 @@ impl Phoenix {
                     .flex_1()
                     .min_h_0()
                     .overflow_y_scroll()
-                    .border_t_1()
-                    .border_color(rgb(LINE))
-                    .px(px(8.))
-                    .py(px(12.))
+                    .px(px(4.))
+                    .py(px(8.))
                     .child(self.projects(cx)),
             )
             .child(
                 div()
                     .flex_shrink_0()
-                    .bg(rgb(PANEL))
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .px(px(8.))
-                    .py(px(7.))
+                    .px(px(4.))
+                    .py(px(8.))
                     .child(settings),
             )
-            .when(self.settings, |bar| {
-                bar.child(self.cli_paths(cx).bg(rgb(PANEL)))
-            })
+            .when(self.settings, |bar| bar.child(self.cli_paths(cx)))
     }
 }

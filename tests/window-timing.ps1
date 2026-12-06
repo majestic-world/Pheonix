@@ -50,9 +50,9 @@ for($i=0;$i -lt $Samples;$i++){
    # Collapse the project rail and observe console pixels filling its former position.
    $width=[WindowTiming]::Width($h)
    if($width -lt 780){throw 'Startup reference needs room for the project rail.'}
-   $rail=if($width -lt 1100){183}else{211}
-   [void][WindowTiming]::Until($h,$rail+90,90,0x171414,$sw)
-   [WindowTiming]::Click($h,$rail+32,30);$times+=[WindowTiming]::Until($h,25,90,0x171414,$sw)
+   $rail=if($width -lt 1100){200}else{232}
+   [void][WindowTiming]::Until($h,$rail+90,90,0x191514,$sw)
+   [WindowTiming]::Click($h,$rail+32,30);$times+=[WindowTiming]::Until($h,25,90,0x191514,$sw)
    [WindowTiming]::Click($h,30,30);[Threading.Thread]::Sleep(350);$p.Refresh();$bytes+=$p.PrivateMemorySize64
   }finally{if($h){[WindowTiming]::Close($h)};if(!$p.WaitForExit(3500)){throw 'Phoenix did not exit'};$p.Dispose()}
  }else{

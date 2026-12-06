@@ -1,6 +1,7 @@
 use crate::{
     Phoenix,
     repository::{self, Change, Snapshot},
+    theme::{ACCENT, ACCENT_HOVER, ACCENT_SOFT, FAINT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT},
     workspace::action,
 };
 use anyhow::Result;
@@ -265,15 +266,16 @@ impl Review {
                     return Some(
                         div()
                             .w_full()
-                            .h(px(32.))
+                            .h(px(30.))
                             .px_3()
                             .flex()
                             .gap_2()
                             .items_center()
                             .justify_between()
-                            .text_sm()
-                            .text_color(rgb(0xa5a6b2))
-                            .bg(rgb(0x1d1e24))
+                            .text_xs()
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(rgb(FAINT))
+                            .bg(rgb(PANEL))
                             .child(label)
                             .child(count.to_string())
                             .into_any_element(),
@@ -301,13 +303,13 @@ impl Review {
                     .px_3()
                     .gap_2()
                     .cursor_pointer()
-                    .hover(|s| s.bg(rgb(0x26252d)))
+                    .hover(|s| s.bg(rgb(RAISED)))
                     .on_click(move |_, w, cx| Self::open_change(&review, index, &item, w, cx))
                     .child(
                         div()
                             .w(px(18.))
                             .flex_shrink_0()
-                            .text_color(rgb(0xb8aaef))
+                            .text_color(rgb(ACCENT))
                             .child(change.code.to_string()),
                     )
                     .child(div().min_w_0().truncate().child(change.path.clone()));
@@ -319,7 +321,7 @@ impl Review {
                         .min_w_0()
                         .h(px(32.))
                         .when(selected, |row| {
-                            row.bg(rgb(0x302d3b)).text_color(rgb(0xb8aaef))
+                            row.bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT))
                         })
                         .child(file)
                         .when(selected && !self.busy, |row| {
@@ -353,7 +355,7 @@ impl Review {
             .p_3()
             .gap_2()
             .border_t_1()
-            .border_color(rgb(0x303139))
+            .border_color(rgb(LINE))
             .child(Input::new(&self.message));
         let button = if staged && !self.busy {
             action(
@@ -375,15 +377,15 @@ impl Review {
                     });
                 }),
             )
-            .bg(rgb(0xb8aaef))
-            .text_color(rgb(0x17181c))
-            .hover(|s| s.bg(rgb(0xcbbff7)))
+            .bg(rgb(ACCENT))
+            .text_color(rgb(PANEL))
+            .hover(|s| s.bg(rgb(ACCENT_HOVER)))
             .into_any_element()
         } else {
             div()
                 .px_2()
                 .py_1()
-                .text_color(rgb(0xa5a6b2))
+                .text_color(rgb(FAINT))
                 .child("Criar commit")
                 .into_any_element()
         };
@@ -400,10 +402,10 @@ impl Render for Review {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .text_sm()
-            .bg(rgb(0x17181c))
-            .text_color(rgb(0xececf0));
+            .bg(rgb(PANEL))
+            .text_color(rgb(TEXT));
         let branch = self
             .repo
             .as_ref()
@@ -422,7 +424,7 @@ impl Render for Review {
                 .p_3()
                 .flex_shrink_0()
                 .border_b_1()
-                .border_color(rgb(0x303139))
+                .border_color(rgb(LINE))
                 .child(
                     div()
                         .flex()
@@ -431,14 +433,14 @@ impl Render for Review {
                         .child(
                             div()
                                 .text_xs()
-                                .text_color(rgb(0xa5a6b2))
+                                .text_color(rgb(FAINT))
                                 .child("Branch atual"),
                         )
                         .child(
                             div()
                                 .min_w_0()
                                 .truncate()
-                                .text_color(rgb(0xb8aaef))
+                                .text_color(rgb(ACCENT))
                                 .child(branch.to_owned()),
                         )
                         .when_some(self.repo.as_ref(), |d, repo| {
@@ -449,7 +451,7 @@ impl Render for Review {
                                     .id("worktree-root")
                                     .truncate()
                                     .text_xs()
-                                    .text_color(rgb(0xa5a6b2))
+                                    .text_color(rgb(MUTED))
                                     .tooltip(move |w, cx| {
                                         gpui_kit::component::tooltip::Tooltip::new(tip.clone())
                                             .build(w, cx)
@@ -477,7 +479,7 @@ impl Render for Review {
                     .px_3()
                     .py_2()
                     .text_sm()
-                    .text_color(rgb(0xa5a6b2))
+                    .text_color(rgb(MUTED))
                     .child(self.info.clone()),
             );
         }
@@ -499,7 +501,7 @@ impl Render for Review {
                         }
                     }),
                 )
-                .when(selected, |b| b.bg(rgb(0x302d3b)).text_color(rgb(0xb8aaef))),
+                .when(selected, |b| b.bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT))),
             );
         }
         panel = panel.child(tabs);
@@ -511,7 +513,7 @@ impl Render for Review {
                 div()
                     .flex_1()
                     .p_3()
-                    .text_color(rgb(0xa5a6b2))
+                    .text_color(rgb(MUTED))
                     .child("Nenhuma alteração local."),
             );
         } else {

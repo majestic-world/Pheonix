@@ -3,24 +3,18 @@ use crate::{
     explorer::Explorer,
     review::Review,
     tabs::{Content, Tab},
+    theme::*,
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::tooltip::Tooltip;
 use std::cell::Cell;
 use std::sync::atomic::Ordering;
 
-pub(crate) const CONSOLE: u32 = 0x141417;
-const FRAME: u32 = 0x101114;
-const PANEL: u32 = 0x19191e;
-const LINE: u32 = 0x313139;
-const TEXT: u32 = 0xececf0;
-const MUTED: u32 = 0xa5a6b2;
-const IRIS: u32 = 0xb8aaef;
 const TOOLS_STYLE: [(&str, u32, u32); 4] = [
-    ("icons/terminal.svg", 0x9bc7ed, 0x23303b),
-    ("icons/code.svg", 0x9cd1bd, 0x23342e),
-    ("icons/asterisk.svg", 0xe4ad95, 0x392b28),
-    ("icons/orbit.svg", IRIS, 0x302a3d),
+    ("icons/terminal.svg", 0x9bc7ed, 0x1d2a35),
+    ("icons/code.svg", 0x9cd1bd, 0x1c2c26),
+    ("icons/asterisk.svg", 0xe4ad95, 0x312521),
+    ("icons/orbit.svg", ACCENT, 0x2a2639),
 ];
 
 fn icon(path: &'static str, color: u32, dimension: f32) -> Svg {
@@ -47,17 +41,17 @@ fn tool_button(
         .flex()
         .items_center()
         .justify_center()
-        .rounded_md()
+        .rounded(px(8.))
         .cursor_pointer()
-        .when(active, |d| d.bg(rgb(0x292830)))
-        .hover(|d| d.bg(rgb(0x36353e)))
-        .focus_visible(|d| d.bg(rgb(0x393443)))
+        .when(active, |d| d.bg(rgb(SELECTED)))
+        .hover(|d| d.bg(rgb(RAISED)))
+        .focus_visible(|d| d.bg(rgb(FOCUS)))
         .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         .tooltip(move |w, cx| Tooltip::new(title).build(w, cx))
         .child(icon(path, if active { TEXT } else { MUTED }, 16.))
 }
 
-fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Div {
+fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Stateful<Div> {
     let id = tab.id;
     let (title, label, tip, glyph, color, terminal, exited) = match &tab.content {
         Content::File { path, title, .. } => (
@@ -65,7 +59,7 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Div {
             format!("Arquivo: {title}"),
             path.display().to_string(),
             "icons/file-text.svg",
-            IRIS,
+            ACCENT,
             false,
             false,
         ),
@@ -98,15 +92,16 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Div {
     };
     let tip: SharedString = tip.into();
     div()
-        .h_full()
-        .max_w(px(210.))
+        .id(("tab", id))
+        .h(px(32.))
+        .max_w(px(220.))
         .flex_none()
         .flex()
         .items_center()
-        .pr_1()
-        .border_b_2()
-        .border_color(rgb(if selected { IRIS } else { PANEL }))
-        .when(selected, |d| d.bg(rgb(0x28262f)))
+        .pr(px(4.))
+        .rounded(px(8.))
+        .when(selected, |d| d.bg(rgb(SELECTED)))
+        .when(!selected, |d| d.hover(|d| d.bg(rgb(RAISED))))
         .child(
             div()
                 .id(("select-tab", id))
@@ -119,22 +114,22 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Div {
                 .min_w_0()
                 .flex()
                 .items_center()
-                .pl_2()
-                .pr_1()
-                .gap_1()
+                .pl(px(10.))
+                .pr(px(6.))
+                .gap(px(7.))
+                .rounded_l(px(8.))
                 .cursor_pointer()
                 .text_color(rgb(if selected { TEXT } else { MUTED }))
-                .hover(|d| d.bg(rgb(0x302f36)))
-                .focus_visible(|d| d.bg(rgb(0x393443)))
+                .focus_visible(|d| d.bg(rgb(FOCUS)))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .on_click(cx.listener(move |v, _, w, cx| v.activate_tab(id, w, cx)))
-                .child(icon(glyph, color, 15.))
+                .child(icon(glyph, color, 14.))
                 .child(div().min_w_0().truncate().child(title))
                 .when(exited, |d| {
                     d.child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(FAINT))
                             .child("encerrada"),
                     )
                 })
@@ -143,7 +138,7 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Div {
                         div()
                             .flex_none()
                             .text_size(px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(FAINT))
                             .child(format!("#{id}")),
                     )
                 }),
@@ -154,19 +149,19 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Div {
                 .role(Role::Button)
                 .aria_label(format!("Fechar aba {id}"))
                 .tab_index(0)
-                .size(px(24.))
+                .size(px(20.))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
-                .rounded_md()
+                .rounded(px(6.))
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(0x39383f)))
-                .focus_visible(|d| d.bg(rgb(0x393443)))
+                .hover(|d| d.bg(rgb(LINE)))
+                .focus_visible(|d| d.bg(rgb(FOCUS)))
                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                 .tooltip(|w, cx| Tooltip::new("Fechar aba").build(w, cx))
                 .on_click(cx.listener(move |v, _, w, cx| v.close_tab(id, w, cx)))
-                .child(icon("icons/x.svg", MUTED, 13.)),
+                .child(icon("icons/x.svg", if selected { MUTED } else { FAINT }, 12.)),
         )
 }
 
@@ -232,11 +227,12 @@ impl Phoenix {
             .flex()
             .flex_col()
             .w_full()
-            .rounded_lg()
+            .p(px(6.))
+            .gap(px(2.))
+            .rounded(px(14.))
             .border_1()
             .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
-            .overflow_hidden();
+            .bg(rgb(RAISED));
         for (i, (name, bin)) in TOOLS.iter().enumerate() {
             let (glyph, color, base) = TOOLS_STYLE[i];
             list = list.child(
@@ -244,23 +240,23 @@ impl Phoenix {
                     .id(("launch", i))
                     .role(Role::Button)
                     .aria_label(format!("Abrir {name}"))
-                    .h(px(55.))
-                    .px_3()
+                    .h(px(58.))
+                    .px(px(12.))
                     .flex()
                     .items_center()
-                    .gap_3()
-                    .when(i > 0, |d| d.border_t_1().border_color(rgb(0x2b2b31)))
+                    .gap(px(14.))
+                    .rounded(px(10.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgb(0x29282f)))
+                    .hover(|d| d.bg(rgb(SELECTED)))
                     .on_click(cx.listener(move |v, _, w, cx| v.launch_from_chrome(i, w, cx)))
                     .child(
                         div()
-                            .size(px(32.))
+                            .size(px(36.))
                             .flex_none()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .rounded_md()
+                            .rounded(px(10.))
                             .bg(rgb(base))
                             .child(icon(glyph, color, 18.)),
                     )
@@ -268,24 +264,33 @@ impl Phoenix {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(14.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child(*name),
+                            .flex()
+                            .flex_col()
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(14.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child(*name),
+                            )
+                            .child(
+                                div()
+                                    .truncate()
+                                    .font_family("Consolas")
+                                    .text_size(px(12.))
+                                    .text_color(rgb(FAINT))
+                                    .child(*bin),
+                            ),
                     )
                     .child(
                         div()
-                            .font_family("Consolas")
-                            .text_size(px(12.))
-                            .text_color(rgb(MUTED))
-                            .child(*bin),
-                    )
-                    .child(
-                        div()
-                            .rounded_sm()
+                            .flex_none()
+                            .px(px(7.))
+                            .py(px(2.))
+                            .rounded(px(6.))
                             .border_1()
-                            .border_color(rgb(0x39383f))
-                            .px_1()
+                            .border_color(rgb(LINE))
+                            .bg(rgb(PANEL))
                             .text_size(px(11.))
                             .text_color(rgb(MUTED))
                             .child(format!("Ctrl {}", i + 1)),
@@ -295,7 +300,7 @@ impl Phoenix {
         div()
             .absolute()
             .inset_0()
-            .bg(rgb(CONSOLE))
+            .bg(rgb(PANEL))
             .flex()
             .items_center()
             .justify_center()
@@ -303,31 +308,33 @@ impl Phoenix {
             .child(
                 div()
                     .w_full()
-                    .max_w(px(470.))
+                    .max_w(px(500.))
                     .flex()
                     .flex_col()
-                    .gap_4()
+                    .gap(px(20.))
                     .child(
                         div()
                             .flex()
-                            .items_center()
+                            .items_end()
                             .justify_between()
+                            .px(px(4.))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
                                     .flex()
                                     .flex_col()
-                                    .gap_1()
+                                    .gap(px(6.))
                                     .child(
                                         div()
-                                            .text_size(px(27.))
+                                            .text_size(px(28.))
+                                            .line_height(px(34.))
                                             .font_weight(FontWeight::SEMIBOLD)
                                             .child("Nova sessão"),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(13.))
+                                            .text_size(px(14.))
                                             .text_color(rgb(MUTED))
                                             .child("Escolha o terminal ou agente."),
                                     ),
@@ -367,7 +374,7 @@ impl Phoenix {
         let session = self.session();
         let (status, light) = match session {
             None if diff.is_some() => ("Comparação Git".into(), 0x9bc6b4),
-            None if document.is_some() => ("Arquivo aberto".into(), IRIS),
+            None if document.is_some() => ("Arquivo aberto".into(), ACCENT),
             None => ("Sem sessão".to_string(), 0x83838e),
             Some(s) => match s.exit.lock().unwrap().clone() {
                 Some(exit) => (exit, 0xcbac83),
@@ -386,6 +393,8 @@ impl Phoenix {
             .min_w_0()
             .flex_1()
             .flex()
+            .items_center()
+            .gap(px(2.))
             .overflow_x_scroll()
             .track_scroll(scroll);
         for (index, tab) in self.tabs.iter().enumerate() {
@@ -402,7 +411,7 @@ impl Phoenix {
             .flex()
             .tab_group()
             .items_center()
-            .h(px(51.))
+            .h(px(48.))
             .flex_none()
             .gap_1()
             .px_2()
@@ -479,7 +488,7 @@ impl Phoenix {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .bg(rgb(CONSOLE))
+            .bg(rgb(PANEL))
             .overflow_hidden();
         let body = if launchpad {
             body.child(self.launchpad(cx))
@@ -497,22 +506,25 @@ impl Phoenix {
             .flex_none()
             .flex()
             .items_center()
-            .h(px(29.))
-            .px_3()
+            .h(px(30.))
+            .px(px(14.))
             .gap_2()
             .border_t_1()
             .border_color(rgb(LINE))
-            .text_size(px(11.))
+            .text_size(px(12.))
             .text_color(rgb(MUTED))
-            .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(light)))
+            .child(div().size(px(7.)).flex_none().rounded_full().bg(rgb(light)))
             .child(status)
-            .when(showing_terminal, |d| d.child(format!("#{}", self.active)))
+            .when(showing_terminal, |d| {
+                d.child(div().text_color(rgb(FAINT)).child(format!("#{}", self.active)))
+            })
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
                     .text_right()
+                    .text_color(rgb(FAINT))
                     .child(self.directory.display().to_string()),
             );
         let center = div()
@@ -521,7 +533,7 @@ impl Phoenix {
             .flex_1()
             .flex()
             .flex_col()
-            .rounded_lg()
+            .rounded(px(12.))
             .border_1()
             .border_color(rgb(LINE))
             .bg(rgb(PANEL))
@@ -530,9 +542,11 @@ impl Phoenix {
             .when(!self.notice.is_empty(), |d| {
                 d.child(
                     div()
-                        .px_3()
-                        .py_1()
-                        .bg(rgb(0x342b23))
+                        .px(px(14.))
+                        .py(px(6.))
+                        .bg(rgb(0x2b241c))
+                        .border_b_1()
+                        .border_color(rgb(0x3a2f22))
                         .text_color(rgb(0xeacb9e))
                         .child(self.notice.clone()),
                 )
@@ -545,17 +559,18 @@ impl Phoenix {
         let mut layout = div()
             .size_full()
             .flex()
-            .p_1()
-            .gap_1()
+            .p_2()
+            .gap_2()
             .bg(rgb(FRAME))
-            .font_family("Segoe UI")
+            .font_family(UI_FONT)
             .text_color(rgb(TEXT))
-            .text_size(px(13.))
+            .text_size(px(14.))
             .overflow_hidden();
         if nav {
             layout = layout.child(
                 div()
-                    .w(px(if width < 1100. { 183. } else { 211. }))
+                    // tests/window-timing.ps1 clicks and samples pixels at these rail widths.
+                    .w(px(if width < 1100. { 200. } else { 232. }))
                     .flex_none()
                     .h_full()
                     .overflow_hidden()
@@ -564,47 +579,52 @@ impl Phoenix {
         }
         layout = layout.child(center);
         if inspect {
-            let mut bar = div()
-                .flex_none()
+            let mut segments = div()
                 .flex()
                 .items_center()
-                .h(px(51.))
-                .gap_1()
-                .px_2()
-                .border_b_1()
-                .border_color(rgb(LINE));
+                .p(px(3.))
+                .gap(px(2.))
+                .rounded(px(10.))
+                .border_1()
+                .border_color(rgb(LINE))
+                .bg(rgb(FRAME));
             for (git, label, glyph) in [
                 (false, "Arquivos", "icons/folder-tree.svg"),
                 (true, "Git", "icons/git-branch.svg"),
             ] {
-                bar = bar.child(
+                let on = git == self.git_tab;
+                segments = segments.child(
                     div()
                         .id(label)
                         .role(Role::Button)
                         .aria_label(label)
                         .cursor_pointer()
                         .flex()
-                        .gap_2()
+                        .gap(px(6.))
                         .items_center()
-                        .rounded_md()
-                        .h(px(30.))
-                        .px_3()
-                        .when(git == self.git_tab, |d| {
-                            d.bg(rgb(0x302c39)).text_color(rgb(0xe6dcff))
-                        })
-                        .hover(|d| d.bg(rgb(0x34323b)))
+                        .rounded(px(7.))
+                        .h(px(28.))
+                        .px(px(12.))
+                        .text_color(rgb(if on { TEXT } else { MUTED }))
+                        .when(on, |d| d.bg(rgb(SELECTED)))
+                        .when(!on, |d| d.hover(|d| d.bg(rgb(RAISED)).text_color(rgb(TEXT))))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             v.git_tab = git;
                             cx.notify()
                         }))
-                        .child(icon(
-                            glyph,
-                            if git == self.git_tab { IRIS } else { MUTED },
-                            15.,
-                        ))
+                        .child(icon(glyph, if on { ACCENT } else { MUTED }, 14.))
                         .child(label),
                 );
             }
+            let bar = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(48.))
+                .px_2()
+                .border_b_1()
+                .border_color(rgb(LINE))
+                .child(segments);
             let pane = div()
                 .flex()
                 .flex_col()
@@ -612,7 +632,7 @@ impl Phoenix {
                 .w(px((width * 0.25).clamp(275., 355.)))
                 .flex_none()
                 .bg(rgb(PANEL))
-                .rounded_lg()
+                .rounded(px(12.))
                 .border_1()
                 .border_color(rgb(LINE))
                 .overflow_hidden()

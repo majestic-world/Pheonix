@@ -24,7 +24,7 @@ fn color(c: Color) -> u32 {
             v[n / 36] << 16 | v[n / 6 % 6] << 8 | v[n % 6]
         }
         232..=255 => ((8 + (i - 232) * 10) as u32) * 0x10101,
-        257 => crate::chrome::CONSOLE,
+        257 => crate::theme::PANEL,
         _ => 0xe6e5eb,
     }
 }

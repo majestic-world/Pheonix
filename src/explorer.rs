@@ -17,13 +17,7 @@ use std::{
     sync::Arc,
 };
 
-const PANEL: u32 = 0x17181c;
-const SURFACE: u32 = 0x101114;
-const EDGE: u32 = 0x303139;
-const TEXT: u32 = 0xececf0;
-const MUTED: u32 = 0xa5a6b2;
-const ACCENT: u32 = 0xb8aaef;
-const SELECTED: u32 = 0x2b2837;
+use crate::theme::{ACCENT, FAINT, FOCUS, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT};
 const DOCUMENT_BYTES: usize = 16 * 1024;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -415,7 +409,7 @@ impl Explorer {
 
     fn row(&self, index: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
         let line = div()
-            .h(px(28.))
+            .h(px(30.))
             .w_full()
             .min_w_0()
             .flex()
@@ -426,8 +420,8 @@ impl Explorer {
             Row::Note(depth, note) => {
                 return line
                     .pl(px(14. + (*depth).min(10) as f32 * 12.))
-                    .text_color(rgb(MUTED))
-                    .text_size(px(12.))
+                    .text_color(rgb(FAINT))
+                    .text_size(px(13.))
                     .child(*note)
                     .into_any_element();
             }
@@ -447,9 +441,9 @@ impl Explorer {
             .aria_label(entry.name.clone())
             .tab_index(0)
             .when(entry.kind == Kind::Folder, |d| d.aria_expanded(open))
-            .focus_visible(|d| d.bg(rgb(SELECTED)))
+            .focus_visible(|d| d.bg(rgb(FOCUS)))
             .pl(px(6. + depth.min(10) as f32 * 12.))
-            .hover(|s| s.bg(rgb(EDGE)))
+            .hover(|s| s.bg(rgb(RAISED)))
             .cursor_pointer()
             .child(
                 div()
@@ -491,8 +485,8 @@ impl Render for Explorer {
             .flex()
             .items_center()
             .gap_2()
-            .px_3()
-            .h(px(38.))
+            .px(px(14.))
+            .h(px(44.))
             .child(
                 Icon::new(IconName::FolderOpen)
                     .size(px(16.))
@@ -534,12 +528,12 @@ impl Render for Explorer {
             .flex_col()
             .overflow_hidden()
             .bg(rgb(PANEL))
-            .font_family("Segoe UI")
-            .text_size(px(13.))
+            .font_family(UI_FONT)
+            .text_size(px(14.))
             .text_color(rgb(TEXT))
             .child(header)
             .child(
-                div().flex_none().px_2().pb_2().child(
+                div().flex_none().px(px(10.)).pb(px(10.)).child(
                     Input::new(&self.filter)
                         .small()
                         .cleanable(true)
@@ -553,7 +547,7 @@ impl Render for Explorer {
                     .min_w_0()
                     .overflow_hidden()
                     .border_t_1()
-                    .border_color(rgb(EDGE))
+                    .border_color(rgb(LINE))
                     .child(list),
             )
     }
@@ -606,10 +600,10 @@ impl Render for Document {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(35.))
+            .h(px(36.))
             .px_3()
             .border_b_1()
-            .border_color(rgb(EDGE))
+            .border_color(rgb(LINE))
             .bg(rgb(PANEL))
             .text_size(px(12.))
             .text_color(rgb(MUTED))
@@ -648,8 +642,8 @@ impl Render for Document {
                         .min_w(px(44.))
                         .px_2()
                         .border_r_1()
-                        .border_color(rgb(EDGE))
-                        .text_color(rgb(MUTED))
+                        .border_color(rgb(LINE))
+                        .text_color(rgb(FAINT))
                         .text_right()
                         .child(numbers.clone()),
                 )
@@ -672,8 +666,8 @@ impl Render for Document {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .font_family("Segoe UI")
-            .bg(rgb(SURFACE))
+            .font_family(UI_FONT)
+            .bg(rgb(PANEL))
             .text_color(rgb(TEXT))
             .child(header)
             .child(content)

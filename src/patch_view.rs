@@ -1,15 +1,12 @@
-use crate::repository::{self, Change, Patch};
+use crate::{
+    repository::{self, Change, Patch},
+    theme::{LINE, MUTED, PANEL, RAISED, TEXT},
+};
 use gpui::{prelude::*, *};
 use gpui_kit::component::diff::{
     Diff, DiffFile, DiffFileStatus, DiffHunkSeparator, DiffMode, DiffState,
 };
 use std::{path::PathBuf, sync::Arc};
-
-const SURFACE: u32 = 0x141417;
-const HEADER: u32 = 0x19191e;
-const EDGE: u32 = 0x313139;
-const TEXT: u32 = 0xececf0;
-const MUTED: u32 = 0xa5a6b2;
 
 struct Column {
     title: &'static str,
@@ -86,13 +83,13 @@ impl Columns {
             .h(px(32.))
             .flex_none()
             .flex()
-            .bg(rgb(HEADER))
+            .bg(rgb(RAISED))
             .border_b_1()
-            .border_color(rgb(EDGE));
+            .border_color(rgb(LINE));
         match self {
             Self::One(column) => row.child(column.render()),
             Self::Two(old, new) => row
-                .child(old.render().border_r_1().border_color(rgb(EDGE)))
+                .child(old.render().border_r_1().border_color(rgb(LINE)))
                 .child(new.render()),
         }
     }
@@ -227,7 +224,7 @@ impl Render for PatchView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(SURFACE))
+            .bg(rgb(PANEL))
             .text_color(rgb(TEXT))
             .when_some(self.columns.as_ref(), |panel, columns| {
                 panel.child(columns.render())

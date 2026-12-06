@@ -9,13 +9,15 @@ mod review;
 mod session;
 mod surface;
 mod tabs;
+mod theme;
 mod workspace;
 mod worktrees;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
 use session::{Session, Size};
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
+use theme::{ACCENT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT, UI_FONT_FILES};
 actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab]);
 
 const TOOLS: [(&str, &str); 4] = [
@@ -204,7 +206,27 @@ fn main() {
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            cx.text_system()
+                .add_fonts(UI_FONT_FILES.map(Cow::Borrowed).into())
+                .expect("register embedded Inter fonts");
             gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
+            gpui_kit::component::Theme::update(cx, |t| {
+                t.font_family = UI_FONT.into();
+                t.radius = px(7.);
+                t.background = rgb(PANEL).into();
+                t.foreground = rgb(TEXT).into();
+                t.muted = rgb(RAISED).into();
+                t.muted_foreground = rgb(MUTED).into();
+                t.border = rgb(LINE).into();
+                t.input = rgb(0x2e2f37).into();
+                t.ring = rgb(ACCENT).into();
+                t.selection = rgba(0xb8aaef38).into();
+                t.popover = rgb(RAISED).into();
+                t.popover_foreground = rgb(TEXT).into();
+                t.list_hover = rgb(RAISED).into();
+                t.primary = rgb(ACCENT).into();
+                t.primary_foreground = rgb(PANEL).into();
+            });
             cx.bind_keys([
                 KeyBinding::new("ctrl-t", NewPowerShellTab, None),
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
