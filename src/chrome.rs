@@ -547,7 +547,8 @@ impl Phoenix {
             .border_t_1()
             .border_color(rgb(LINE))
             .text_size(px(12.))
-            .text_color(rgb(MUTED))
+            // Brighter than MUTED so the branch and path read at a glance.
+            .text_color(rgb(0xc4c5ce))
             .when_some(branch, |d, branch| {
                 d.child(
                     div()
@@ -555,7 +556,7 @@ impl Phoenix {
                         .flex()
                         .items_center()
                         .gap(px(5.))
-                        .child(icon("icons/git-branch.svg", FAINT, 13.))
+                        .child(icon("icons/git-branch.svg", MUTED, 13.))
                         .child(branch),
                 )
             })
@@ -567,9 +568,9 @@ impl Phoenix {
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(0xb3b4be))
                     .tooltip(move |w, cx| Tooltip::new(full_path.clone()).build(w, cx))
-                    .child(icon("icons/folder.svg", FAINT, 13.))
+                    .child(icon("icons/folder.svg", MUTED, 13.))
                     .child(div().min_w_0().truncate().child(path)),
             );
         let center = div()
