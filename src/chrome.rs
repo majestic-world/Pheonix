@@ -550,21 +550,27 @@ impl Phoenix {
             .text_size(px(12.))
             // Brighter than MUTED so the branch and path read at a glance.
             .text_color(rgb(0xc4c5ce))
-            .when_some(branch, |d, branch| {
-                d.child(
-                    div()
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.))
-                        .child(icon("icons/git-branch.svg", MUTED, 13.))
-                        .child(branch),
-                )
-            })
-            .child(div().flex_1())
+            .child(
+                div().flex_1().min_w_0().flex().items_center().gap(px(5.))
+                    .when_some(branch, |d, branch| {
+                        d.child(icon("icons/git-branch.svg", MUTED, 13.))
+                            .child(div().min_w_0().truncate().child(branch))
+                    }),
+            )
+            .child(
+                div().id("resources").role(Role::Button).aria_label("Gerenciador de recursos")
+                    .tab_index(0).focus_visible(|d| d.bg(rgb(FOCUS))).cursor_pointer()
+                    .flex_none().flex().items_center().gap(px(5.)).px(px(6.)).h(px(22.))
+                    .rounded(px(5.)).hover(|d| d.bg(rgb(RAISED)).text_color(rgb(TEXT)))
+                    .on_click(cx.listener(|v, _, w, cx| v.open_resources(w, cx)))
+                    .child(icon("icons/activity.svg", MUTED, 13.))
+                    .child("Recursos"),
+            )
             .child(
                 div()
                     .id("footer-path")
+                    .flex_1()
+                    .justify_end()
                     .min_w_0()
                     .flex()
                     .items_center()
@@ -714,6 +720,7 @@ impl Phoenix {
         frame.child(
             layout
                 .relative()
+                .children(self.resources_overlay(cx))
                 .children(self.creator_overlay(cx))
                 .children(crate::modal::overlay(cx)),
         )

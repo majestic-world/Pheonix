@@ -70,6 +70,9 @@ impl Phoenix {
         self.current_tab()?.as_terminal().map(|(_, s)| s)
     }
     pub(crate) fn terminals(&self) -> impl Iterator<Item = (&Path, &'static str, &Session)> {
+        self.terminal_tabs().map(|(dir, _, tool, session)| (dir, tool, session))
+    }
+    pub(crate) fn terminal_tabs(&self) -> impl Iterator<Item = (&Path, u64, &'static str, &Session)> {
         std::iter::once((&self.directory, &self.tabs))
             .chain(
                 self.parked
@@ -78,7 +81,7 @@ impl Phoenix {
             )
             .flat_map(|(dir, tabs)| {
                 tabs.iter()
-                    .filter_map(move |t| t.as_terminal().map(|(n, s)| (dir.as_path(), n, s)))
+                    .filter_map(move |t| t.as_terminal().map(|(n, s)| (dir.as_path(), t.id, n, s)))
             })
     }
     pub(crate) fn active_document(&self) -> Option<Entity<Document>> {

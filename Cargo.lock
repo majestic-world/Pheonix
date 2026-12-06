@@ -4647,6 +4647,7 @@ dependencies = [
  "gpui-pre-platform",
  "image",
  "notify",
+ "ntapi",
  "portable-pty",
  "raw-window-handle",
  "rfd",

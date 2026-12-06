@@ -11,6 +11,8 @@ mod patch_view;
 mod modal;
 mod keys;
 mod repository;
+mod resource_panel;
+mod resources;
 mod review;
 mod session;
 mod settings;
@@ -18,6 +20,7 @@ mod shell;
 mod surface;
 mod tabs;
 mod theme;
+mod usage;
 mod workspace;
 mod worktrees;
 #[cfg(windows)]
@@ -65,6 +68,7 @@ struct Phoenix {
     next: u64,
     /// The preferences page replaces the center panel's content while open.
     settings: bool,
+    resources: Option<resources::ResourcePopover>,
     /// Installed PowerShell families, read while the preferences page is open.
     shells: Option<Vec<shell::Installed>>,
     notice: String,
@@ -250,12 +254,12 @@ impl Render for Phoenix {
                 }
             }))
             .on_action(cx.listener(|v, _: &ToggleSettings, w, cx| {
-                if !modal::is_open(cx) && v.creator.is_none() {
+                if !modal::is_open(cx) && v.creator.is_none() && v.resources.is_none() {
                     v.toggle_settings(w, cx);
                 }
             }))
             .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {
-                if modal::is_open(cx) || v.creator.is_some() {
+                if modal::is_open(cx) || v.creator.is_some() || v.resources.is_some() {
                     cx.stop_propagation();
                     return;
                 }
@@ -370,6 +374,7 @@ fn main() {
                         active: 0,
                         next: 0,
                         settings: false,
+                        resources: None,
                         shells: None,
                         notice,
                         size: Size(80, 24),

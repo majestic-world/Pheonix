@@ -1,0 +1,110 @@
+//! The resource monitor samples only while its popover is open.
+use crate::{Phoenix, theme::*, usage::{Sampler, Snapshot, TerminalRoot}};
+use gpui::{prelude::*, *};
+use std::{collections::HashSet, path::PathBuf, time::Duration};
+
+pub(crate) struct ResourcePopover {
+    view: Entity<ResourceManager>,
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+}
+
+pub(crate) struct ResourceManager {
+    owner: WeakEntity<Phoenix>,
+    sampler: Sampler,
+    pub(super) snapshot: Option<Snapshot>,
+    pub(super) error: Option<String>,
+    pub(super) loading: bool,
+    pub(super) collapsed: HashSet<PathBuf>,
+    _ticker: Task<()>,
+}
+
+impl ResourceManager {
+    fn new(owner: WeakEntity<Phoenix>, cx: &mut Context<Self>) -> Self {
+        let ticker = cx.spawn(async move |this, cx| {
+            while this.update(cx, |view, cx| view.refresh(cx)).is_ok() {
+                cx.background_executor().timer(Duration::from_secs(2)).await;
+            }
+        });
+        Self {
+            owner,
+            sampler: Sampler::default(),
+            snapshot: None,
+            error: None,
+            loading: false,
+            collapsed: HashSet::new(),
+            _ticker: ticker,
+        }
+    }
+
+    pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
+        if self.loading { return; }
+        let Some(owner) = self.owner.upgrade() else { return };
+        let roots = owner.read(cx).terminal_tabs().filter_map(|(folder, id, tool, session)| {
+            let pid = session.pid?;
+            session.running().then(|| TerminalRoot { id, pid, folder: folder.to_owned(), tool })
+        }).collect();
+        self.loading = true;
+        let mut sampler = std::mem::take(&mut self.sampler);
+        let task = cx.background_spawn(async move {
+            let result = sampler.sample(roots);
+            (sampler, result)
+        });
+        cx.spawn(async move |this, cx| {
+            let (sampler, result) = task.await;
+            let _ = this.update(cx, |view, cx| {
+                view.sampler = sampler;
+                view.loading = false;
+                match result {
+                    Ok(snapshot) => { view.snapshot = Some(snapshot); view.error = None; }
+                    Err(error) => { view.error = Some(error.to_string()); }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    pub(super) fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let _ = self.owner.update(cx, |app, cx| app.close_resources(w, cx));
+    }
+}
+
+impl Phoenix {
+    pub(crate) fn open_resources(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let owner = cx.weak_entity();
+        let view = cx.new(|cx| ResourceManager::new(owner, cx));
+        let focus = cx.focus_handle();
+        let previous = w.focused(cx);
+        w.focus(&focus, cx);
+        self.resources = Some(ResourcePopover { view, focus, previous });
+        cx.notify();
+    }
+
+    fn close_resources(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(popover) = self.resources.take() {
+            w.focus(popover.previous.as_ref().unwrap_or(&self.workspace_focus), cx);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn resources_overlay(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let popover = self.resources.as_ref()?;
+        let outside = div().id("resources-outside").absolute().inset_0()
+            .on_click(cx.listener(|app, _, w, cx| app.close_resources(w, cx)));
+        let dialog = div().id("resources-dialog").role(Role::Dialog)
+            .aria_label("Gerenciador de recursos").track_focus(&popover.focus)
+            .on_key_down(cx.listener(|app, e: &KeyDownEvent, w, cx| {
+                if e.keystroke.key == "escape" {
+                    app.close_resources(w, cx);
+                    cx.stop_propagation();
+                }
+            }))
+            .relative().occlude().w_full().max_w(px(460.)).h_full().max_h(px(520.))
+            .rounded(px(12.)).overflow_hidden().border_1().border_color(rgb(LINE))
+            .bg(rgb(PANEL)).shadow_lg().child(popover.view.clone());
+        Some(div().id("resources-scrim").absolute().inset_0().occlude().flex()
+            .items_center().justify_center().p_3().bg(rgba(0x05050799))
+            .child(outside).child(dialog))
+    }
+}

@@ -55,6 +55,7 @@ impl EventListener for Replies {
 }
 
 pub struct Session {
+    pub(crate) pid: Option<u32>,
     pub grid: Arc<Mutex<Term<Replies>>>,
     pub exit: Arc<Mutex<Option<String>>>,
     pub updates: async_channel::Receiver<()>,
@@ -82,6 +83,7 @@ impl Session {
         cmd.cwd(directory);
         cmd.env("TERM", "xterm-256color");
         let mut child = pair.slave.spawn_command(cmd)?;
+        let pid = child.process_id();
         drop(pair.slave);
         let killer = child.clone_killer();
         let (input, rx) = mpsc::channel();
@@ -128,6 +130,7 @@ impl Session {
             let _ = wake.try_send(());
         });
         Ok(Self {
+            pid,
             grid,
             exit,
             updates,
