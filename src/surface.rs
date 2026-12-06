@@ -32,6 +32,13 @@ fn color(c: Color) -> u32 {
     }
 }
 const HEIGHT: f32 = 20.;
+
+/// Faint text (SGR 2) drawn halfway to its background, as Windows Terminal does. PowerShell
+/// shows its inline suggestions this way.
+fn faint(fg: u32, bg: u32) -> u32 {
+    let mix = |shift: u32| ((fg >> shift & 0xff) + (bg >> shift & 0xff)) / 2 << shift;
+    mix(16) | mix(8) | mix(0)
+}
 const FACE: &str = "Consolas";
 
 /// Characters Consolas draws itself at one cell's advance, so a run of them shapes as one
@@ -354,6 +361,9 @@ impl Phoenix {
                                 let (mut fg, mut bg) = (color(it.cell.fg), color(it.cell.bg));
                                 if it.cell.flags.contains(Flags::INVERSE) {
                                     std::mem::swap(&mut fg, &mut bg);
+                                }
+                                if it.cell.flags.contains(Flags::DIM) {
+                                    fg = faint(fg, bg);
                                 }
                                 if selection.is_some_and(|r| r.contains(it.point)) {
                                     bg = 0x4b4668;
