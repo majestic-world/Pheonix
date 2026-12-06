@@ -14,7 +14,7 @@ use crate::{
         ACCENT, ACCENT_SOFT, FAINT, GIT_ADDED, GIT_DELETED, LINE, MUTED, PANEL, RAISED, SELECTED,
         TEXT, UI_FONT, git_status,
     },
-    workspace::{action, primary_action},
+    workspace::{Entry, action, menu_entry, primary_action},
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
@@ -22,7 +22,7 @@ use gpui_kit::component::{
     Disableable, Icon, IconName, Sizable,
     button::{Button, ButtonVariants, DropdownButton},
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu},
     tooltip::Tooltip,
 };
 use std::{
@@ -812,11 +812,10 @@ impl Review {
                         icon: &'static str,
                         run: Box<dyn Fn(&mut Review, &mut Window, &mut Context<Review>)>| {
                 let this = this.clone();
-                PopupMenuItem::new(label)
-                    .icon(Icon::empty().path(icon))
-                    .on_click(move |_, window, cx| {
-                        let _ = this.update(cx, |view, cx| run(view, window, cx));
-                    })
+                let entry = if label.starts_with("Descartar") { Entry::Danger } else { Entry::Normal };
+                menu_entry(label, icon, entry).on_click(move |_, window, cx| {
+                    let _ = this.update(cx, |view, cx| run(view, window, cx));
+                })
             };
             let (diff, file, toggle, discard, copy, reveal) = (
                 change.clone(),
@@ -1057,11 +1056,9 @@ impl Review {
                         icon: &'static str,
                         run: fn(&mut Review, &mut Context<Review>)| {
                 let this = this.clone();
-                PopupMenuItem::new(label)
-                    .icon(Icon::empty().path(icon))
-                    .on_click(move |_, _, cx| {
-                        let _ = this.update(cx, |v, cx| run(v, cx));
-                    })
+                menu_entry(label, icon, Entry::Normal).on_click(move |_, _, cx| {
+                    let _ = this.update(cx, |v, cx| run(v, cx));
+                })
             };
             let menu = menu.item(item(
                 if tracked { "Push" } else { "Publicar branch" },

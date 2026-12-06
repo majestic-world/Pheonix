@@ -32,6 +32,15 @@ pub(crate) enum Content {
     },
 }
 
+/// Which tabs a tab's context menu closes.
+#[derive(Clone, Copy)]
+pub(crate) enum Closing {
+    This,
+    Others,
+    Right,
+    All,
+}
+
 #[derive(Default)]
 pub(crate) struct ProjectTabs {
     pub items: Vec<Tab>,
@@ -240,6 +249,67 @@ impl Phoenix {
                 move |v, w, cx| v.remove_tab(id, w, cx),
             );
         } else {
+            self.remove_tab(id, w, cx);
+        }
+    }
+    /// Close several tabs at once, asking once when sessions or unsaved files would be lost.
+    pub(crate) fn close_tabs(&mut self, id: u64, which: Closing, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(at) = self.tabs.iter().position(|t| t.id == id) else {
+            return;
+        };
+        if matches!(which, Closing::This) {
+            return self.close_tab(id, w, cx);
+        }
+        let ids: Vec<u64> = self
+            .tabs
+            .iter()
+            .enumerate()
+            .filter(|&(i, t)| match which {
+                Closing::This => t.id == id,
+                Closing::Others => t.id != id,
+                Closing::Right => i > at,
+                Closing::All => true,
+            })
+            .map(|(_, t)| t.id)
+            .collect();
+        // Closing others or those to the right keeps the clicked tab, so it becomes current.
+        let keep = (!matches!(which, Closing::All)).then_some(id);
+        let mut losses = Vec::new();
+        for tab in self.tabs.iter().filter(|t| ids.contains(&t.id)) {
+            match &tab.content {
+                Content::Terminal { tool, session } if session.running() => {
+                    losses.push(format!("{tool} #{} será encerrado", tab.id))
+                }
+                Content::File { title, view, .. } if view.read(cx).dirty() => {
+                    losses.push(format!("{title} tem alterações não salvas"))
+                }
+                _ => {}
+            }
+        }
+        if losses.is_empty() {
+            return self.remove_tabs(&ids, keep, w, cx);
+        }
+        let title = match ids.len() {
+            1 => "Fechar 1 aba?".to_owned(),
+            n => format!("Fechar {n} abas?"),
+        };
+        confirm(
+            &title,
+            &losses.join("\n"),
+            "Fechar",
+            true,
+            w,
+            cx,
+            move |v, w, cx| v.remove_tabs(&ids, keep, w, cx),
+        );
+    }
+    fn remove_tabs(&mut self, ids: &[u64], keep: Option<u64>, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(keep) = keep
+            && ids.contains(&self.active)
+        {
+            self.activate_tab(keep, w, cx);
+        }
+        for &id in ids {
             self.remove_tab(id, w, cx);
         }
     }

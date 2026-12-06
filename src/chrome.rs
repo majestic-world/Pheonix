@@ -2,11 +2,15 @@ use crate::{
     Phoenix, TOOLS,
     explorer::Explorer,
     review::Review,
-    tabs::{Content, Tab},
+    tabs::{Closing, Content, Tab},
     theme::*,
+    workspace::{Entry, menu_entry},
 };
 use gpui::{prelude::*, *};
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{
+    menu::{ContextMenuExt, PopupMenu},
+    tooltip::Tooltip,
+};
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -82,7 +86,14 @@ fn tool_button(
         .child(icon(path, if active { TEXT } else { MUTED }, 16.))
 }
 
-fn workspace_tab(tab: &Tab, selected: bool, scale: f32, cx: &Context<Phoenix>) -> Stateful<Div> {
+/// `(index, count)` places the tab in the strip, for the context menu.
+fn workspace_tab(
+    tab: &Tab,
+    selected: bool,
+    (index, count): (usize, usize),
+    scale: f32,
+    cx: &Context<Phoenix>,
+) -> impl IntoElement {
     let id = tab.id;
     let (title, label, tip, glyph, terminal, exited) = match &tab.content {
         Content::File { path, title, .. } => (
@@ -203,6 +214,29 @@ fn workspace_tab(tab: &Tab, selected: bool, scale: f32, cx: &Context<Phoenix>) -
                 .on_click(cx.listener(move |v, _, w, cx| v.close_tab(id, w, cx)))
                 .child(icon("icons/x.svg", if selected { MUTED } else { FAINT }, 12.)),
         )
+        .context_menu({
+            let this = cx.weak_entity();
+            move |menu: PopupMenu, _, _| {
+                let item = |label: &'static str, glyph: &'static str, which: Closing, enabled: bool| {
+                    let this = this.clone();
+                    let entry = if enabled { Entry::Normal } else { Entry::Disabled };
+                    menu_entry(label, glyph, entry).on_click(move |_, w, cx| {
+                        let _ = this.update(cx, |v, cx| v.close_tabs(id, which, w, cx));
+                    })
+                };
+                menu.min_w(px(220.))
+                    .item(item("Fechar", "icons/x.svg", Closing::This, true))
+                    .item(item("Fechar outras", "icons/copy-x.svg", Closing::Others, count > 1))
+                    .item(item(
+                        "Fechar à direita",
+                        "icons/arrow-right-to-line.svg",
+                        Closing::Right,
+                        index + 1 < count,
+                    ))
+                    .separator()
+                    .item(item("Fechar todas", "icons/square-x.svg", Closing::All, true))
+            }
+        })
 }
 
 impl Phoenix {
@@ -390,7 +424,8 @@ impl Phoenix {
             if selected && revealed.replace(selection) != selection {
                 scroll.scroll_to_item(index);
             }
-            strip = strip.child(workspace_tab(tab, selected, w.scale_factor(), cx));
+            let place = (index, self.tabs.len());
+            strip = strip.child(workspace_tab(tab, selected, place, w.scale_factor(), cx));
         }
         let header = div()
             .flex()

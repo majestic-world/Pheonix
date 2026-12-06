@@ -1,7 +1,13 @@
 use crate::{Phoenix, TOOLS, modal::confirm, theme::*};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
-use gpui_kit::{assets::IconName, component::tooltip::Tooltip};
+use gpui_kit::{
+    assets::IconName,
+    component::{
+        menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+        tooltip::Tooltip,
+    },
+};
 use rfd::AsyncFileDialog;
 use serde::{Deserialize, Serialize};
 use std::{
@@ -43,6 +49,40 @@ impl Preferences {
         Ok(())
     }
 }
+/// How a context-menu entry reads.
+#[derive(Clone, Copy, PartialEq)]
+pub(crate) enum Entry {
+    Normal,
+    /// Destructive: red label and icon.
+    Danger,
+    Disabled,
+}
+
+/// A context-menu row in the app's style: a muted icon and a roomier label than the
+/// toolkit's default rows.
+pub(crate) fn menu_entry(label: &'static str, glyph: &'static str, entry: Entry) -> PopupMenuItem {
+    let (text, tint) = match entry {
+        Entry::Normal => (TEXT, MUTED),
+        Entry::Danger => (GIT_DELETED, GIT_DELETED),
+        Entry::Disabled => (FAINT, FAINT),
+    };
+    PopupMenuItem::element(move |_, _| {
+        div()
+            .flex()
+            .items_center()
+            .gap(px(10.))
+            .py(px(5.))
+            .pr(px(12.))
+            .font_family(UI_FONT)
+            .text_size(px(13.))
+            .text_color(rgb(text))
+            .child(svg().path(glyph).size(px(15.)).flex_none().text_color(rgb(tint)))
+            .child(label)
+    })
+    .accessibility_label(label)
+    .disabled(entry == Entry::Disabled)
+}
+
 /// GPUI accepts one hover style per element, so each button names its hover fill here.
 fn button(
     id: impl Into<SharedString>,
@@ -222,6 +262,66 @@ fn dot_field() -> impl IntoElement {
 }
 
 impl Phoenix {
+    /// Take a project and its worktrees off the rail; nothing on disk changes.
+    /// Running sessions and unsaved files in its folders are confirmed first.
+    fn remove_project(&mut self, root: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let mut folders = vec![root.clone()];
+        if let Some(Ok(trees)) = self.project_trees.get(&root) {
+            folders.extend(trees.iter().map(|t| t.path.clone()));
+        }
+        let inside = |path: &Path| folders.iter().any(|f| path.starts_with(f));
+        let mut losses: Vec<String> = self
+            .terminals()
+            .filter(|(dir, _, s)| s.running() && inside(dir))
+            .map(|(dir, name, _)| format!("{name} · {}", dir.display()))
+            .collect();
+        losses.extend(
+            self.unsaved_documents(cx)
+                .into_iter()
+                .filter(|p| inside(p))
+                .map(|p| format!("{} (não salvo)", p.display())),
+        );
+        if losses.is_empty() {
+            return self.forget_project(&root, &folders, w, cx);
+        }
+        confirm(
+            &format!("Remover {} da lista?", folder_name(&root)),
+            &format!(
+                "Os arquivos do projeto não serão apagados. Isto será perdido:\n{}",
+                losses.join("\n")
+            ),
+            "Remover",
+            true,
+            w,
+            cx,
+            move |v, w, cx| v.forget_project(&root, &folders, w, cx),
+        );
+    }
+
+    fn forget_project(&mut self, root: &Path, folders: &[PathBuf], w: &mut Window, cx: &mut Context<Self>) {
+        let inside = |path: &Path| folders.iter().any(|f| path.starts_with(f));
+        self.prefs.folders.retain(|f| f != root);
+        self.project_trees.remove(root);
+        self.collapsed_projects.remove(root);
+        self.parked.retain(|dir, _| !inside(dir));
+        if inside(&self.directory) {
+            // The tabs go with the project; choosing another folder must not park them.
+            self.tabs.clear();
+            self.active = 0;
+            let next = self
+                .prefs
+                .folders
+                .first()
+                .cloned()
+                .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
+                .unwrap_or_default();
+            self.choose(next, w, cx);
+        } else {
+            self.persist();
+            cx.notify();
+        }
+    }
+
     fn persist(&mut self) {
         if let Err(e) = self.prefs.save() {
             self.notice = format!("Não foi possível salvar as preferências: {e:#}");
@@ -412,6 +512,58 @@ impl Phoenix {
                     })),
                 )
             });
+        let header = header.context_menu({
+            let (this, root, git) = (cx.weak_entity(), root.to_path_buf(), trees.is_some());
+            move |menu: PopupMenu, _, _| {
+                let item = |label: &'static str,
+                            glyph: &'static str,
+                            entry: Entry,
+                            run: Box<dyn Fn(&mut Phoenix, &Path, &mut Window, &mut Context<Phoenix>)>| {
+                    let (this, root) = (this.clone(), root.clone());
+                    menu_entry(label, glyph, entry).on_click(move |_, w, cx| {
+                        let _ = this.update(cx, |v, cx| run(v, &root, w, cx));
+                    })
+                };
+                let menu = menu.min_w(px(220.));
+                let menu = if git {
+                    menu.item(item(
+                        "Nova worktree",
+                        "icons/git-branch-plus.svg",
+                        Entry::Normal,
+                        Box::new(|v, root, w, cx| v.open_creator(root.to_path_buf(), w, cx)),
+                    ))
+                    .separator()
+                } else {
+                    menu
+                };
+                menu.item(item(
+                    "Mostrar no Explorador",
+                    "icons/folder-open.svg",
+                    Entry::Normal,
+                    Box::new(|v, root, _, cx| {
+                        if let Err(e) = crate::files::reveal(root, false) {
+                            v.notice = format!("Não foi possível abrir o Explorador: {e}");
+                            cx.notify();
+                        }
+                    }),
+                ))
+                .item(item(
+                    "Copiar caminho",
+                    "icons/copy.svg",
+                    Entry::Normal,
+                    Box::new(|_, root, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(root.display().to_string()))
+                    }),
+                ))
+                .separator()
+                .item(item(
+                    "Remover da lista",
+                    "icons/folder-minus.svg",
+                    Entry::Danger,
+                    Box::new(|v, root, w, cx| v.remove_project(root.to_path_buf(), w, cx)),
+                ))
+            }
+        });
         let group = div().flex().flex_col().gap(px(2.)).child(header);
         if !open {
             return group;

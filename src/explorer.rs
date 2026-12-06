@@ -11,7 +11,7 @@ use gpui_kit::component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
-    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    menu::{ContextMenuExt, PopupMenu},
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -537,8 +537,12 @@ impl Explorer {
                         icon: &'static str,
                         run: Box<dyn Fn(&mut Explorer, &mut Window, &mut Context<Explorer>)>| {
                 let this = this.clone();
-                PopupMenuItem::new(label)
-                    .icon(Icon::empty().path(icon))
+                let entry = if label == "Mover para a Lixeira" {
+                    crate::workspace::Entry::Danger
+                } else {
+                    crate::workspace::Entry::Normal
+                };
+                crate::workspace::menu_entry(label, icon, entry)
                     .on_click(move |_, window, cx| {
                         let _ = this.update(cx, |view, cx| run(view, window, cx));
                     })
