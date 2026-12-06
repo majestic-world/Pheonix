@@ -557,14 +557,13 @@ impl Phoenix {
             .child(body)
             .child(footer);
         let mut layout = div()
-            .size_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .flex()
-            .p_2()
+            .px_2()
+            .pb_2()
             .gap_2()
-            .bg(rgb(FRAME))
-            .font_family(UI_FONT)
-            .text_color(rgb(TEXT))
-            .text_size(px(14.))
             .overflow_hidden();
         if nav {
             layout = layout.child(
@@ -653,6 +652,19 @@ impl Phoenix {
                 );
             layout = layout.child(pane);
         }
-        layout
+        let frame = div()
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(FRAME))
+            .font_family(UI_FONT)
+            .text_color(rgb(TEXT))
+            .text_size(px(14.))
+            .overflow_hidden();
+        #[cfg(windows)]
+        let frame = frame.child(self.title_bar(w));
+        #[cfg(not(windows))]
+        let frame = frame.pt_2();
+        frame.child(layout)
     }
 }

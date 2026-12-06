@@ -4645,12 +4645,14 @@ dependencies = [
  "gpui-pre-platform",
  "notify",
  "portable-pty",
+ "raw-window-handle",
  "rfd",
  "same-file",
  "serde",
  "serde_json",
  "tempfile",
  "which",
+ "windows 0.62.2",
 ]
 
 [[package]]

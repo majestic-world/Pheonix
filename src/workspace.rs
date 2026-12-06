@@ -165,60 +165,6 @@ fn avatar(name: &str) -> Div {
         .child(initial)
 }
 
-fn wordmark() -> Div {
-    // A stepped pair of wings, joined at the breast and tapering into a tail.
-    let mark = canvas(
-        |_, _, _| (),
-        |bounds, _, window, _| {
-            for (x, y, width, height) in [
-                (0, 0, 1, 3),
-                (1, 2, 2, 2),
-                (1, 4, 4, 1),
-                (2, 5, 4, 1),
-                (3, 6, 4, 1),
-                (4, 7, 5, 1),
-                (5, 8, 4, 1),
-                (6, 9, 2, 1),
-                (5, 10, 2, 1),
-                (4, 11, 2, 1),
-                (3, 12, 2, 1),
-                (7, 5, 3, 2),
-                (9, 4, 2, 1),
-                (10, 3, 2, 1),
-                (11, 2, 2, 1),
-                (12, 1, 1, 1),
-                (6, 4, 2, 2),
-                (7, 3, 2, 1),
-            ] {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        bounds.origin + point(px((x * 2) as f32), px((y * 2) as f32)),
-                        size(px((width * 2) as f32), px((height * 2) as f32)),
-                    ),
-                    rgb(ACCENT),
-                ));
-            }
-        },
-    )
-    .size(px(26.))
-    .flex_shrink_0();
-
-    div()
-        .flex()
-        .items_center()
-        .flex_shrink_0()
-        .h(px(56.))
-        .px(px(12.))
-        .gap(px(10.))
-        .child(mark)
-        .child(
-            div()
-                .text_size(px(18.))
-                .font_weight(FontWeight::SEMIBOLD)
-                .child("Phoenix"),
-        )
-}
-
 // Halftone dots across the rail, swelling into a soft iris bloom near its foot.
 fn dot_field() -> impl IntoElement {
     canvas(
@@ -495,7 +441,6 @@ impl Phoenix {
             .text_size(px(14.))
             .relative()
             .child(dot_field())
-            .child(wordmark())
             .child(
                 div()
                     .id("workspace-navigation")

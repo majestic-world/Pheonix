@@ -12,6 +12,8 @@ mod tabs;
 mod theme;
 mod workspace;
 mod worktrees;
+#[cfg(windows)]
+mod title_bar;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
@@ -238,7 +240,17 @@ fn main() {
                 }
             })
             .detach();
-            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+            let options = WindowOptions {
+                // The caption is drawn by title_bar.rs.
+                #[cfg(windows)]
+                titlebar: Some(TitlebarOptions {
+                    title: Some("Phoenix IDE".into()),
+                    appears_transparent: true,
+                    traffic_light_position: None,
+                }),
+                ..Default::default()
+            };
+            gpui_kit::open_window(options, cx, |window, cx| {
                 window.set_window_title("Phoenix IDE");
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
