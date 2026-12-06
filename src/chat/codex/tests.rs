@@ -1,7 +1,21 @@
 use super::{Action, Agent, Driver, Event, Kind, Wire};
 use crate::chat::Protocol;
+use crate::chat::prompt::mixed_fixture;
 use serde_json::json;
 use std::path::Path;
+
+#[test]
+fn inline_image_reaches_turn_start_in_order() {
+    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let (mut io, _events) = Wire::test();
+    d.thread = "conversation".into();
+    d.action(Action::Send(mixed_fixture()), &mut io);
+    assert_eq!(io.test_frames()[0]["params"]["input"], json!([
+        {"type":"text","text":"before","text_elements":[]},
+        {"type":"image","url":"data:image/png;base64,+/8="},
+        {"type":"text","text":"after","text_elements":[]}
+    ]));
+}
 
 #[test]
 fn cancellation_before_acknowledgement_preserves_the_thread_for_the_next_turn() {

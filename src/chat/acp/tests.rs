@@ -1,5 +1,6 @@
 use super::*;
 use async_channel::Receiver;
+use crate::chat::prompt::mixed_fixture;
 
 struct Peer {
     driver: Driver,
@@ -88,6 +89,29 @@ impl Peer {
 }
 
 #[test]
+fn image_capability_controls_entire_ordered_request() {
+    for supported in [false, true] {
+        let mut peer = Peer::new();
+        peer.driver.start(&mut peer.wire);
+        let init = peer.call();
+        peer.answer(&init, json!({"protocolVersion":1,"agentCapabilities":{"promptCapabilities":{"image":supported}}}));
+        let open = peer.call();
+        peer.answer(&open, json!({"sessionId":"s"}));
+        assert!(matches!(peer.drain().as_slice(), [.., Event::ImageSupport(value), Event::Ready] if *value == supported));
+        peer.action(Action::Send(mixed_fixture()));
+        if supported {
+            assert_eq!(peer.call()["params"]["prompt"], json!([
+                {"type":"text","text":"before"}, {"type":"image","mimeType":"image/png","data":"+/8="}, {"type":"text","text":"after"}
+            ]));
+        } else {
+            assert!(peer.wire.test_frames().is_empty());
+            assert!(matches!(peer.drain().as_slice(), [Event::Text { kind: Kind::Error, .. }, Event::Busy(false)]));
+            peer.prompt();
+        }
+    }
+}
+
+#[test]
 fn wrong_version_and_auth_failure_never_become_ready() {
     let mut peer = Peer::new();
     peer.driver.start(&mut peer.wire);
@@ -114,7 +138,7 @@ fn native_config_replaces_choices_and_orders_the_next_prompt_after_model_change(
         json!({"sessionId":"s", "configOptions":[model], "modes":{"currentModeId":"x","availableModes":[{"id":"x","name":"X"}]}}),
     );
     assert!(
-        matches!(peer.drain().as_slice(), [Event::Options(s), Event::Ready] if s.len()==1 && s[0].choices[1].label=="Provider / Beta")
+        matches!(peer.drain().as_slice(), [Event::Options(s), Event::ImageSupport(false), Event::Ready] if s.len()==1 && s[0].choices[1].label=="Provider / Beta")
     );
     peer.action(Action::Set {
         key: "model".into(),

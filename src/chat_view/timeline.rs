@@ -1,6 +1,6 @@
 use crate::chat::Kind;
-use gpui::{FollowMode, ListAlignment, ListState, SharedString, px};
-use std::{collections::HashMap, mem, ops::Range};
+use gpui::{FollowMode, Image, ListAlignment, ListState, SharedString, px};
+use std::{collections::HashMap, mem, ops::Range, sync::Arc};
 
 // Each list item is bounded in both dimensions, even for a minified JSON tool result or
 // thousands of short lines. Sealed text never changes; streaming only reshapes the tail.
@@ -302,6 +302,7 @@ pub(super) struct Message {
     pub expanded: bool,
     hidden: bool,
     pub has_activity: bool,
+    pub images: Box<[(usize, Arc<Image>)]>,
 }
 
 impl Message {
@@ -509,6 +510,16 @@ impl Timeline {
         }
     }
 
+    pub fn user_images(&mut self, previews: Vec<(usize, Arc<Image>)>) {
+        if previews.is_empty() {
+            return;
+        }
+        let msg = self.messages.last_mut().expect("user message was appended");
+        debug_assert_eq!(msg.kind, Kind::User);
+        msg.images = previews.into_boxed_slice();
+        self.list.remeasure_items(msg.first..msg.first + 1);
+    }
+
     pub fn text(&mut self, kind: Kind, key: String, text: &str, append: bool) {
         let found = if key.is_empty() {
             None
@@ -557,6 +568,7 @@ impl Timeline {
                 expanded: kind == Kind::Work,
                 has_activity: false,
                 hidden,
+                images: Box::default(),
             };
             if !hidden {
                 self.list.splice(first..first, msg.rows());

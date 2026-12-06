@@ -289,21 +289,30 @@ impl ChatView {
             Kind::User => {
                 // Short prompts size to their words. Multi-part bubbles keep one trailing edge
                 // and one width, even if a subsequent virtual fragment contains just one word.
-                let bubble = div()
-                    .min_w_0()
-                    .max_w(relative(0.82))
-                    .when(!first || !last, |d| d.w(relative(0.82)))
-                    .px(px(14.))
-                    .bg(rgb(ACCENT_SOFT))
-                    .when(first, |d| {
-                        d.pt(px(9.)).rounded_tl(px(14.)).rounded_tr(px(14.))
-                    })
-                    .when(last, |d| {
-                        d.pb(px(9.)).rounded_bl(px(14.)).rounded_br(px(4.))
-                    })
-                    .text_size(px(14.))
-                    .line_height(px(21.))
-                    .child(message.part(part));
+                let bubble =
+                    div()
+                        .min_w_0()
+                        .max_w(relative(0.82))
+                        .when(!first || !last, |d| d.w(relative(0.82)))
+                        .px(px(14.))
+                        .bg(rgb(ACCENT_SOFT))
+                        .when(first, |d| {
+                            d.pt(px(9.)).rounded_tl(px(14.)).rounded_tr(px(14.))
+                        })
+                        .when(last, |d| {
+                            d.pb(px(9.)).rounded_bl(px(14.)).rounded_br(px(4.))
+                        })
+                        .text_size(px(14.))
+                        .line_height(px(21.))
+                        .when(first && !message.images.is_empty(), |bubble| {
+                            bubble.flex().flex_col().min_w(px(110.)).child(
+                                crate::chat_image::strip(
+                                    message.images.iter().map(|(id, image)| (*id, image)),
+                                    None,
+                                ),
+                            )
+                        })
+                        .child(message.part(part));
                 col.id(("chat-prompt", row))
                     .role(Role::Group)
                     .aria_label("Sua mensagem")

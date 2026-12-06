@@ -1,0 +1,327 @@
+use super::ChatView;
+use crate::{
+    chat::{Kind, Prompt, PromptPart},
+    chat_image::{self, ChatImage},
+};
+use gpui::{App, ClipboardEntry, ClipboardItem, Context, Div, EntityInputHandler, Image, Window};
+use gpui_kit::component::input::{InlineToken, InlineTokenSpan, RopeExt};
+use std::{rc::Rc, sync::Arc};
+
+const MAX_PROMPT_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+enum Slot {
+    Preparing,
+    Ready(ChatImage),
+    Failed,
+}
+
+#[derive(Default)]
+pub(super) struct Attachments {
+    // Retain removed resources until submission so native undo/redo can restore their tokens.
+    // Only the editor's live token spans participate in previews and delivery.
+    slots: Vec<Slot>,
+    visible: Vec<usize>,
+    generation: u64,
+}
+
+fn token(id: usize) -> InlineToken {
+    InlineToken::new(id.to_string(), format!("[Imagem #{id}]"))
+}
+
+fn id(span: &InlineTokenSpan) -> usize {
+    span.token().id().parse().expect("chat image token ID")
+}
+
+impl Attachments {
+    pub(super) fn sync(&mut self, spans: &[InlineTokenSpan]) -> bool {
+        let ids = spans.iter().map(id);
+        if ids.clone().eq(self.visible.iter().copied()) {
+            return false;
+        }
+        self.visible.clear();
+        self.visible.extend(ids);
+        true
+    }
+
+    fn image(&self, id: usize) -> Result<&ChatImage, &'static str> {
+        match &self.slots[id - 1] {
+            Slot::Ready(image) => Ok(image),
+            Slot::Preparing => Err("Preparando imagem…"),
+            Slot::Failed => Err("Imagem inválida. Apague a referência e cole novamente."),
+        }
+    }
+
+    pub(super) fn problem(&self, support: Option<bool>) -> Option<&'static str> {
+        if !self.visible.is_empty() && support == Some(false) {
+            return Some("O agente não aceita imagens. Remova os anexos.");
+        }
+        self.visible.iter().find_map(|&id| self.image(id).err())
+    }
+
+    pub(super) fn prompt(
+        &self,
+        text: &str,
+        spans: &[InlineTokenSpan],
+    ) -> Result<Prompt, &'static str> {
+        let mut parts = Vec::with_capacity(spans.len() * 2 + 1);
+        let mut start = 0;
+        let mut remaining = MAX_PROMPT_IMAGE_BYTES;
+        for span in spans {
+            let range = span.range();
+            let image = self.image(id(span))?;
+            remaining = remaining.checked_sub(image.bytes.len()).ok_or(
+                "As imagens da mensagem ultrapassam 5 MiB. Remova uma imagem e tente novamente.",
+            )?;
+            if start < range.start {
+                parts.push(PromptPart::Text(text[start..range.start].to_owned()));
+            }
+            parts.push(PromptPart::Image {
+                mime: image.mime,
+                bytes: image.bytes.clone(),
+            });
+            start = range.end;
+        }
+        if start < text.len() {
+            parts.push(PromptPart::Text(text[start..].to_owned()));
+        }
+        Ok(Prompt(parts))
+    }
+
+    fn previews(&self) -> impl Iterator<Item = (usize, &Arc<Image>)> {
+        self.visible
+            .iter()
+            .filter_map(|&id| Some((id, &self.image(id).ok()?.thumbnail)))
+    }
+
+    pub(super) fn take_previews(&mut self) -> Vec<(usize, Arc<Image>)> {
+        let previews = self
+            .previews()
+            .map(|(id, image)| (id, image.clone()))
+            .collect();
+        self.generation += 1;
+        self.visible.clear();
+        self.slots.clear();
+        previews
+    }
+}
+
+impl ChatView {
+    pub(super) fn paste_clipboard(
+        &mut self,
+        item: &ClipboardItem,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let mut images = item
+            .entries
+            .iter()
+            .filter_map(|entry| match entry {
+                ClipboardEntry::Image(image) => Some(image),
+                _ => None,
+            })
+            .peekable();
+        if images.peek().is_none() {
+            return false; // Let the editor paste ordinary text at the selection.
+        }
+        let refusal = match self.image_support {
+            None => Some("Aguarde a conexão com o agente antes de colar imagens."),
+            Some(false) => Some("Este agente não aceita imagens."),
+            Some(true) => None,
+        };
+        if let Some(reason) = refusal {
+            self.timeline
+                .text(Kind::Error, String::new(), reason, false);
+            cx.notify();
+            return true;
+        }
+
+        // Reserve each ordinal and edit the selection now, not after background decoding.
+        let generation = self.attachments.generation;
+        for image in images {
+            let id = self.attachments.slots.len() + 1;
+            if let Err(err) = self
+                .composer
+                .update(cx, |s, cx| s.replace_with_token(token(id), w, cx))
+            {
+                self.timeline.text(
+                    Kind::Error,
+                    String::new(),
+                    &format!("Não foi possível inserir a imagem: {err}"),
+                    false,
+                );
+                break;
+            }
+            self.attachments.slots.push(Slot::Preparing);
+            // The toolkit lends the clipboard payload to the hook. Copy it once to move it off-thread.
+            let image = image.clone();
+            let task = cx
+                .background_executor()
+                .spawn(async move { ChatImage::prepare(image) });
+            cx.spawn_in(w, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update_in(cx, |v, w, cx| {
+                    if v.attachments.generation != generation {
+                        return; // A deleted in-flight attachment belonged to an already sent draft.
+                    }
+                    let slot = match result {
+                        Ok(image) => Slot::Ready(image),
+                        Err(err) => {
+                            if v.delete_image_token(id, w, cx) {
+                                v.timeline.text(
+                                    Kind::Error,
+                                    String::new(),
+                                    &format!("Não foi possível preparar a imagem #{id}: {err}"),
+                                    false,
+                                );
+                            }
+                            Slot::Failed
+                        }
+                    };
+                    v.attachments.slots[id - 1] = slot;
+                    cx.notify();
+                });
+            })
+            .detach();
+        }
+        self.attachments.sync(self.composer.read(cx).tokens());
+        cx.notify();
+        true
+    }
+
+    pub(super) fn attachment_strip(&self, cx: &Context<Self>) -> Option<Div> {
+        let mut previews = self.attachments.previews().peekable();
+        previews.peek()?;
+        let view = cx.weak_entity();
+        Some(chat_image::strip(
+            previews,
+            Some(Rc::new(move |id, w, cx: &mut App| {
+                let _ = view.update(cx, |v, cx| {
+                    v.delete_image_token(id, w, cx);
+                    v.focus(w, cx);
+                });
+            })),
+        ))
+    }
+
+    fn delete_image_token(
+        &mut self,
+        target: usize,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        self.composer.update(cx, |s, cx| {
+            let Some(span) = s.tokens().iter().find(|span| id(span) == target) else {
+                return false;
+            };
+            let range = span.range();
+            let selection = s.selected_range();
+            let reversed = s.is_selection_reversed();
+            let after = |pos: usize| pos - pos.saturating_sub(range.start).min(range.len());
+            let utf16 = s.text().offset_to_offset_utf16(range.start)
+                ..s.text().offset_to_offset_utf16(range.end);
+            s.replace_text_in_range(Some(utf16), "", w, cx);
+            s.set_selected_range_with_direction(
+                after(selection.start)..after(selection.end),
+                reversed,
+                cx,
+            );
+            true
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use gpui::ImageFormat;
+    use gpui_kit::component::input::InputContent;
+
+    fn ready(bytes: Arc<[u8]>) -> Slot {
+        Slot::Ready(ChatImage {
+            thumbnail: Arc::new(Image::from_bytes(ImageFormat::Png, Vec::new())),
+            mime: "image/png",
+            bytes,
+        })
+    }
+
+    #[test]
+    fn editor_order_drives_delivery_and_literal_marker_text_is_not_an_image() {
+        let first: Arc<[u8]> = Arc::from([1]);
+        let second: Arc<[u8]> = Arc::from([2]);
+        let mut draft = Attachments {
+            slots: vec![ready(first.clone()), ready(second.clone())],
+            ..Default::default()
+        };
+        let text = "📎 [Imagem #1]: [Imagem #2] e [Imagem #1]!";
+        let one = token(1);
+        let two = token(2);
+        let a = text.rfind(one.text().as_ref()).unwrap();
+        let b = text.find(two.text().as_ref()).unwrap();
+        let content = InputContent::new(text)
+            .with_token(a..a + one.text().len(), one)
+            .unwrap()
+            .with_token(b..b + two.text().len(), two)
+            .unwrap();
+
+        draft.sync(content.tokens());
+        let Prompt(parts) = draft.prompt(text, content.tokens()).unwrap();
+        assert!(matches!(parts.as_slice(),
+            [PromptPart::Text(before), PromptPart::Image { bytes: b, .. }, PromptPart::Text(between),
+             PromptPart::Image { bytes: a, .. }, PromptPart::Text(after)]
+                if before == "📎 [Imagem #1]: " && Arc::ptr_eq(b, &second) && between == " e "
+                    && Arc::ptr_eq(a, &first) && after == "!"
+        ));
+        assert!(draft.take_previews().iter().map(|(id, _)| *id).eq([2, 1]));
+    }
+
+    #[test]
+    fn removing_a_pending_reference_unblocks_the_remaining_image_only_prompt() {
+        let image: Arc<[u8]> = Arc::from([7]);
+        let mut draft = Attachments {
+            slots: vec![Slot::Preparing, ready(image.clone())],
+            ..Default::default()
+        };
+        let a = token(1);
+        let b = token(2);
+        let len = a.text().len();
+        let both = InputContent::new(format!("{}{}", a.text(), b.text()))
+            .with_token(0..len, a)
+            .unwrap()
+            .with_token(len..len + b.text().len(), b.clone())
+            .unwrap();
+        draft.sync(both.tokens());
+        assert!(draft.prompt(both.text(), both.tokens()).is_err());
+
+        let remaining = InputContent::new(b.text().clone())
+            .with_token(0..b.text().len(), b)
+            .unwrap();
+        draft.sync(remaining.tokens());
+        assert_eq!(draft.problem(Some(true)), None);
+        let Prompt(parts) = draft.prompt(remaining.text(), remaining.tokens()).unwrap();
+        assert!(
+            matches!(parts.as_slice(), [PromptPart::Image { bytes, .. }] if Arc::ptr_eq(bytes, &image))
+        );
+        assert!(draft.take_previews().iter().map(|(id, _)| *id).eq([2]));
+    }
+
+    #[test]
+    fn payload_limit_counts_each_occurrence_not_unique_images() {
+        let draft = Attachments {
+            slots: vec![ready(vec![0; MAX_PROMPT_IMAGE_BYTES / 2].into())],
+            ..Default::default()
+        };
+        let t = token(1);
+        let n = t.text().len();
+        let text = t.text().repeat(3);
+        let mut content = InputContent::new(text);
+        for i in 0..3 {
+            content = content.with_token(i * n..(i + 1) * n, t.clone()).unwrap();
+        }
+        assert!(
+            draft
+                .prompt(&content.text()[..2 * n], &content.tokens()[..2])
+                .is_ok()
+        );
+        assert!(draft.prompt(content.text(), content.tokens()).is_err());
+    }
+}

@@ -3,6 +3,7 @@ import { spawn } from 'node:child_process';
 import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
 import { setTimeout as delay } from 'node:timers/promises';
 
 async function until(check, label) {
@@ -11,8 +12,24 @@ async function until(check, label) {
   throw Error(`Not observed: ${label}`);
 }
 
+async function pasteFixture(win, color, visible) {
+  const helper = spawn('powershell.exe',['-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',resolve('tests/fixtures/chat-clipboard.ps1')],{windowsHide:true,stdio:['pipe','pipe','pipe']});
+  let error = '';
+  helper.stderr.on('data',chunk=>{ error += chunk; });
+  const closed = new Promise((ok,fail)=>{ helper.once('close',ok); helper.once('error',fail); });
+  const lines = createInterface({input:helper.stdout})[Symbol.asyncIterator]();
+  try {
+    assert.equal((await lines.next()).value,'ready',error || 'clipboard fixture did not start');
+    helper.stdin.write(`${color}\n`); assert.equal((await lines.next()).value,'image',error);
+    await win.press('ctrl+v'); await visible();
+  } finally {
+    helper.stdin.end('quit\n');
+    assert.equal(await closed,0,error);
+  }
+}
+
 // Replay a real ACP handshake offline, including a burst, a declined permission and cancellation.
-export async function verifyChat(computer, executable, inspect) {
+export async function verifyChat(computer, executable, inspect, {images=false}={}) {
   const root = await mkdtemp(join(tmpdir(), 'Phoenix chat '));
   const profile = join(root, 'profile'), project = join(root, 'workspace');
   const settings = join(profile, 'Phoenix IDE', 'projects.json');
@@ -83,6 +100,32 @@ export async function verifyChat(computer, executable, inspect) {
     await until(async () => (await frames()).some(f => f.method==='session/cancel'),'cancel reached provider');
     await until(async () => !(await liveClock()) && !(await find('Interromper')), 'cancellation freezes the second clock');
     await get(receipt);
+    if (images) {
+      const field = await get('Mensagem ao agente');
+      await field.click(); await win.type(' depois'); await win.press('home');
+      await pasteFixture(win,'amber',()=>get('Remover imagem #1'));
+      await win.type(' entre '); await pasteFixture(win,'blue',()=>get('Remover imagem #2'));
+      await click('Remover imagem #2');
+      await field.click(); await win.press('end');
+      await pasteFixture(win,'blue',()=>get('Remover imagem #3'));
+      if (inspect) await inspect(win,'images');
+      await click('Enviar');
+      const sent = await until(async ()=>(await frames()).filter(f=>f.method==='session/prompt')[2], 'image prompt');
+      const parts = sent.params.prompt.filter(p=>p.type!=='text'||p.text.trim());
+      assert.deepEqual(parts.map(p=>p.type), ['image','text','image']);
+      assert.match(parts[1].text,/entre\s+depois/);
+      assert.deepEqual([parts[0],parts[2]].map(p=>[p.mimeType,Buffer.from(p.data,'base64').readUInt32BE(16)]),[['image/png',96],['image/png',64]]);
+      assert.equal(await find('Remover imagem #3'),undefined,'sent previews no longer editable');
+      await click('Interromper');
+      await until(async()=>!(await find('Interromper')),'mixed image turn cancelled');
+      await (await get('Mensagem ao agente')).click();
+      await win.type('x'); await win.press('backspace');
+      await pasteFixture(win,'amber',()=>get('Remover imagem #1'));
+      await click('Enviar');
+      const only = await until(async ()=>(await frames()).filter(f=>f.method==='session/prompt')[3], 'image-only prompt');
+      assert.deepEqual(only.params.prompt.map(p=>p.type),['image']);
+      await click('Interromper');
+    }
     await click('Preferências'); await click('Terminal');
     await click('Nova sessão'); await click('Abrir Codex'); await get('Sessão 3: Codex'); await get('Chat 2: Oh My Pi');
     return {deltas:1000,burstToActionableMs:burstMs,permission:'declined',cancelled:true};

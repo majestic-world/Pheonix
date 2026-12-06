@@ -1,4 +1,5 @@
 //! A native, per-tab conversation. Only a chat tab owns a receiver, editor and virtual list.
+mod attachments;
 mod controls;
 mod timeline;
 mod transcript;
@@ -10,6 +11,7 @@ use crate::{
         ACCENT, FAINT, GIT_ADDED, GIT_MODIFIED, LINE, MUTED, PANEL, RAISED, SELECTED, TEXT, UI_FONT,
     },
 };
+use attachments::Attachments;
 use controls::{ModelPicker, Options};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -40,6 +42,8 @@ pub struct ChatView {
     _pump: Task<()>,
     timeline: Timeline,
     composer: Entity<TextareaState>,
+    attachments: Attachments,
+    image_support: Option<bool>,
     has_draft: bool,
     ready: bool,
     live: bool,
@@ -75,8 +79,10 @@ impl ChatView {
             |v, field, event: &InputEvent, w, cx| match event {
                 InputEvent::PressEnter { shift: false, .. } => v.send(w, cx),
                 InputEvent::Change => {
-                    let filled = field.read(cx).text().len() != 0;
-                    if filled != v.has_draft {
+                    let editor = field.read(cx);
+                    let filled = editor.text().len() != 0;
+                    let images_changed = v.attachments.sync(editor.tokens());
+                    if images_changed || filled != v.has_draft {
                         v.has_draft = filled;
                         cx.notify();
                     }
@@ -119,6 +125,8 @@ impl ChatView {
             _pump: pump,
             timeline: Timeline::new(),
             composer,
+            attachments: Attachments::default(),
+            image_support: None,
             has_draft: false,
             ready: false,
             live: true,
@@ -195,6 +203,7 @@ impl ChatView {
                     }
                     self.timeline.text(kind, key, &text, append);
                 }
+                Event::ImageSupport(supported) => self.image_support = Some(supported),
                 Event::Ready => self.ready = true,
                 Event::Busy(busy) => {
                     if busy && !self.busy {
@@ -272,8 +281,26 @@ impl ChatView {
         if !self.ready || !self.live || self.busy || !self.questions.is_empty() {
             return;
         }
-        let text = self.composer.read(cx).value();
-        if text.trim().is_empty() || !self.dispatch(Action::Send(text.to_string()), cx) {
+        let editor = self.composer.read(cx);
+        let text = editor.value();
+        let spans = editor.tokens();
+        if text.trim().is_empty() || (!spans.is_empty() && self.image_support != Some(true)) {
+            return;
+        }
+        self.attachments.sync(spans);
+        if self.attachments.problem(self.image_support).is_some() {
+            return;
+        }
+        let prompt = match self.attachments.prompt(&text, spans) {
+            Ok(prompt) => prompt,
+            Err(reason) => {
+                self.timeline
+                    .text(Kind::Error, String::new(), reason, false);
+                cx.notify();
+                return;
+            }
+        };
+        if !self.dispatch(Action::Send(prompt), cx) {
             return;
         }
         self.busy = true;
@@ -281,6 +308,7 @@ impl ChatView {
         self.editing = None;
         self.timeline.new_turn();
         self.timeline.text(Kind::User, String::new(), &text, false);
+        self.timeline.user_images(self.attachments.take_previews());
         self.start_work(cx);
         self.composer.update(cx, |s, cx| s.set_value("", w, cx));
         self.has_draft = false;
@@ -324,7 +352,7 @@ impl ChatView {
         }
     }
 
-    fn status(&self) -> (&'static str, u32) {
+    fn status(&self, attachment_problem: Option<&'static str>) -> (&'static str, u32) {
         if !self.live {
             ("Encerrado", FAINT)
         } else if !self.questions.is_empty() {
@@ -333,6 +361,8 @@ impl ChatView {
             ("Interrompendo…", GIT_MODIFIED)
         } else if self.busy {
             ("Trabalhando…", ACCENT)
+        } else if let Some(problem) = attachment_problem {
+            (problem, GIT_MODIFIED)
         } else if self.ready {
             ("Pronto", GIT_ADDED)
         } else {
@@ -343,7 +373,8 @@ impl ChatView {
 
 impl Render for ChatView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let (status, tone) = self.status();
+        let attachment_problem = self.attachments.problem(self.image_support);
+        let (status, tone) = self.status(attachment_problem);
         let scale = w.scale_factor();
         let body = if self.timeline.is_empty() {
             div()
@@ -392,6 +423,7 @@ impl Render for ChatView {
                 && self.ready
                 && self.live
                 && !self.busy
+                && attachment_problem.is_none()
                 && self.questions.is_empty());
         let label = if self.busy { "Interromper" } else { "Enviar" };
         let command = Button::new("chat-submit")
@@ -434,6 +466,7 @@ impl Render for ChatView {
                     if stop { v.cancel(cx) } else { v.send(w, cx) }
                 },
             ));
+        let paste_view = cx.weak_entity();
         let footer = div()
             .w_full()
             .max_w(px(830.))
@@ -453,8 +486,14 @@ impl Render for ChatView {
             .flex_col()
             .gap(px(4.))
             .when(self.options_open, |d| d.child(self.settings(cx)))
+            .when_some(self.attachment_strip(cx), |d, strip| d.child(strip))
             .child(
                 Textarea::new(&self.composer)
+                    .on_paste(move |item, w, cx| {
+                        paste_view
+                            .update(cx, |v, cx| v.paste_clipboard(item, w, cx))
+                            .unwrap_or(false)
+                    })
                     .appearance(false)
                     .bordered(false)
                     .aria_label("Mensagem ao agente")

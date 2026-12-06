@@ -100,6 +100,7 @@ impl Driver {
                 self.ready = true;
                 self.readback = true;
                 self.request(Request::Settings, json!({"subtype":"get_settings"}), io);
+                io.emit(Event::ImageSupport(true));
                 io.emit(Event::Ready);
             }
             Request::Settings => {
@@ -155,7 +156,7 @@ impl Protocol for Driver {
                 self.busy = true;
                 self.output.reset();
                 let mut frame = json!({"type":"user", "session_id":"default", "parent_tool_use_id":null, "message":{"role":"user"}});
-                frame["message"]["content"] = Value::String(prompt);
+                frame["message"]["content"] = prompt.into_content(Agent::Claude);
                 io.send(frame);
                 io.emit(Event::Busy(true));
             }

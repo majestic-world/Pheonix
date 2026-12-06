@@ -24,7 +24,7 @@ for await (const line of createInterface({input:process.stdin})) {
   const { method, id, params } = frame;
   const reply = result => emit({id, result});
   switch (method) {
-    case 'initialize': reply({ protocolVersion:1, agentCapabilities:{}, authMethods:[] }); break;
+    case 'initialize': reply({ protocolVersion:1, agentCapabilities:{promptCapabilities:{image:true}}, authMethods:[] }); break;
     case 'session/new': reply({sessionId, configOptions:options}); break;
     case 'session/set_config_option': {
       const config = options.find(o => o.id === params.configId);

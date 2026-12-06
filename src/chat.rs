@@ -3,7 +3,10 @@ mod acp;
 mod claude;
 mod codex;
 mod process;
+mod prompt;
 mod usage;
+
+pub(crate) use prompt::{Prompt, PromptPart};
 
 use anyhow::{Context, Result, anyhow, ensure};
 use async_channel::{Receiver, Sender};
@@ -46,7 +49,7 @@ impl Agent {
 
 #[derive(Clone, Debug)]
 pub(crate) enum Action {
-    Send(String),
+    Send(Prompt),
     Cancel,
     Set { key: String, value: String },
     Reply { id: String, choice: String },
@@ -76,6 +79,7 @@ pub(crate) struct Setting {
 }
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
+    ImageSupport(bool),
     Ready,
     Busy(bool),
     Text {
@@ -138,7 +142,15 @@ impl Wire {
             self.failure = Some(format!("Falha ao enviar ao agente: {error}"));
         }
     }
-    fn emit(&mut self, event: Event) {
+    fn emit(&mut self, mut event: Event) {
+        // A peer may echo a rejected request (including its inline media) in diagnostics.
+        if let Event::Closed(message) | Event::Text { kind: Kind::Error, text: message, .. } = &mut event {
+            if message.len() > 4096 {
+                message.truncate(message.floor_char_boundary(4096));
+                message.push('…');
+                message.shrink_to_fit();
+            }
+        }
         self.ready |= matches!(event, Event::Ready);
         self.closed |= matches!(event, Event::Closed(_));
         if self.events.send_blocking(event).is_err() {
@@ -188,7 +200,7 @@ fn read_pipe(pipe: impl Read, stdout: bool, tx: SyncSender<Input>) {
                     String::from_utf8_lossy(&line[..line.len().min(4096)])
                 )),
             },
-            Ok(_) => Input::Diagnostic(String::from_utf8_lossy(&line).into_owned()),
+            Ok(_) => Input::Diagnostic(String::from_utf8_lossy(&line[..line.len().min(4096)]).into_owned()),
             Err(error) => Input::End(Some(error.to_string())),
         };
         let done = matches!(input, Input::End(_));

@@ -92,7 +92,9 @@ impl Driver {
     fn rpc(&mut self, method: &'static str, params: Value, io: &mut Wire) {
         self.seq += 1;
         self.pending.insert(self.seq, method);
-        io.send(json!({"method":method,"params":params,"id":self.seq}));
+        let mut frame = json!({"method":method,"id":self.seq});
+        frame["params"] = params;
+        io.send(frame);
     }
     fn settings(&self) -> Vec<Setting> {
         let selected = self.models.iter().find(|m| s(m, "model") == self.model);
@@ -245,7 +247,8 @@ impl super::Protocol for Driver {
             Action::Send(input)
                 if !self.thread.is_empty() && !self.starting && self.turn.is_none() =>
             {
-                let mut p = json!({"threadId":self.thread,"input":[{"type":"text","text":input,"text_elements":[]}],"approvalsReviewer":"user"});
+                let mut p = json!({"threadId":self.thread,"approvalsReviewer":"user"});
+                p["input"] = input.into_content(Agent::Codex);
                 if !self.model.is_empty() {
                     p["model"] = json!(self.model);
                 }
@@ -403,6 +406,7 @@ impl super::Protocol for Driver {
                 self.rpc("model/list", params, io);
                 self.rpc("collaborationMode/list", json!({}), io);
                 io.emit(Event::Options(self.settings()));
+                io.emit(Event::ImageSupport(true));
                 io.emit(Event::Ready);
             }
             "model/list" => {

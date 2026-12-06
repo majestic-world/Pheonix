@@ -2,6 +2,7 @@
 mod art;
 mod changes;
 mod chat;
+mod chat_image;
 mod chat_view;
 mod document;
 mod chrome;

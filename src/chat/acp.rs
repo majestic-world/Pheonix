@@ -39,6 +39,7 @@ pub(super) struct Driver {
     next: u64,
     pending: HashMap<u64, Request>,
     session: Option<String>,
+    image_support: bool,
     // Some agents send bootstrap notifications before replying to session/new.
     opening_updates: Vec<Value>,
     controls: Vec<Control>,
@@ -61,6 +62,7 @@ impl Driver {
             next: 0,
             pending: HashMap::new(),
             session: None,
+            image_support: false,
             opening_updates: Vec::new(),
             controls: Vec::new(),
             changing: false,
@@ -83,7 +85,9 @@ impl Driver {
     fn request(&mut self, method: &str, params: Value, req: Request, io: &mut Wire) -> u64 {
         let id = self.serial();
         self.pending.insert(id, req);
-        io.send(json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params}));
+        let mut frame = json!({"jsonrpc":"2.0", "id":id, "method":method});
+        frame["params"] = params;
+        io.send(frame);
         id
     }
 
@@ -295,6 +299,7 @@ impl Driver {
                     );
                     return;
                 }
+                self.image_support = result["agentCapabilities"]["promptCapabilities"]["image"].as_bool() == Some(true);
                 let Some(cwd) = self.cwd.to_str() else {
                     self.closed(
                         "O caminho da pasta não pode ser representado no protocolo ACP.".into(),
@@ -320,6 +325,7 @@ impl Driver {
                 for update in std::mem::take(&mut self.opening_updates) {
                     self.session_update(update, io);
                 }
+                io.emit(Event::ImageSupport(self.image_support));
                 io.emit(Event::Ready);
             }
             Request::Prompt => {
@@ -547,12 +553,18 @@ impl Protocol for Driver {
             return;
         };
         match a {
-            Action::Send(text) => {
+            Action::Send(prompt) => {
                 if self.active {
                     self.note(Kind::Error, "Já existe uma resposta em andamento.", io);
                     return;
                 }
-                let params = json!({"sessionId":session, "prompt":[{"type":"text", "text":text}]});
+                if !self.image_support && prompt.has_images() {
+                    self.note(Kind::Error, "O agente ACP não aceita imagens.", io);
+                    io.emit(Event::Busy(false));
+                    return;
+                }
+                let mut params = json!({"sessionId":session});
+                params["prompt"] = prompt.into_content(self.agent);
                 self.turn = self.request("session/prompt", params, Request::Prompt, io);
                 self.active = true;
                 io.emit(Event::Busy(true));

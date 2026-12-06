@@ -1,4 +1,5 @@
 use super::*;
+use crate::chat::prompt::mixed_fixture;
 
 fn driver() -> (Driver, Wire, async_channel::Receiver<Event>) {
     let (io, events) = Wire::test();
@@ -7,6 +8,18 @@ fn driver() -> (Driver, Wire, async_channel::Receiver<Event>) {
 
 fn success(id: &Value, data: Value) -> Value {
     json!({"type":"control_response","response":{"request_id":id,"subtype":"success","response":data}})
+}
+
+#[test]
+fn inline_image_reaches_user_message_in_order() {
+    let (mut d, mut io, _events) = driver();
+    d.ready = true;
+    d.action(Action::Send(mixed_fixture()), &mut io);
+    assert_eq!(io.test_frames()[0]["message"]["content"], json!([
+        {"type":"text","text":"before"},
+        {"type":"image","source":{"type":"base64","media_type":"image/png","data":"+/8="}},
+        {"type":"text","text":"after"}
+    ]));
 }
 
 #[test]
