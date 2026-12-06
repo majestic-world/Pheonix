@@ -203,7 +203,7 @@ impl Review {
             scheduled: false,
             last_finish: None,
             last_duration: Duration::ZERO,
-            collapsed: HashSet::new(),
+            collapsed: HashSet::from([Section::History]),
             open_commit: None,
             commit_files: HashMap::new(),
         }
