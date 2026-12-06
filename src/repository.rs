@@ -239,16 +239,45 @@ fn untracked_stat(root: &Path, path: &str) -> Option<Stat> {
     })
 }
 
-/// The first of the usual default branches that exists, other than the current branch.
+/// The branch this one is measured against: origin's default branch, else main/master,
+/// resolved with a single `for-each-ref`.
 fn find_base(root: &Path, branch: &str) -> Option<String> {
-    let remote_head = text(root, &["symbolic-ref", "--quiet", "--short", "refs/remotes/origin/HEAD"]).ok();
+    const CANDIDATES: [&str; 5] = [
+        "refs/remotes/origin/HEAD",
+        "refs/remotes/origin/main",
+        "refs/remotes/origin/master",
+        "refs/heads/main",
+        "refs/heads/master",
+    ];
+    let listing = run(
+        root,
+        &[&["for-each-ref", "--format=%(refname)%00%(symref)"][..], &CANDIDATES].concat(),
+    )
+    .ok()?;
+    let listing = String::from_utf8(listing).ok()?;
+    let refs: HashMap<&str, &str> = listing
+        .lines()
+        .filter_map(|line| line.split_once('\0'))
+        .collect();
+    let short = |name: &str| {
+        name.strip_prefix("refs/remotes/")
+            .or_else(|| name.strip_prefix("refs/heads/"))
+            .unwrap_or(name)
+            .to_owned()
+    };
+    let remote_head = refs
+        .get(CANDIDATES[0])
+        .filter(|target| !target.is_empty())
+        .map(|target| short(target));
     remote_head
         .into_iter()
-        .chain(["origin/main", "origin/master", "main", "master"].map(String::from))
-        .filter(|name| name != branch)
-        .find(|name| {
-            run(root, &["rev-parse", "--verify", "--quiet", &format!("{name}^{{commit}}")]).is_ok()
-        })
+        .chain(
+            CANDIDATES[1..]
+                .iter()
+                .filter(|name| refs.contains_key(*name))
+                .map(|name| short(name)),
+        )
+        .find(|name| name != branch)
 }
 
 /// Changes committed on this branch since it forked from `base`.
@@ -282,70 +311,92 @@ impl Snapshot {
     /// Read the repository holding `folder`. Branch changes are reused from `previous`
     /// while HEAD and the base have not moved.
     pub fn load(folder: &Path, previous: Option<&Snapshot>) -> Result<Self> {
-        let root = PathBuf::from(text(folder, &["rev-parse", "--show-toplevel"])?);
+        let root = match previous {
+            Some(p) => p.root.clone(),
+            None => PathBuf::from(text(folder, &["rev-parse", "--show-toplevel"])?),
+        };
         let raw = run(
             &root,
             &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
         )?;
         let (info, mut files) = status_changes(&raw)?;
         let tracked = |side: Side| files.iter().any(|c| c.side == side && c.code != '?');
-        let staged_stats = if tracked(Side::Index) {
-            numstat(&run(&root, &["diff", "--cached", "--numstat", "-z"])?)?
-        } else {
-            HashMap::new()
-        };
-        let working_stats = if tracked(Side::Worktree) {
-            numstat(&run(&root, &["diff", "--numstat", "-z"])?)?
-        } else {
-            HashMap::new()
-        };
+        let (has_staged, has_working) = (tracked(Side::Index), tracked(Side::Worktree));
+        let staged = files.iter().any(Change::staged);
+        let head = info.oid.clone();
+        // Each Git process costs tens of milliseconds to start on Windows, so the reads
+        // that only depend on the status run side by side.
+        let (staged_stats, working_stats, index, branch, based, remote, untracked) =
+            std::thread::scope(|s| {
+                let root = &root;
+                let staged_stats = s.spawn(move || match has_staged {
+                    true => numstat(&run(root, &["diff", "--cached", "--numstat", "-z"])?),
+                    false => Ok(HashMap::new()),
+                });
+                let working_stats = s.spawn(move || match has_working {
+                    true => numstat(&run(root, &["diff", "--numstat", "-z"])?),
+                    false => Ok(HashMap::new()),
+                });
+                let index = s.spawn(move || staged.then(|| index_signature(root)).transpose());
+                let branch = s.spawn(|| match &info.head {
+                    Some(name) => Ok(name.clone()),
+                    None => text(root, &["rev-parse", "--short", "HEAD"]),
+                });
+                let based = s.spawn(|| -> Result<_> {
+                    let current = info.head.as_deref().unwrap_or("");
+                    let (Some(_), Some(name)) = (&head, find_base(root, current)) else {
+                        return Ok((None, Vec::new()));
+                    };
+                    let Ok(fork) = text(root, &["merge-base", "HEAD", &name]) else {
+                        return Ok((None, Vec::new()));
+                    };
+                    let reuse = previous.filter(|p| {
+                        p.head == head && p.base.as_ref().is_some_and(|b| b.fork == fork)
+                    });
+                    let committed = match reuse {
+                        Some(p) => p.committed.clone(),
+                        None => committed_changes(root, &fork)?,
+                    };
+                    Ok((Some(Base { name, fork }), committed))
+                });
+                let remote = s.spawn(|| -> Result<_> {
+                    if info.upstream.is_some() || info.head.is_none() {
+                        return Ok(None);
+                    }
+                    let remotes = text(root, &["remote"])?;
+                    let names: Vec<&str> = remotes.lines().collect();
+                    Ok(names
+                        .iter()
+                        .find(|&&r| r == "origin")
+                        .or(names.first())
+                        .map(|r| r.to_string()))
+                });
+                let untracked: HashMap<String, Option<Stat>> = files
+                    .iter()
+                    .filter(|c| c.code == '?')
+                    .map(|c| (c.path.clone(), untracked_stat(root, &c.path)))
+                    .collect();
+                (
+                    staged_stats.join().expect("git reader panicked"),
+                    working_stats.join().expect("git reader panicked"),
+                    index.join().expect("git reader panicked"),
+                    branch.join().expect("git reader panicked"),
+                    based.join().expect("git reader panicked"),
+                    remote.join().expect("git reader panicked"),
+                    untracked,
+                )
+            });
+        let (staged_stats, working_stats, branch) = (staged_stats?, working_stats?, branch?);
+        let (base, committed) = based?;
+        let (remote, index) = (remote?, index?);
+        let mut untracked = untracked;
         for change in &mut files {
             change.stat = match (&change.side, change.code) {
-                (Side::Worktree, '?') => untracked_stat(&root, &change.path),
+                (Side::Worktree, '?') => untracked.remove(&change.path).flatten(),
                 (Side::Index, _) => staged_stats.get(&change.path).copied(),
                 _ => working_stats.get(&change.path).copied(),
             };
         }
-        let head = info.oid.clone();
-        let branch = match &info.head {
-            Some(name) => name.clone(),
-            None => text(&root, &["rev-parse", "--short", "HEAD"])?,
-        };
-        let (base, committed) = match (&head, find_base(&root, &branch)) {
-            (Some(_), Some(name)) => {
-                let fork = text(&root, &["merge-base", "HEAD", &name]).ok();
-                match fork {
-                    Some(fork) => {
-                        let reuse = previous.filter(|p| {
-                            p.head == head && p.base.as_ref().is_some_and(|b| b.fork == fork)
-                        });
-                        let committed = match reuse {
-                            Some(p) => p.committed.clone(),
-                            None => committed_changes(&root, &fork)?,
-                        };
-                        (Some(Base { name, fork }), committed)
-                    }
-                    None => (None, Vec::new()),
-                }
-            }
-            _ => (None, Vec::new()),
-        };
-        let remote = if info.upstream.is_none() && info.head.is_some() {
-            let remotes = text(&root, &["remote"])?;
-            let names: Vec<&str> = remotes.lines().collect();
-            names
-                .iter()
-                .find(|&&r| r == "origin")
-                .or(names.first())
-                .map(|r| r.to_string())
-        } else {
-            None
-        };
-        let index = if files.iter().any(Change::staged) {
-            Some(index_signature(&root)?)
-        } else {
-            None
-        };
         Ok(Self {
             root,
             branch,
@@ -360,13 +411,58 @@ impl Snapshot {
             head,
         })
     }
+    /// What the user saw: the prepared changes (empty when nothing is staged) and HEAD.
     pub fn commit_guard(&self) -> Result<(Vec<u8>, Option<String>)> {
-        Ok((
-            self.index
-                .clone()
-                .context("No committable index; stage changes or resolve conflicts")?,
-            self.head.clone(),
-        ))
+        ensure!(
+            !self.files.iter().any(|c| c.code == 'U'),
+            "Resolva os conflitos antes de commitar."
+        );
+        Ok((self.index.clone().unwrap_or_default(), self.head.clone()))
+    }
+    /// The status expected once `moved` changes switch sides, shown until Git confirms it.
+    /// A change joining a path already listed on that side merges into the listed one.
+    pub fn predict(&self, moved: impl Fn(&Change) -> bool) -> Snapshot {
+        let (mut index, mut worktree): (Vec<Change>, Vec<Change>) = (Vec::new(), Vec::new());
+        let mut arriving = Vec::new();
+        for change in &self.files {
+            if !moved(change) {
+                match change.side {
+                    Side::Index => index.push(change.clone()),
+                    _ => worktree.push(change.clone()),
+                }
+                continue;
+            }
+            let mut change = change.clone();
+            (change.side, change.code) = match (change.side, change.code) {
+                (Side::Worktree, '?') => (Side::Index, 'A'),
+                (Side::Worktree, code) => (Side::Index, code),
+                (_, 'A') => (Side::Worktree, '?'),
+                (_, code) => (Side::Worktree, code),
+            };
+            arriving.push(change);
+        }
+        for change in arriving {
+            let side = if change.side == Side::Index { &mut index } else { &mut worktree };
+            if !side.iter().any(|c| c.path == change.path) {
+                side.push(change);
+            }
+        }
+        index.sort_by(|a, b| a.path.cmp(&b.path));
+        worktree.sort_by(|a, b| (a.code == '?', &a.path).cmp(&(b.code == '?', &b.path)));
+        index.append(&mut worktree);
+        Snapshot {
+            root: self.root.clone(),
+            branch: self.branch.clone(),
+            upstream: self.upstream.clone(),
+            ahead: self.ahead,
+            behind: self.behind,
+            remote: self.remote.clone(),
+            files: index,
+            base: self.base.clone(),
+            committed: self.committed.clone(),
+            index: self.index.clone(),
+            head: self.head.clone(),
+        }
     }
     /// Lines added and removed across the uncommitted changes.
     pub fn totals(&self) -> Stat {
@@ -536,13 +632,18 @@ pub fn push(dir: &Path, branch: &str, publish_to: Option<&str>) -> Result<()> {
     };
     Ok(())
 }
-pub fn commit_index(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str) -> Result<()> {
-    ensure!(!message.trim().is_empty(), "Enter a commit message");
+/// Commit the prepared changes, or every change when nothing is prepared, provided the
+/// index and HEAD still match what the user reviewed.
+pub fn commit(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str) -> Result<()> {
+    ensure!(!message.trim().is_empty(), "Escreva uma mensagem para criar o commit.");
     ensure!(
         index_signature(dir)? == guard.0
             && text(dir, &["rev-parse", "--verify", "HEAD"]).ok() == guard.1,
-        "Index or HEAD changed. Refresh and review before committing."
+        "O índice ou o HEAD mudou. Revise as alterações antes de commitar."
     );
+    if guard.0.is_empty() {
+        run(dir, &["add", "-A"])?;
+    }
     run(dir, &["commit", "-m", message])?;
     Ok(())
 }
@@ -643,6 +744,70 @@ mod tests {
         // Unchanged HEAD and base reuse the branch comparison.
         let again = Snapshot::load(root, Some(&snapshot))?;
         assert_eq!(again.committed, snapshot.committed);
+        Ok(())
+    }
+
+    #[test]
+    fn commit_takes_only_staged_changes_or_everything_when_none_are_staged() -> Result<()> {
+        let repo = tempdir()?;
+        let root = repo.path();
+        let git = |args: &[&str]| run(root, args).map(drop);
+        git(&["init", "-b", "main"])?;
+        git(&["config", "user.name", "Phoenix"])?;
+        git(&["config", "user.email", "phoenix@example.invalid"])?;
+        git(&["config", "commit.gpgsign", "false"])?;
+        fs::write(root.join("a.txt"), "a\n")?;
+        fs::write(root.join("b.txt"), "b\n")?;
+
+        // Nothing staged: both new files are committed, as VS Code's smart commit does.
+        let snapshot = Snapshot::load(root, None)?;
+        commit(root, snapshot.commit_guard()?, "tudo")?;
+        assert!(Snapshot::load(root, None)?.files.is_empty());
+        assert_eq!(text(root, &["show", "--name-only", "--format=", "HEAD"])?, "a.txt\nb.txt");
+
+        // Something staged: only it is committed; the other edit stays pending.
+        fs::write(root.join("a.txt"), "A\n")?;
+        fs::write(root.join("b.txt"), "B\n")?;
+        git(&["add", "a.txt"])?;
+        let snapshot = Snapshot::load(root, None)?;
+        commit(root, snapshot.commit_guard()?, "só a")?;
+        assert_eq!(text(root, &["show", "--name-only", "--format=", "HEAD"])?, "a.txt");
+        let left = Snapshot::load(root, None)?;
+        assert_eq!(
+            left.files.iter().map(|c| (c.path.as_str(), c.staged())).collect::<Vec<_>>(),
+            [("b.txt", false)]
+        );
+
+        // A change staged after the user looked is not committed behind their back.
+        let stale = Snapshot::load(root, None)?;
+        git(&["add", "b.txt"])?;
+        assert!(commit(root, stale.commit_guard()?, "atrasado").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn prediction_moves_changes_like_git_would() -> Result<()> {
+        let repo = tempdir()?;
+        let root = repo.path();
+        run(root, &["init"])?;
+        fs::write(root.join("novo.txt"), "x\n")?;
+        fs::write(root.join("outro.txt"), "y\n")?;
+        let snapshot = Snapshot::load(root, None)?;
+        let staged = snapshot.predict(|c| c.path == "novo.txt");
+        let view = |s: &Snapshot| {
+            s.files.iter().map(|c| (c.path.clone(), c.code, c.side.clone())).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            view(&staged),
+            [
+                ("novo.txt".into(), 'A', Side::Index),
+                ("outro.txt".into(), '?', Side::Worktree)
+            ]
+        );
+        run(root, &["add", "novo.txt"])?;
+        assert_eq!(view(&Snapshot::load(root, None)?), view(&staged));
+        let unstaged = staged.predict(Change::staged);
+        assert_eq!(view(&unstaged), view(&snapshot));
         Ok(())
     }
 }

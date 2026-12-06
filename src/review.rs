@@ -26,7 +26,7 @@ use gpui_kit::component::{
     tooltip::Tooltip,
 };
 use std::{
-    collections::HashSet,
+    collections::{HashSet, VecDeque},
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -39,6 +39,10 @@ const NUDGE_DELAY: Duration = Duration::from_millis(125);
 const MIN_GAP: Duration = Duration::from_millis(1000);
 /// Catch changes the watcher missed, such as an overflowed event queue.
 const SAFETY_POLL: Duration = Duration::from_secs(60);
+/// How often a commit asked for during other Git work checks whether it may start.
+const COMMIT_RETRY: Duration = Duration::from_millis(50);
+
+type Operation = Box<dyn FnOnce() -> Result<String> + Send>;
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Section {
@@ -112,6 +116,12 @@ pub struct Review {
     window_active: bool,
     pub(crate) busy: bool,
     reading: bool,
+    /// Git operations wait here and run one at a time, so clicks never get refused.
+    queue: VecDeque<Operation>,
+    /// The list shows the expected result of queued operations, not yet read from Git.
+    predicted: bool,
+    /// A commit waits for the queued operations and the read that confirms them.
+    commit_waiting: bool,
     revision: u64,
     watcher: Option<notify::RecommendedWatcher>,
     /// Activity arrived during a run; one trailing run follows it.
@@ -173,6 +183,9 @@ impl Review {
             window_active: w.is_window_active(),
             busy: false,
             reading: false,
+            queue: VecDeque::new(),
+            predicted: false,
+            commit_waiting: false,
             revision: 0,
             watcher: None,
             pending: false,
@@ -322,10 +335,12 @@ impl Review {
                         }
                         let repo = Arc::new(repo);
                         sync = Some((v.owner.clone(), v.folder.clone(), Arc::clone(&repo)));
+                        v.predicted = false;
                         v.repo = Some(repo);
                     }
                     Err(e) => {
                         v.repo = None;
+                        v.predicted = false;
                         v.selected = None;
                         v.info = format!("Não foi possível ler o repositório.\n{e}");
                     }
@@ -377,10 +392,20 @@ impl Review {
             .update(cx, |p, cx| p.open_document(path, w, cx));
     }
 
+    /// Show `moved` changes on their new side right away; the queued Git work confirms it.
+    fn predict(&mut self, moved: impl Fn(&Change) -> bool, cx: &mut Context<Self>) {
+        if let Some(repo) = &self.repo {
+            self.repo = Some(Arc::new(repo.predict(moved)));
+            self.predicted = true;
+            cx.notify();
+        }
+    }
+
     fn toggle_staged(&mut self, target: &Change, cx: &mut Context<Self>) {
         let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
         let change = target.clone();
+        self.predict(|c| c == target, cx);
         self.modify(cx, move || {
             repository::stage(&root, &change)?;
             Ok(String::new())
@@ -390,6 +415,7 @@ impl Review {
     fn stage_all(&mut self, staged: bool, cx: &mut Context<Self>) {
         let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
+        self.predict(|c| c.staged() == staged, cx);
         self.modify(cx, move || {
             if staged {
                 repository::unstage_all(&root)?;
@@ -427,9 +453,11 @@ impl Review {
         );
     }
 
+    /// Commit the prepared changes, or all of them when nothing is prepared, as VS Code
+    /// does. Asked for while other Git work runs, it waits for that work to be confirmed.
     fn commit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = &self.repo else { return };
-        if self.busy || !repo.files.iter().any(Change::staged) {
+        if repo.files.is_empty() || self.commit_waiting {
             return;
         }
         let message = self.message.read(cx).value().to_string();
@@ -438,13 +466,33 @@ impl Review {
             cx.notify();
             return;
         }
+        if self.busy || self.predicted || !self.queue.is_empty() {
+            self.commit_waiting = true;
+            cx.spawn_in(w, async move |this, cx| {
+                loop {
+                    cx.background_executor().timer(COMMIT_RETRY).await;
+                    let Ok(ready) = this.update(cx, |v, _| {
+                        !(v.busy || v.predicted || !v.queue.is_empty())
+                    }) else {
+                        return;
+                    };
+                    if ready {
+                        let _ = this.update_in(cx, |v, w, cx| {
+                            v.commit_waiting = false;
+                            v.commit(w, cx);
+                        });
+                        return;
+                    }
+                }
+            })
+            .detach();
+            return;
+        }
         let root = repo.root.clone();
         let guard = repo.commit_guard();
         self.busy = true;
         self.revision += 1;
-        let task = cx.background_spawn(async move {
-            repository::commit_index(&root, guard?, &message)
-        });
+        let task = cx.background_spawn(async move { repository::commit(&root, guard?, &message) });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |v, w, cx| {
@@ -457,7 +505,7 @@ impl Review {
                     }
                     Err(e) => format!("Falha na operação do Git: {e}"),
                 };
-                v.refresh(cx);
+                v.next(cx);
             });
         })
         .detach();
@@ -485,29 +533,36 @@ impl Review {
         });
     }
 
+    /// Queue a Git operation; operations run in order, then one read refreshes the list.
     pub(crate) fn modify(
         &mut self,
         cx: &mut Context<Self>,
         f: impl FnOnce() -> Result<String> + Send + 'static,
     ) {
-        if self.busy {
-            self.info = "Outra operação do Git está em andamento.".into();
-            cx.notify();
-            return;
+        self.queue.push_back(Box::new(f));
+        if !self.busy {
+            self.next(cx);
         }
+    }
+
+    /// Start the next queued operation, or read the repository once the queue is empty.
+    fn next(&mut self, cx: &mut Context<Self>) {
+        let Some(operation) = self.queue.pop_front() else {
+            self.refresh(cx);
+            return;
+        };
         self.busy = true;
         self.revision += 1;
-        let task = cx.background_spawn(async move { f() });
+        let task = cx.background_spawn(async move { operation() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 v.info = result.unwrap_or_else(|e| format!("Falha na operação do Git: {e}"));
-                v.refresh(cx);
+                v.next(cx);
             });
         })
         .detach();
-        cx.notify();
     }
 }
 
@@ -606,17 +661,25 @@ impl Review {
                         .child(format!("desde {base}")),
                 )
             })
-            .when_some(bulk.filter(|_| !self.busy), |d, (label, glyph, staged)| {
+            .when_some(bulk, |d, (label, glyph, staged)| {
                 d.child(
-                    Button::new(("git-bulk", section as usize))
-                        .ghost()
-                        .xsmall()
-                        .icon(Icon::empty().path(glyph))
-                        .tooltip(label)
+                    div()
+                        .id(("git-bulk", section as usize))
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .size(px(22.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(5.))
+                        .hover(|s| s.bg(rgb(LINE)))
+                        .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             cx.stop_propagation();
                             v.stage_all(staged, cx);
-                        })),
+                        }))
+                        .child(svg().path(glyph).size(px(14.)).text_color(rgb(MUTED))),
                 )
             })
             .into_any_element()
@@ -645,7 +708,7 @@ impl Review {
         if let Some(previous) = &change.previous {
             tip = format!("{previous} → {tip}");
         }
-        let toggle = (section != Section::Branch && !self.busy).then(|| {
+        let toggle = (section != Section::Branch).then(|| {
             let target = change.clone();
             let (label, glyph) = if section == Section::Staged {
                 ("Despreparar", "icons/minus.svg")
@@ -892,12 +955,7 @@ impl Review {
     }
 
     fn commit_box(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
-        let staged = repo.files.iter().any(Change::staged);
-        let commit = if staged && !self.busy {
-            primary_action("commit", "Commit", cx.listener(|v, _, w, cx| v.commit(w, cx)))
-                .flex_1()
-                .into_any_element()
-        } else {
+        let commit = if repo.files.is_empty() {
             div()
                 .flex_1()
                 .flex()
@@ -908,11 +966,18 @@ impl Review {
                 .border_color(rgb(LINE))
                 .text_size(px(13.))
                 .text_color(rgb(FAINT))
-                .child(if repo.files.is_empty() {
-                    "Nada para commitar"
-                } else {
-                    "Prepare alterações para commitar"
-                })
+                .child("Nada para commitar")
+                .into_any_element()
+        } else {
+            let scope = if repo.files.iter().any(Change::staged) {
+                "Commita as alterações preparadas"
+            } else {
+                "Nada preparado: commita todas as alterações"
+            };
+            primary_action("commit", "Commit", cx.listener(|v, _, w, cx| v.commit(w, cx)))
+                .aria_description(scope)
+                .tooltip(move |w, cx| Tooltip::new(scope).build(w, cx))
+                .flex_1()
                 .into_any_element()
         };
         let push_label = match (&repo.upstream, &repo.remote) {
@@ -933,7 +998,7 @@ impl Review {
                     .flex()
                     .gap(px(6.))
                     .child(commit)
-                    .when_some(push_label.filter(|_| !self.busy), |d, label| {
+                    .when_some(push_label, |d, label| {
                         d.child(action("push", label, cx.listener(|v, _, _, cx| v.push(cx))))
                     }),
             )
