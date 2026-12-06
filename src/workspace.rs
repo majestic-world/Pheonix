@@ -43,7 +43,12 @@ impl Preferences {
         Ok(())
     }
 }
-fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Stateful<Div> {
+/// GPUI accepts one hover style per element, so each button names its hover fill here.
+fn button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    hover: u32,
+) -> Stateful<Div> {
     let id = id.into();
     div()
         .id(ElementId::Name(id.clone()))
@@ -61,8 +66,28 @@ fn button(id: impl Into<SharedString>, label: impl Into<SharedString>) -> Statef
         .text_size(px(14.))
         .text_color(rgb(TEXT))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)))
+        .hover(move |s| s.bg(rgb(hover)))
         .focus_visible(|s| s.border_color(rgb(ACCENT)))
+}
+
+fn action_button(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+    (fill, text, hover): (u32, u32, u32),
+) -> Stateful<Div> {
+    let label = label.into();
+    button(id, label.clone(), hover)
+        .justify_center()
+        .px(px(10.))
+        .py(px(4.))
+        .rounded(px(7.))
+        .text_size(px(13.))
+        .border_color(rgb(LINE))
+        .bg(rgb(fill))
+        .text_color(rgb(text))
+        .on_click(on_click)
+        .child(div().min_w_0().truncate().child(label))
 }
 
 pub fn action(
@@ -70,18 +95,15 @@ pub fn action(
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    let label = label.into();
-    button(id, label.clone())
-        .justify_center()
-        .px(px(10.))
-        .py(px(4.))
-        .rounded(px(7.))
-        .text_size(px(13.))
-        .border_color(rgb(LINE))
-        .bg(rgb(RAISED))
-        .hover(|s| s.bg(rgb(SELECTED)))
-        .on_click(on_click)
-        .child(div().min_w_0().truncate().child(label))
+    action_button(id, label, on_click, (RAISED, TEXT, SELECTED))
+}
+
+pub fn primary_action(
+    id: impl Into<SharedString>,
+    label: impl Into<SharedString>,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> Stateful<Div> {
+    action_button(id, label, on_click, (ACCENT, PANEL, ACCENT_HOVER))
 }
 
 fn nav_row(
@@ -89,7 +111,7 @@ fn nav_row(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
-    button(id, label)
+    button(id, label, RAISED)
         .w_full()
         .flex_shrink_0()
         .min_h(px(34.))
@@ -234,7 +256,7 @@ impl Phoenix {
         false
     }
     fn projects(&self, cx: &Context<Self>) -> Div {
-        let add = button("add", "Adicionar projeto")
+        let add = button("add", "Adicionar projeto", RAISED)
             .size(px(26.))
             .justify_center()
             .child(IconName::Plus)
@@ -406,6 +428,7 @@ impl Phoenix {
             button(
                 format!("tree-{project}-{j}"),
                 format!("Worktree: {branch}"),
+                RAISED,
             )
             .w_full()
             .h(px(30.))

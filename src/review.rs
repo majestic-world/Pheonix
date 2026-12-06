@@ -1,8 +1,8 @@
 use crate::{
     Phoenix,
     repository::{self, Change, Snapshot},
-    theme::{ACCENT, ACCENT_HOVER, ACCENT_SOFT, FAINT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT},
-    workspace::action,
+    theme::{ACCENT, ACCENT_SOFT, FAINT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT},
+    workspace::{action, primary_action},
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
@@ -358,7 +358,7 @@ impl Review {
             .border_color(rgb(LINE))
             .child(Input::new(&self.message));
         let button = if staged && !self.busy {
-            action(
+            primary_action(
                 "commit",
                 "Criar commit",
                 cx.listener(|v, _, _, cx| {
@@ -377,9 +377,6 @@ impl Review {
                     });
                 }),
             )
-            .bg(rgb(ACCENT))
-            .text_color(rgb(PANEL))
-            .hover(|s| s.bg(rgb(ACCENT_HOVER)))
             .into_any_element()
         } else {
             div()
