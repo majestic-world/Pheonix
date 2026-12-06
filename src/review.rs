@@ -149,6 +149,9 @@ pub struct Review {
     open_commit: Option<String>,
     /// Files of commits opened before; a commit never changes.
     commit_files: HashMap<String, Result<Vec<Change>, String>>,
+    /// The next read starts over instead of reusing the last snapshot, as the refresh
+    /// button asks.
+    fresh: bool,
 }
 
 impl Review {
@@ -213,6 +216,7 @@ impl Review {
             collapsed: HashSet::from([Section::History]),
             open_commit: None,
             commit_files: HashMap::new(),
+            fresh: false,
         }
     }
 
@@ -289,9 +293,14 @@ impl Review {
         let revision = self.revision;
         let folder = self.folder.clone();
         let watch = self.watcher.is_none();
-        let previous = self.repo.clone();
+        let previous = if std::mem::take(&mut self.fresh) {
+            None
+        } else {
+            self.repo.clone()
+        };
+        let history = !self.collapsed.contains(&Section::History);
         let task = cx.background_spawn(async move {
-            let repo = match Snapshot::load(&folder, previous.as_deref()) {
+            let repo = match Snapshot::load(&folder, previous.as_deref(), history) {
                 Ok(repo) => repo,
                 // Git finds a repository through a `.git` here or in a parent folder.
                 Err(e) => return Err((e, folder.ancestors().all(|f| !f.join(".git").exists()))),
@@ -605,6 +614,12 @@ impl Review {
             repository::fetch(&root)?;
             Ok("Remoto atualizado.".into())
         });
+    }
+
+    /// Read the repository from scratch, as the refresh button asks.
+    fn reload(&mut self, cx: &mut Context<Self>) {
+        self.fresh = true;
+        self.refresh(cx);
     }
 
     /// Queue a Git operation; operations run in order, then one read refreshes the list.
@@ -1035,7 +1050,7 @@ impl Review {
                             .icon(IconName::RefreshCw)
                             .tooltip("Atualizar")
                             .cursor_pointer()
-                            .on_click(cx.listener(|v, _, _, cx| v.refresh(cx))),
+                            .on_click(cx.listener(|v, _, _, cx| v.reload(cx))),
                     ),
             )
             .child(

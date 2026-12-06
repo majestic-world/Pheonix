@@ -231,15 +231,19 @@ impl Review {
 
     /// The pane under the changes: a header that folds it and the commit list.
     pub(super) fn history_pane(&self, repo: &Snapshot, cx: &Context<Self>) -> Option<Div> {
-        if repo.history.is_empty() {
+        if !repo.has_commits() {
             return None;
         }
         let collapsed = self.collapsed.contains(&Section::History);
-        let local = repo.history.iter().filter(|c| c.local).count();
+        let local = repo.unpushed;
         let header = div()
             .id("git-history")
             .role(Role::Button)
-            .aria_label(format!("Commits ({})", repo.history.len()))
+            .aria_label(if repo.history_loaded {
+                format!("Commits ({})", repo.history.len())
+            } else {
+                "Commits".to_owned()
+            })
             .aria_expanded(!collapsed)
             .flex_none()
             .w_full()
@@ -255,6 +259,9 @@ impl Review {
             .on_click(cx.listener(|v, _, _, cx| {
                 if !v.collapsed.remove(&Section::History) {
                     v.collapsed.insert(Section::History);
+                } else if v.repo.as_ref().is_some_and(|r| !r.history_loaded) {
+                    // The list is read only while the pane is open.
+                    v.refresh(cx);
                 }
                 cx.notify();
             }))
