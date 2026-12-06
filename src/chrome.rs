@@ -205,55 +205,6 @@ fn workspace_tab(tab: &Tab, selected: bool, scale: f32, cx: &Context<Phoenix>) -
         )
 }
 
-// A small halftone flight silhouette, painted only in the session chooser.
-fn flight() -> impl IntoElement {
-    const WING: [&str; 15] = [
-        "                  ##                 ",
-        "                ####                 ",
-        "             ######                  ",
-        "           #######        ####       ",
-        "        #########       #######      ",
-        "      ###########    ########  ##    ",
-        "    #############  ########          ",
-        "        ################             ",
-        "       ##############                ",
-        "     ###########                     ",
-        "   ##########                        ",
-        "  ######  ##                         ",
-        " ####    ##                          ",
-        " ##      #                           ",
-        "#                                    ",
-    ];
-    canvas(
-        |_, _, _| (),
-        |b, _, w, _| {
-            let step = (f32::from(b.size.width) / 38.).min(4.4);
-            for (y, line) in WING.iter().enumerate() {
-                for (x, c) in line.bytes().enumerate() {
-                    let color = if c == b'#' {
-                        [0x776b9c, 0x9181bb, 0xac98d7, 0xc6b3e1][(x / 9).min(3)]
-                    } else if (x + y) % 3 == 0 {
-                        0x312e3b
-                    } else {
-                        continue;
-                    };
-                    let side = if c == b'#' { step * 0.72 } else { 1.2 };
-                    w.paint_quad(fill(
-                        Bounds::new(
-                            b.origin + point(px(x as f32 * step), px(y as f32 * step)),
-                            size(px(side), px(side)),
-                        ),
-                        rgb(color),
-                    ));
-                }
-            }
-        },
-    )
-    .w(px(162.))
-    .h(px(68.))
-    .flex_none()
-}
-
 impl Phoenix {
     fn launch_from_chrome(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
         self.launch(index, cx);
@@ -379,7 +330,6 @@ impl Phoenix {
                                             .child("Escolha o terminal ou agente."),
                                     ),
                             )
-                            .child(flight()),
                     )
                     .child(list),
             )

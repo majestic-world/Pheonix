@@ -19,8 +19,8 @@ use crate::{
 use anyhow::Result;
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    Icon, IconName, Sizable,
-    button::{Button, ButtonVariants},
+    Disableable, Icon, IconName, Sizable,
+    button::{Button, ButtonVariants, DropdownButton},
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
@@ -524,6 +524,26 @@ impl Review {
         });
     }
 
+    fn pull(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        self.info = "Trazendo commits…".into();
+        self.modify(cx, move || {
+            repository::pull(&root)?;
+            Ok("Branch atualizada.".into())
+        });
+    }
+
+    fn fetch(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        self.info = "Buscando no remoto…".into();
+        self.modify(cx, move || {
+            repository::fetch(&root)?;
+            Ok("Remoto atualizado.".into())
+        });
+    }
+
     /// Queue a Git operation; operations run in order, then one read refreshes the list.
     pub(crate) fn modify(
         &mut self,
@@ -947,6 +967,9 @@ impl Review {
 
     fn commit_box(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
         let commit = if repo.files.is_empty() {
+            if repo.upstream.is_some() || repo.remote.is_some() {
+                return self.sync_box(repo, cx);
+            }
             div()
                 .flex_1()
                 .flex()
@@ -992,6 +1015,82 @@ impl Review {
                     .when_some(push_label, |d, label| {
                         d.child(action("push", label, cx.listener(|v, _, _, cx| v.push(cx))))
                     }),
+            )
+    }
+
+    /// With everything committed the box offers syncing: a split button whose main half
+    /// publishes, pushes or pulls, and whose menu holds every sync command.
+    fn sync_box(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
+        let tracked = repo.upstream.is_some();
+        let (glyph, label, description) = if !tracked {
+            ("icons/cloud-upload.svg", "Publicar branch", "Envia a branch ao remoto".to_owned())
+        } else if repo.ahead > 0 {
+            let what = match repo.ahead {
+                1 => "1 commit".to_owned(),
+                n => format!("{n} commits"),
+            };
+            ("icons/arrow-up.svg", "Push", format!("Envia {what}"))
+        } else if repo.behind > 0 {
+            let n = repo.behind;
+            let what = if n == 1 { "1 commit".to_owned() } else { format!("{n} commits") };
+            ("icons/arrow-down.svg", "Pull", format!("Traz {what} do remoto"))
+        } else {
+            ("icons/arrow-up.svg", "Push", "Nada para enviar".to_owned())
+        };
+        let idle = tracked && repo.ahead == 0 && repo.behind == 0;
+        let pulls = tracked && repo.ahead == 0 && repo.behind > 0;
+        let tip: SharedString = description.clone().into();
+        let main = Button::new("push")
+            .icon(Icon::empty().path(glyph))
+            .label(label)
+            .accessibility_label(label)
+            .flex_1()
+            .disabled(idle)
+            .loading(self.busy)
+            .tooltip(tip)
+            .on_click(cx.listener(move |v, _, _, cx| {
+                if pulls { v.pull(cx) } else { v.push(cx) }
+            }));
+        let this = cx.weak_entity();
+        let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
+            let item = |label: &'static str,
+                        icon: &'static str,
+                        run: fn(&mut Review, &mut Context<Review>)| {
+                let this = this.clone();
+                PopupMenuItem::new(label)
+                    .icon(Icon::empty().path(icon))
+                    .on_click(move |_, _, cx| {
+                        let _ = this.update(cx, |v, cx| run(v, cx));
+                    })
+            };
+            let menu = menu.item(item(
+                if tracked { "Push" } else { "Publicar branch" },
+                "icons/arrow-up.svg",
+                Review::push,
+            ));
+            let menu = if tracked {
+                menu.item(item("Pull", "icons/arrow-down.svg", Review::pull))
+            } else {
+                menu
+            };
+            menu.separator()
+                .item(item("Fetch", "icons/refresh-cw.svg", Review::fetch))
+        };
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .gap(px(8.))
+            .px(px(12.))
+            .pb(px(10.))
+            .child(Input::new(&self.message))
+            .child(
+                DropdownButton::new("sync")
+                    .button(main)
+                    .outline()
+                    .w_full()
+                    .menu_accessibility_label("Mais ações de sincronização")
+                    .dropdown_menu_with_anchor(Anchor::TopRight, menu),
             )
     }
 }

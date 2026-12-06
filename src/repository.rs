@@ -632,6 +632,16 @@ pub fn push(dir: &Path, branch: &str, publish_to: Option<&str>) -> Result<()> {
     };
     Ok(())
 }
+/// Bring the upstream's commits in without creating a merge commit.
+pub fn pull(dir: &Path) -> Result<()> {
+    run(dir, &["pull", "--ff-only"])?;
+    Ok(())
+}
+/// Update the remote-tracking branches, so ahead and behind counts are current.
+pub fn fetch(dir: &Path) -> Result<()> {
+    run(dir, &["fetch", "--prune"])?;
+    Ok(())
+}
 /// Commit the prepared changes, or every change when nothing is prepared, provided the
 /// index and HEAD still match what the user reviewed.
 pub fn commit(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str) -> Result<()> {

@@ -1,15 +1,17 @@
 //! A project file opened in a central tab. Text files up to `EDIT_BYTES` open in a code
 //! editor and save with Ctrl+S; larger files show a read-only preview of their start.
+//! Markdown files open formatted, with a switch to the editor.
 use crate::{
     files::{Kind, guard_folders, kind, reason, write_text},
     theme::{FAINT, LINE, MUTED, PANEL, TEXT, UI_FONT},
-    workspace::primary_action,
+    workspace::{action, primary_action},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Rope,
     highlighter::{HighlightTheme, Language, SyntaxHighlighter},
     input::{Editor, EditorState, InputEvent},
+    text::TextView,
 };
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
@@ -55,6 +57,12 @@ fn language(path: &Path) -> Language {
         "pyi" => "python",
         other => other,
     })
+}
+
+fn is_markdown(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
 }
 
 fn document_highlights(
@@ -207,6 +215,8 @@ pub struct Document {
     saving: bool,
     error: Option<SharedString>,
     scroll: ScrollHandle,
+    /// Markdown shows formatted until the user switches to the editor.
+    formatted: bool,
 }
 
 impl EventEmitter<DocumentChanged> for Document {}
@@ -253,6 +263,7 @@ impl Document {
         .detach();
         Self {
             display: Self::display(&root, &path),
+            formatted: is_markdown(&path),
             root,
             path,
             body: Body::Read(DocumentBody::Notice("Lendo arquivo…")),
@@ -279,6 +290,9 @@ impl Document {
     /// Follow a rename of the file or of a folder above it.
     pub fn moved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.display = Self::display(&self.root, &path);
+        if !is_markdown(&path) {
+            self.formatted = false;
+        }
         self.path = path;
         cx.notify();
     }
@@ -374,6 +388,13 @@ impl Document {
 
 impl Render for Document {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let markdown = is_markdown(&self.path);
+        let source: Option<SharedString> = match &self.body {
+            Body::Edit { state, .. } => Some(state.read(cx).value()),
+            Body::Read(DocumentBody::Text { text, .. }) => Some(text.clone()),
+            Body::Read(DocumentBody::Notice(_)) => None,
+        };
+        let rendered = (self.formatted && markdown).then_some(source).flatten();
         let (status, tone): (SharedString, u32) = match (&self.body, &self.error) {
             (_, Some(error)) => (error.clone(), WARNING),
             (Body::Read(DocumentBody::Text { truncated: true, .. }), _) => {
@@ -400,6 +421,20 @@ impl Render for Document {
             .child(Icon::new(IconName::File).size(px(14.)))
             .child(div().flex_1().min_w_0().truncate().child(self.display.clone()))
             .child(div().flex_none().text_color(rgb(tone)).child(status))
+            .when(markdown && editable, |d| {
+                let formatted = self.formatted;
+                d.child(
+                    action(
+                        "markdown-mode",
+                        if formatted { "Editar" } else { "Visualizar" },
+                        cx.listener(move |document, _, _, cx| {
+                            document.formatted = !formatted;
+                            cx.notify();
+                        }),
+                    )
+                    .py(px(2.)),
+                )
+            })
             .when(editable && self.dirty() && !self.saving, |d| {
                 d.child(
                     primary_action(
@@ -411,9 +446,27 @@ impl Render for Document {
                     .py(px(2.)),
                 )
             });
-        let content = match &self.body {
-            Body::Read(body) => self.preview(body),
-            Body::Edit { state, .. } => div()
+        let content = match (&self.body, rendered) {
+            (_, Some(text)) => div()
+                .id("markdown-view")
+                .flex_1()
+                .min_h_0()
+                .min_w_0()
+                .child(
+                    TextView::markdown(
+                        ElementId::Name(format!("markdown:{}", self.path.display()).into()),
+                        text,
+                    )
+                        .scrollable(true)
+                        .selectable(true)
+                        .size_full()
+                        .px(px(28.))
+                        .py(px(20.))
+                        .text_size(px(14.)),
+                )
+                .into_any_element(),
+            (Body::Read(body), None) => self.preview(body),
+            (Body::Edit { state, .. }, None) => div()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()

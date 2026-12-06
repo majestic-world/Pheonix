@@ -69,45 +69,6 @@ fn control(
         )
 }
 
-/// The stepped phoenix mark, drawn on a 13-cell grid.
-fn mark(cell: f32, color: u32) -> impl IntoElement {
-    canvas(
-        |_, _, _| (),
-        move |bounds, _, window, _| {
-            for (x, y, width, height) in [
-                (0, 0, 1, 3),
-                (1, 2, 2, 2),
-                (1, 4, 4, 1),
-                (2, 5, 4, 1),
-                (3, 6, 4, 1),
-                (4, 7, 5, 1),
-                (5, 8, 4, 1),
-                (6, 9, 2, 1),
-                (5, 10, 2, 1),
-                (4, 11, 2, 1),
-                (3, 12, 2, 1),
-                (7, 5, 3, 2),
-                (9, 4, 2, 1),
-                (10, 3, 2, 1),
-                (11, 2, 2, 1),
-                (12, 1, 1, 1),
-                (6, 4, 2, 2),
-                (7, 3, 2, 1),
-            ] {
-                window.paint_quad(fill(
-                    Bounds::new(
-                        bounds.origin + point(px(x as f32 * cell), px(y as f32 * cell)),
-                        size(px(width as f32 * cell), px(height as f32 * cell)),
-                    ),
-                    rgb(color),
-                ));
-            }
-        },
-    )
-    .size(px(13. * cell))
-    .flex_none()
-}
-
 impl Phoenix {
     pub(crate) fn title_bar(&self, window: &Window) -> Div {
         let active = window.is_window_active();
@@ -127,7 +88,7 @@ impl Phoenix {
             .gap(px(10.))
             .pl(px(20.))
             .window_control_area(WindowControlArea::Drag)
-            .child(mark(1.5, if active { ACCENT } else { FAINT }))
+            .child(crate::art::mark(1.5, (!active).then_some(FAINT)))
             .child(
                 div()
                     .flex_none()

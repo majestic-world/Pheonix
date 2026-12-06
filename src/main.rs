@@ -1,4 +1,5 @@
 #![windows_subsystem = "windows"]
+mod art;
 mod changes;
 mod document;
 mod chrome;
