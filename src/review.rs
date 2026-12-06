@@ -14,7 +14,7 @@ use crate::{
         ACCENT, ACCENT_SOFT, FAINT, GIT_ADDED, GIT_DELETED, GIT_RENAMED, LINE, MUTED, PANEL, RAISED,
         SELECTED, TEXT, UI_FONT, git_status,
     },
-    workspace::{Entry, action, menu_entry, primary_action},
+    workspace::{Entry, action, copy_with_check, copyable, menu_entry, primary_action},
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
@@ -154,6 +154,8 @@ pub struct Review {
     fresh: bool,
     /// The name field shown while creating a branch.
     new_branch: Option<Entity<InputState>>,
+    /// The branch name was just copied; its check is showing.
+    copied: bool,
 }
 
 impl Review {
@@ -220,6 +222,7 @@ impl Review {
             commit_files: HashMap::new(),
             fresh: false,
             new_branch: None,
+            copied: false,
         }
     }
 
@@ -1182,14 +1185,20 @@ impl Review {
                             .text_color(rgb(ACCENT)),
                     )
                     .child(
-                        div()
-                            .id("git-branch")
-                            .flex_1()
-                            .min_w_0()
-                            .truncate()
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .tooltip(move |w, cx| Tooltip::new(root.clone()).build(w, cx))
-                            .child(repo.branch.clone()),
+                        div().flex_1().min_w_0().child(
+                            copyable("git-branch", repo.branch.clone(), self.copied)
+                                .aria_label(format!("Copiar o nome da branch {}", repo.branch))
+                                .tooltip(move |w, cx| {
+                                    Tooltip::new(format!("{root}\nClique para copiar o nome da branch"))
+                                        .build(w, cx)
+                                })
+                                .on_click(cx.listener(|v, _, _, cx| {
+                                    let Some(branch) = v.repo.as_ref().map(|r| r.branch.clone()) else {
+                                        return;
+                                    };
+                                    copy_with_check(v, branch, |v: &mut Review| &mut v.copied, cx);
+                                })),
+                        ),
                     )
                     .child(self.branch_menu(repo, cx))
                     .child(self.more_menu(repo, cx))

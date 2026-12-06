@@ -102,6 +102,49 @@ pub(crate) fn menu_entry(
     .disabled(entry == Entry::Disabled)
 }
 
+/// A name that copies itself on click, as a web page lets one select it. A check shows
+/// for a moment after copying.
+pub(crate) fn copyable(id: &'static str, label: impl Into<SharedString>, copied: bool) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(6.))
+        .px(px(4.))
+        .mx(px(-4.))
+        .rounded(px(5.))
+        // A text cursor tells it apart from buttons: the name is taken, as selectable text
+        // would be. (GPUI on Windows has no copy cursor.)
+        .cursor(CursorStyle::IBeam)
+        .hover(|s| s.bg(rgb(RAISED)))
+        .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label.into()))
+        .when(copied, |d| {
+            d.child(svg().path("icons/check.svg").size(px(13.)).flex_none().text_color(rgb(GIT_ADDED)))
+        })
+}
+
+/// Put `text` on the clipboard and raise `view`'s `copied` flag for a moment, to show it.
+pub(crate) fn copy_with_check<T: 'static>(
+    view: &mut T,
+    text: String,
+    copied: fn(&mut T) -> &mut bool,
+    cx: &mut Context<T>,
+) {
+    cx.write_to_clipboard(ClipboardItem::new_string(text));
+    *copied(view) = true;
+    cx.notify();
+    cx.spawn(async move |this, cx| {
+        cx.background_executor().timer(std::time::Duration::from_millis(1200)).await;
+        let _ = this.update(cx, |v, cx| {
+            *copied(v) = false;
+            cx.notify();
+        });
+    })
+    .detach();
+}
+
 /// GPUI accepts one hover style per element, so each button names its hover fill here.
 fn button(
     id: impl Into<SharedString>,

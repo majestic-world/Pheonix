@@ -5,6 +5,7 @@ use crate::{
     modal::confirm,
     repository::{Side, Snapshot},
     theme::{ACCENT, FAINT, FOCUS, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT, git_status},
+    workspace::{copy_with_check, copyable},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -12,6 +13,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
+    tooltip::Tooltip,
 };
 use std::{
     collections::{HashMap, HashSet},
@@ -160,6 +162,10 @@ pub struct Explorer {
     error: Option<SharedString>,
     /// Git status code per changed file, and the strongest code below each changed folder.
     git: HashMap<PathBuf, char>,
+    /// The checked-out branch, once Git was read; the header copies it.
+    branch: Option<String>,
+    /// The name was just copied; its check is showing.
+    copied: bool,
     owner: WeakEntity<crate::Phoenix>,
 }
 
@@ -197,6 +203,8 @@ impl Explorer {
             edit: None,
             error: None,
             git: HashMap::new(),
+            branch: None,
+            copied: false,
             owner,
         };
         view.refresh(cx);
@@ -307,6 +315,11 @@ impl Explorer {
                 mark(folder.to_owned(), change.code);
             }
             mark(path, change.code);
+        }
+        let branch = Some(&repo.branch).filter(|b| self.branch.as_ref() != Some(b));
+        if let Some(branch) = branch {
+            self.branch = Some(branch.clone());
+            cx.notify();
         }
         if git != self.git {
             self.git = git;
@@ -792,14 +805,22 @@ impl Render for Explorer {
                     .size(px(16.))
                     .text_color(rgb(ACCENT)),
             )
-            .child(
-                div()
-                    .min_w_0()
-                    .flex_1()
-                    .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(self.root_name.clone()),
-            )
+            .child({
+                // A branch name is what a merge request needs; a folder without Git copies its name.
+                let (copy, what) = match &self.branch {
+                    Some(branch) => (branch.clone(), format!("Clique para copiar a branch {branch}")),
+                    None => (self.root_name.to_string(), "Clique para copiar o nome da pasta".to_owned()),
+                };
+                let tip: SharedString = what.into();
+                div().flex_1().min_w_0().child(
+                    copyable("explorer-root", self.root_name.clone(), self.copied)
+                        .aria_label(tip.clone())
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            copy_with_check(view, copy.clone(), |v: &mut Explorer| &mut v.copied, cx)
+                        })),
+                )
+            })
             .child(
                 Button::new("explorer-new-file")
                     .ghost()
