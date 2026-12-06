@@ -6,10 +6,7 @@ mod prompts;
 #[cfg(test)]
 mod tests;
 
-use std::{
-    collections::{HashMap, HashSet},
-    path::Path,
-};
+use std::collections::{HashMap, HashSet};
 
 use serde_json::{Value, json};
 
@@ -21,6 +18,7 @@ use prompts::Prompts;
 
 #[derive(Default)]
 pub(super) struct Driver {
+    full_access: bool,
     next: u64,
     requests: HashMap<String, Request>,
     options: Options,
@@ -42,8 +40,8 @@ enum Request {
 }
 
 impl Driver {
-    pub(super) fn new(_: Agent, _: &Path) -> Self {
-        Self::default()
+    pub(super) fn new(full_access: bool) -> Self {
+        Self { full_access, ..Self::default() }
     }
 
     fn request(&mut self, pending: Request, request: Value, io: &mut Wire) {
@@ -104,6 +102,10 @@ impl Driver {
                     ));
                     return;
                 }
+                if self.full_access && data["current_permission_mode"].as_str().is_some_and(|mode| mode != "bypassPermissions") {
+                    io.emit(Event::Closed("O Claude não aceitou o modo de acesso total solicitado.".into()));
+                    return;
+                }
                 self.options.initialize(data);
                 self.ready = true;
                 self.readback = true;
@@ -134,25 +136,6 @@ impl Driver {
 }
 
 impl Protocol for Driver {
-    fn args(&self) -> Vec<String> {
-        [
-            "--print",
-            "--verbose",
-            "--input-format",
-            "stream-json",
-            "--output-format",
-            "stream-json",
-            "--include-partial-messages",
-            "--permission-prompt-tool",
-            "stdio",
-            "--permission-mode",
-            "default",
-        ]
-        .into_iter()
-        .map(str::to_owned)
-        .collect()
-    }
-
     fn start(&mut self, io: &mut Wire) {
         self.request(
             Request::Init,

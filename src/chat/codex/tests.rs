@@ -1,12 +1,46 @@
-use super::{Action, Agent, Driver, Event, Kind, Wire};
+use super::{Action, Driver, Event, Kind, Wire};
 use crate::chat::Protocol;
 use crate::chat::prompt::mixed_fixture;
 use serde_json::json;
 use std::path::Path;
 
 #[test]
+fn full_access_is_negotiated_at_thread_start_and_checked_before_ready() {
+    for (full, effective, ready) in [(false, false, true), (true, true, true), (true, false, false)] {
+        let mut d = Driver::new(full, Path::new("."));
+        let (mut io, _events) = Wire::test();
+        d.start(&mut io);
+        let init = io.test_frames().pop().unwrap();
+        assert_eq!(init["params"]["capabilities"]["requiredHumanApproval"], true);
+        d.frame(json!({"id":init["id"],"result":{}}), &mut io);
+        let open = io.test_frames().pop().unwrap();
+        let mut expected = json!({"cwd":".","approvalsReviewer":"user"});
+        if full {
+            expected["approvalPolicy"] = json!("never");
+            expected["sandbox"] = json!("danger-full-access");
+        }
+        assert_eq!(open["method"], "thread/start");
+        assert_eq!(open["params"], expected);
+        d.frame(json!({"id":open["id"],"result":{
+            "thread":{"id":"thread"},
+            "approvalPolicy":if effective {"never"} else {"on-request"},
+            "sandbox":{"type":if effective {"dangerFullAccess"} else {"workspaceWrite"}}
+        }}), &mut io);
+        assert_eq!(io.ready, ready);
+        assert_eq!(io.closed, !ready);
+        if ready {
+            io.test_frames();
+            d.action(Action::Send("test".into()), &mut io);
+            let turn = io.test_frames().pop().unwrap();
+            assert_eq!(turn["params"]["approvalPolicy"], if effective { "never" } else { "on-request" });
+            assert!(turn["params"].get("sandboxPolicy").is_none(), "inherit the thread sandbox");
+        }
+    }
+}
+
+#[test]
 fn cumulative_file_changes_append_only_new_bytes_and_reconcile_final_paths() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     for source in ["fir", "first\n+", "first\n+"] {
         d.frame(json!({"method":"item/fileChange/patchUpdated","params":{"itemId":"edit",
@@ -35,7 +69,7 @@ fn cumulative_file_changes_append_only_new_bytes_and_reconcile_final_paths() {
 
 #[test]
 fn reasoning_completion_closes_the_stream_even_when_final_text_is_omitted() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     d.frame(json!({"method":"item/reasoning/summaryTextDelta","params":{"itemId":"r","summaryIndex":0,"delta":"first"}}), &mut io);
     d.frame(json!({"method":"item/reasoning/summaryPartAdded","params":{"itemId":"r","summaryIndex":1}}), &mut io);
@@ -52,7 +86,7 @@ fn reasoning_completion_closes_the_stream_even_when_final_text_is_omitted() {
 
 #[test]
 fn inline_image_reaches_turn_start_in_order() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, _events) = Wire::test();
     d.thread = "conversation".into();
     d.action(Action::Send(mixed_fixture()), &mut io);
@@ -65,7 +99,7 @@ fn inline_image_reaches_turn_start_in_order() {
 
 #[test]
 fn cancellation_before_acknowledgement_preserves_the_thread_for_the_next_turn() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, _events) = Wire::test();
     d.thread = "conversation".into();
     d.action(Action::Send("first".into()), &mut io);
@@ -92,7 +126,7 @@ fn cancellation_before_acknowledgement_preserves_the_thread_for_the_next_turn() 
 
 #[test]
 fn only_the_final_agent_item_in_a_successfully_completed_turn_is_copyable() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     d.thread = "current".into();
     let start = |id: &str| json!({"method":"turn/started","params":{"threadId":"current","turn":{"id":id}}});
@@ -130,7 +164,7 @@ fn only_the_final_agent_item_in_a_successfully_completed_turn_is_copyable() {
 
 #[test]
 fn command_approval_requires_an_offered_choice_and_preserves_rpc_id_type() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(true, Path::new("."));
     let (mut io, events) = Wire::test();
     d.frame(json!({"method":"item/commandExecution/requestApproval","id":"7","params":{"command":"echo hello","availableDecisions":["decline","cancel"]}}),&mut io);
     let Event::Ask { id, choices, .. } = events.try_recv().unwrap() else {
@@ -160,7 +194,7 @@ fn command_approval_requires_an_offered_choice_and_preserves_rpc_id_type() {
 
 #[test]
 fn session_decisions_follow_native_scope_and_cannot_be_replayed_on_a_reused_rpc_id() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     let mut stale = String::new();
     for (method, params, offered) in [
@@ -197,7 +231,7 @@ fn session_decisions_follow_native_scope_and_cannot_be_replayed_on_a_reused_rpc_
 
 #[test]
 fn permission_profile_grants_exact_requested_rights_for_selected_native_lifetime() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     let fs = json!({"read":["C:/project/docs"],"write":null});
     for (decision, scope) in [("session","session"), ("grant","turn")] {
@@ -222,7 +256,7 @@ fn permission_profile_grants_exact_requested_rights_for_selected_native_lifetime
 
 #[test]
 fn questions_wait_for_all_answers_before_replying() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     d.frame(json!({"method":"item/tool/requestUserInput","id":42,"params":{"questions":[{"id":"color","question":"Color?","options":[{"label":"Red"}]},{"id":"name","question":"Name?"}]}}),&mut io);
     let Event::Ask { id, .. } = events.try_recv().unwrap() else {
@@ -258,7 +292,7 @@ fn questions_wait_for_all_answers_before_replying() {
 
 #[test]
 fn model_switch_clears_unavailable_tier_and_uses_supported_reasoning() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, _events) = Wire::test();
     d.thread = "session".into();
     d.model = "first".into();
@@ -301,7 +335,7 @@ fn model_switch_clears_unavailable_tier_and_uses_supported_reasoning() {
 
 #[test]
 fn streamed_command_is_reconciled_with_final_output_and_usage_is_thread_scoped() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     d.thread = "current".into();
     d.frame(json!({"method":"item/commandExecution/outputDelta","params":{"threadId":"current","itemId":"cmd","delta":"Hel"}}),&mut io);
@@ -352,7 +386,7 @@ fn streamed_command_is_reconciled_with_final_output_and_usage_is_thread_scoped()
 
 #[test]
 fn usage_snapshots_do_not_fill_missing_fields_from_prior_updates_or_billed_totals() {
-    let mut d = Driver::new(Agent::Codex, Path::new("."));
+    let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     d.thread = "current".into();
     for (thread, usage, expected) in [

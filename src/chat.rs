@@ -3,6 +3,7 @@ mod acp;
 mod claude;
 mod codex;
 mod diff;
+mod launch;
 mod process;
 mod prompt;
 mod usage;
@@ -115,7 +116,6 @@ pub(crate) enum Event {
 }
 
 trait Protocol: Send {
-    fn args(&self) -> Vec<String>;
     fn start(&mut self, io: &mut Wire);
     fn action(&mut self, action: Action, io: &mut Wire);
     fn frame(&mut self, frame: Value, io: &mut Wire);
@@ -227,11 +227,11 @@ fn read_pipe(pipe: impl Read, stdout: bool, tx: SyncSender<Input>) {
 }
 
 fn spawn_agent(
-    agent: Agent,
+    args: impl IntoIterator<Item = &'static str>,
     program: &OsStr,
     cwd: &Path,
     job: &process::Job,
-) -> Result<(Box<dyn Protocol>, Child)> {
+) -> Result<Child> {
     ensure!(cwd.is_dir(), "Pasta indisponível: {}", cwd.display());
     let executable = which::which(program).with_context(|| {
         format!(
@@ -239,13 +239,8 @@ fn spawn_agent(
             program.to_string_lossy()
         )
     })?;
-    let protocol: Box<dyn Protocol> = match agent {
-        Agent::Codex => Box::new(codex::Driver::new(agent, cwd)),
-        Agent::Claude => Box::new(claude::Driver::new(agent, cwd)),
-        Agent::Omp | Agent::OpenCode => Box::new(acp::Driver::new(agent, cwd)),
-    };
     let mut child = Command::new(&executable)
-        .args(protocol.args())
+        .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -258,18 +253,23 @@ fn spawn_agent(
         let _ = child.wait();
         return Err(error);
     }
-    Ok((protocol, child))
+    Ok(child)
 }
 
 pub(crate) struct ChatSession {
     pub agent: Agent,
+    /// Requested launch policy; this is not a grant for a subsequent permission request.
+    pub full_access: bool,
     pub events: Receiver<Event>,
     pid: Arc<AtomicU32>,
     input: SyncSender<Input>,
     job: Arc<process::Job>,
 }
 impl ChatSession {
-    pub(crate) fn open(agent: Agent, program: &OsStr, cwd: &Path) -> Result<Self> {
+    pub(crate) fn open(agent: Agent, program: &OsStr, cwd: &Path, full_access: bool) -> Result<Self> {
+        let args = agent.chat_args(full_access).context(
+            "O OpenCode2 não oferece acesso total no chat ACP. Use o Terminal ou abra o Chat no modo padrão.",
+        )?;
         let job = Arc::new(process::Job::new()?);
         let pid = Arc::new(AtomicU32::new(0));
         let worker_pid = pid.clone();
@@ -283,8 +283,8 @@ impl ChatSession {
         let process_tree = job.clone();
         thread::Builder::new().name("chat-protocol".into()).spawn(move || {
             if events_tx.is_closed() { return; }
-            let (mut protocol, mut child) = match spawn_agent(agent, &program, &cwd, &process_tree) {
-                Ok(pair) => pair,
+            let mut child = match spawn_agent(args, &program, &cwd, &process_tree) {
+                Ok(child) => child,
                 Err(error) => {
                     let _ = events_tx.send_blocking(Event::Closed(format!("{error:#}")));
                     return;
@@ -302,6 +302,11 @@ impl ChatSession {
             thread::spawn(move || read_pipe(stdout, true, output));
             thread::spawn(move || read_pipe(stderr, false, errors));
             let mut io = Wire::new(std::io::BufWriter::new(stdin), events_tx);
+            let mut protocol: Box<dyn Protocol> = match agent {
+                Agent::Codex => Box::new(codex::Driver::new(full_access, &cwd)),
+                Agent::Claude => Box::new(claude::Driver::new(full_access)),
+                Agent::Omp | Agent::OpenCode => Box::new(acp::Driver::new(agent, &cwd)),
+            };
             protocol.start(&mut io);
             let deadline = Instant::now() + Duration::from_secs(90);
             let reason = loop {
@@ -332,6 +337,7 @@ impl ChatSession {
         })?;
         Ok(Self {
             agent,
+            full_access,
             pid,
             events,
             input,
@@ -373,12 +379,21 @@ mod transport_tests {
     fn unavailable_configured_cli_reports_its_path_without_falling_back_to_another_agent() {
         let folder = tempfile::tempdir().unwrap();
         let missing = folder.path().join("missing-agent.exe");
-        let session = ChatSession::open(Agent::Omp, missing.as_os_str(), folder.path()).unwrap();
+        let session = ChatSession::open(Agent::Omp, missing.as_os_str(), folder.path(), false).unwrap();
         assert!(
             matches!(session.events.recv_blocking().unwrap(), Event::Closed(reason)
             if reason.contains("missing-agent.exe") && reason.contains("Caminhos CLI"))
         );
         assert_eq!(session.pid(), None);
+    }
+
+    #[test]
+    fn unsupported_full_chat_is_rejected_before_resolving_the_program() {
+        let folder = tempfile::tempdir().unwrap();
+        let missing = folder.path().join("missing-agent.exe");
+        let err = ChatSession::open(Agent::OpenCode, missing.as_os_str(), folder.path(), true)
+            .err().expect("OpenCode2 does not offer --auto for ACP");
+        assert!(err.to_string().contains("Terminal"));
     }
 
     #[test]

@@ -11,7 +11,7 @@ use gpui_kit::{
 use rfd::AsyncFileDialog;
 use serde::{Deserialize, Serialize};
 use std::{
-    collections::HashMap,
+    collections::{BTreeSet, HashMap},
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -24,6 +24,8 @@ pub struct Preferences {
     pub current: Option<PathBuf>,
     /// New agent tabs use the structured chat instead of their terminal UI.
     pub agent_chat: bool,
+    /// CLI identifiers, independent of display names and executable paths.
+    pub full_access_agents: BTreeSet<String>,
     #[serde(deserialize_with = "read_programs")]
     pub programs: [Option<PathBuf>; TOOLS.len()],
     /// Folder that holds new worktrees as `<folder>\<project>\<name>`; `None` is
@@ -42,6 +44,26 @@ fn read_programs<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Preferences {
+    pub(crate) fn set_full_access(&mut self, command: &str, enabled: bool) -> Result<()> {
+        if self.full_access_agents.contains(command) == enabled {
+            return Ok(());
+        }
+        if enabled {
+            self.full_access_agents.insert(command.to_owned());
+        } else {
+            self.full_access_agents.remove(command);
+        }
+        if let Err(error) = self.save() {
+            if enabled {
+                self.full_access_agents.remove(command);
+            } else {
+                self.full_access_agents.insert(command.to_owned());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
     pub fn worktree_base(&self) -> PathBuf {
         self.worktree_root.clone().unwrap_or_else(|| {
             env::var_os("USERPROFILE")
@@ -1026,6 +1048,17 @@ mod tests {
         let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
         assert!(restored.agent_chat);
         assert_eq!(restored.current, prefs.current);
+    }
+
+    #[test]
+    fn full_access_is_opt_in_and_specific_to_the_agent() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"agent_chat":true}"#).unwrap();
+        assert!(prefs.full_access_agents.is_empty());
+        prefs.full_access_agents.insert("omp".into());
+        let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
+        assert!(restored.full_access_agents.contains("omp"));
+        assert!(!restored.full_access_agents.contains("codex"));
+        assert_eq!(restored.full_access_agents.len(), 1);
     }
 
     #[test]

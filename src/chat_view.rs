@@ -13,7 +13,7 @@ use crate::{
     chat::{Action, ChatSession, Choice, Event, Kind},
     chrome::agent_logo,
     theme::{
-        ACCENT, FAINT, GIT_ADDED, GIT_MODIFIED, LINE, MUTED, PANEL, RAISED, SELECTED, TEXT, UI_FONT,
+        ACCENT, FAINT, GIT_MODIFIED, LINE, MUTED, PANEL, RAISED, SELECTED, TEXT, UI_FONT,
     },
 };
 use attachments::Attachments;
@@ -34,6 +34,9 @@ use std::{
 use timeline::Timeline;
 
 pub struct ChatClosed;
+
+/// Requests a new chat with this launch mode; never changes the current session.
+pub struct ChangeAccess(pub bool);
 
 struct Question {
     serial: u64,
@@ -67,6 +70,7 @@ pub struct ChatView {
 }
 
 impl EventEmitter<ChatClosed> for ChatView {}
+impl EventEmitter<ChangeAccess> for ChatView {}
 
 impl ChatView {
     pub fn new(
@@ -408,21 +412,21 @@ impl ChatView {
         }
     }
 
-    fn status(&self, attachment_problem: Option<&'static str>) -> (&'static str, u32) {
+    fn status(&self, attachment_problem: Option<&'static str>) -> Option<(&'static str, u32)> {
         if !self.live {
-            ("Encerrado", FAINT)
+            Some(("Encerrado", FAINT))
         } else if !self.questions.is_empty() {
-            ("Aguardando resposta", GIT_MODIFIED)
+            Some(("Aguardando resposta", GIT_MODIFIED))
         } else if self.cancelling {
-            ("Interrompendo…", GIT_MODIFIED)
+            Some(("Interrompendo…", GIT_MODIFIED))
         } else if self.busy {
-            ("Trabalhando…", ACCENT)
+            Some(("Trabalhando…", ACCENT))
         } else if let Some(problem) = attachment_problem {
-            (problem, GIT_MODIFIED)
+            Some((problem, GIT_MODIFIED))
         } else if self.ready {
-            ("Pronto", GIT_ADDED)
+            None
         } else {
-            ("Conectando…", MUTED)
+            Some(("Conectando…", MUTED))
         }
     }
 }
@@ -430,7 +434,7 @@ impl ChatView {
 impl Render for ChatView {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let attachment_problem = self.attachments.problem(self.image_support);
-        let (status, tone) = self.status(attachment_problem);
+        let status = self.status(attachment_problem);
         let scale = w.scale_factor();
         let body = if self.timeline.is_empty() {
             div()
@@ -561,7 +565,7 @@ impl Render for ChatView {
                             .disabled(!self.live)
                             .h(px(54.)),
                     )
-                    .child(self.context_meter.render()),
+                    .child(self.context_meter.render())
             )
             .child(
                 div()
@@ -573,6 +577,7 @@ impl Render for ChatView {
                     .when(self.options.has_advanced() && self.live, |d| {
                         d.child(self.advanced_toggle(cx))
                     })
+                    .child(self.access_control(cx))
                     .child(
                         div()
                             .flex_1()
@@ -581,14 +586,10 @@ impl Render for ChatView {
                             .flex()
                             .items_center()
                             .gap(px(6.))
-                            .child(div().size(px(5.)).rounded_full().flex_none().bg(rgb(tone)))
-                            .child(
-                                div()
-                                    .truncate()
-                                    .text_size(px(11.))
-                                    .text_color(rgb(MUTED))
-                                    .child(status),
-                            ),
+                            .when_some(status, |d, (label, tone)| {
+                                d.child(div().size(px(5.)).rounded_full().flex_none().bg(rgb(tone)))
+                                    .child(div().truncate().text_size(px(11.)).text_color(rgb(MUTED)).child(label))
+                            }),
                     )
                     .child(self.profile_controls(scale, cx))
                     .child(command),

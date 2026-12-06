@@ -11,6 +11,7 @@ mod tests;
 
 pub(super) struct Driver {
     cwd: String,
+    full_access: bool,
     seq: u64,
     pending: HashMap<u64, &'static str>,
     thread: String,
@@ -73,9 +74,10 @@ fn text(io: &mut Wire, kind: Kind, key: String, text: String, append: bool) {
 }
 
 impl Driver {
-    pub(super) fn new(_: Agent, cwd: &Path) -> Self {
+    pub(super) fn new(full_access: bool, cwd: &Path) -> Self {
         Self {
             cwd: cwd.to_string_lossy().into_owned(),
+            full_access,
             seq: 0,
             pending: HashMap::new(),
             thread: String::new(),
@@ -213,6 +215,10 @@ impl Driver {
                 .unwrap_or_default(),
             vec![],
         ));
+        if self.full_access {
+            // This thread explicitly selected its launch policy, not the user's config.
+            return opts;
+        }
         opts.push(setting(
             "approval",
             "Política de aprovação",
@@ -285,9 +291,6 @@ impl Driver {
 }
 
 impl super::Protocol for Driver {
-    fn args(&self) -> Vec<String> {
-        vec!["app-server".into()]
-    }
     fn start(&mut self, io: &mut Wire) {
         self.rpc("initialize", json!({"clientInfo":{"name":"phoenix_ide","version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true,"requiredHumanApproval":true,"requestAttestation":false}}), io);
     }
@@ -433,11 +436,12 @@ impl super::Protocol for Driver {
         match method {
             "initialize" => {
                 io.send(json!({"method":"initialized"}));
-                self.rpc(
-                    "thread/start",
-                    json!({"cwd":self.cwd,"approvalsReviewer":"user"}),
-                    io,
-                );
+                let mut params = json!({"cwd":self.cwd,"approvalsReviewer":"user"});
+                if self.full_access {
+                    params["approvalPolicy"] = json!("never");
+                    params["sandbox"] = json!("danger-full-access");
+                }
+                self.rpc("thread/start", params, io);
             }
             "thread/start" => {
                 self.thread = s(&r["thread"], "id").into();
@@ -445,6 +449,10 @@ impl super::Protocol for Driver {
                     io.emit(Event::Closed(
                         "O Codex não retornou o identificador da conversa.".into(),
                     ));
+                    return;
+                }
+                if self.full_access && (r["approvalPolicy"] != "never" || r["sandbox"]["type"] != "dangerFullAccess") {
+                    io.emit(Event::Closed("O Codex não confirmou a política de acesso total solicitada.".into()));
                     return;
                 }
                 self.model = s(r, "model").into();

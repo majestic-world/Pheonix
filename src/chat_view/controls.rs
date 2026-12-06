@@ -1,5 +1,5 @@
 use super::{
-    ChatView, Question, effort,
+    ChangeAccess, ChatView, Question, effort,
     model_identity::ModelIdentity,
     model_palette::{self, ModelCatalog},
 };
@@ -207,6 +207,61 @@ impl ChatView {
             confirmed_title,
             _selection: selection,
         })
+    }
+
+    pub(super) fn access_control(&self, cx: &Context<Self>) -> impl IntoElement {
+        let supports_full = self.session.agent.supports_full_chat();
+        let current = supports_full && self.session.full_access;
+        let title = if current {
+            "Acesso: completo"
+        } else {
+            "Acesso: padrão do agente"
+        };
+        let view = cx.weak_entity();
+        Button::new("chat-access")
+            .small()
+            .ghost()
+            .rounded(px(7.))
+            .h(px(26.))
+            .px(px(7.))
+            .text_color(rgb(if current { GIT_MODIFIED } else { MUTED }))
+            .icon(Icon::empty().path(if current { "icons/shield-alert.svg" } else { "icons/shield.svg" }))
+            .label(if current { "Acesso completo" } else { "Acesso padrão" })
+            .dropdown_caret(true)
+            .accessibility_label(title)
+            .tooltip(title)
+            .dropdown_menu_with_anchor(Anchor::BottomLeft, move |menu, _, _| {
+                let mut menu = menu.min_w(px(290.)).label("Permissões do agente").check_side(Side::Right).separator();
+                for (full, label, glyph, description) in [
+                    (false, "Padrão do agente", "icons/shield.svg", "Segue as regras de aprovação do agente."),
+                    (true, "Acesso completo", "icons/shield-alert.svg", if supports_full {
+                        "Pode agir sem pedir aprovação."
+                    } else { "Disponível somente no terminal deste agente." }),
+                ] {
+                    let item = PopupMenuItem::element(move |_, _| {
+                        div().flex().items_center().gap(px(10.)).py(px(5.))
+                            .child(svg().path(glyph).size(px(16.)).flex_none()
+                                .text_color(rgb(if full && supports_full { GIT_MODIFIED } else { MUTED })))
+                            .child(div().flex().flex_col()
+                                .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(label))
+                                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(description)))
+                    }).accessibility_label(label).checked(full == current);
+                    menu = menu.item(if full && !supports_full {
+                        item.disabled(true)
+                    } else if full != current {
+                        let view = view.clone();
+                        item.on_click(move |_, _, cx| {
+                            let _ = view.update(cx, |_, cx| cx.emit(ChangeAccess(full)));
+                        })
+                    } else {
+                        item
+                    });
+                }
+                if !supports_full {
+                    return menu;
+                }
+                menu.separator().label("Trocar salva a escolha e abre outro chat.")
+            })
     }
 
     pub(super) fn advanced_toggle(&self, cx: &Context<Self>) -> impl IntoElement {

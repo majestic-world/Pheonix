@@ -23,6 +23,7 @@ pub(crate) enum Content {
         tool: &'static str,
         view: Entity<ChatView>,
         _closed: Subscription,
+        _access: Subscription,
     },
     File {
         path: PathBuf,

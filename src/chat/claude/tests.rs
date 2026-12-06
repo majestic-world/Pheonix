@@ -3,11 +3,22 @@ use crate::chat::prompt::mixed_fixture;
 
 fn driver() -> (Driver, Wire, async_channel::Receiver<Event>) {
     let (io, events) = Wire::test();
-    (Driver::new(Agent::Claude, Path::new(".")), io, events)
+    (Driver::new(false), io, events)
 }
 
 fn success(id: &Value, data: Value) -> Value {
     json!({"type":"control_response","response":{"request_id":id,"subtype":"success","response":data}})
+}
+
+#[test]
+fn refused_native_permission_mode_closes_full_chat_before_ready() {
+    let mut d = Driver::new(true);
+    let (mut io, events) = Wire::test();
+    d.start(&mut io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(success(&init["request_id"], json!({"current_permission_mode":"plan"})), &mut io);
+    assert!(matches!(events.try_recv(), Ok(Event::Closed(message)) if message.contains("acesso total")));
+    assert!(!io.ready);
 }
 
 #[test]

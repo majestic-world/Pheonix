@@ -1,3 +1,4 @@
+use crate::chat::Agent;
 use crate::paste::ImagePaste;
 use gpui::Image;
 use std::cell::RefCell;
@@ -68,7 +69,7 @@ impl Session {
     pub fn running(&self) -> bool {
         self.exit.lock().unwrap().is_none()
     }
-    pub fn open(program: &std::ffi::OsStr, directory: &Path, size: Size) -> Result<Self> {
+    pub fn open(program: &std::ffi::OsStr, directory: &Path, size: Size, full_agent: Option<Agent>) -> Result<Self> {
         anyhow::ensure!(
             directory.is_dir(),
             "Directory unavailable: {}",
@@ -80,6 +81,9 @@ impl Session {
         let mut read = pair.master.try_clone_reader()?;
         let mut write = pair.master.take_writer()?;
         let mut cmd = CommandBuilder::new(exe);
+        if let Some(agent) = full_agent {
+            cmd.args(agent.full_terminal_args());
+        }
         cmd.cwd(directory);
         cmd.env("TERM", "xterm-256color");
         let mut child = pair.slave.spawn_command(cmd)?;

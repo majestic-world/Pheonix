@@ -95,6 +95,10 @@ struct Phoenix {
 }
 impl Phoenix {
     fn launch(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
+        self.launch_mode(index, self.prefs.agent_chat, w, cx);
+    }
+
+    fn launch_mode(&mut self, index: usize, chat: bool, w: &mut Window, cx: &mut Context<Self>) {
         if self.removing.as_ref().is_some_and(|p| {
             self.directory
                 .ancestors()
@@ -124,15 +128,23 @@ impl Phoenix {
             },
             None => default.into(),
         };
-        if self.prefs.agent_chat && let Some(agent) = chat::Agent::for_command(default) {
-            match chat::ChatSession::open(agent, &program, &self.directory) {
+        let agent = chat::Agent::for_command(default);
+        let full_access = self.prefs.full_access_agents.contains(default);
+        if chat && let Some(agent) = agent {
+            // The preference is terminal-only when the agent has no native chat mode for it.
+            match chat::ChatSession::open(agent, &program, &self.directory, full_access && agent.supports_full_chat()) {
                 Ok(session) => {
                     let view = cx.new(|cx| chat_view::ChatView::new(name, session, w, cx));
                     let closed = cx.subscribe(&view, |_, _, _: &chat_view::ChatClosed, cx| cx.notify());
+                    let access = cx.subscribe_in(&view, w, move |v, source, event: &chat_view::ChangeAccess, w, cx| {
+                        if v.active_chat() == Some(&source) {
+                            v.change_agent_access(index, event.0, true, w, cx);
+                        }
+                    });
                     self.next += 1;
                     self.tabs.push(tabs::Tab {
                         id: self.next,
-                        content: tabs::Content::Chat { tool: name, view, _closed: closed },
+                        content: tabs::Content::Chat { tool: name, view, _closed: closed, _access: access },
                     });
                     self.activate_tab(self.next, w, cx);
                 }
@@ -141,7 +153,7 @@ impl Phoenix {
             cx.notify();
             return;
         }
-        let opened = Session::open(&program, &self.directory, self.size);
+        let opened = Session::open(&program, &self.directory, self.size, agent.filter(|_| full_access));
         self.notice = fallback.unwrap_or_default();
         match opened {
             Ok(session) => {

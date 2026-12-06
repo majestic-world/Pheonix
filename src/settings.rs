@@ -1,7 +1,7 @@
 //! The preferences page, shown in the center panel: PowerShell family, where new
 //! worktrees go, CLI paths and (later) the theme.
 use crate::{
-    Phoenix,
+    Phoenix, TOOLS, modal::confirm,
     shell::{self, Family},
     theme::*,
     workspace::action,
@@ -141,6 +141,57 @@ impl Phoenix {
                 })));
         }
         modes
+    }
+
+    pub(crate) fn change_agent_access(
+        &mut self, index: usize, enabled: bool, open_chat: bool, w: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let (name, command) = TOOLS[index];
+        let supports_chat = crate::chat::Agent::for_command(command).is_some_and(|a| a.supports_full_chat());
+        let apply = move |v: &mut Phoenix, w: &mut Window, cx: &mut Context<Phoenix>| {
+            match v.prefs.set_full_access(command, enabled) {
+                Ok(()) if open_chat => v.launch_mode(index, true, w, cx),
+                Ok(()) => {}
+                Err(error) => v.notice = format!("Não foi possível salvar as permissões de {name}: {error:#}"),
+            }
+            cx.notify();
+        };
+        if enabled {
+            let next = if open_chat { "Uma nova conversa será aberta. A atual não muda. " } else { "" };
+            let scope = if supports_chat { "no terminal e no chat" } else { "somente no terminal" };
+            confirm(
+                &format!("Ativar acesso completo para {name}?"),
+                &format!("{next}Novas sessões de {name} em qualquer projeto, {scope}, poderão executar comandos e acessar arquivos e rede com as permissões da sua conta, sem pedir aprovação. Use apenas em projetos de confiança."),
+                "Ativar acesso completo", true, w, cx, apply,
+            );
+        } else {
+            apply(self, w, cx);
+        }
+    }
+
+    fn agent_access_card(&self, cx: &Context<Self>) -> Div {
+        let mut rows = div().flex().flex_col();
+        for (index, &(name, command)) in TOOLS.iter().enumerate().skip(1) {
+            let on = self.prefs.full_access_agents.contains(command);
+            let terminal_only = crate::chat::Agent::for_command(command).is_none_or(|a| !a.supports_full_chat());
+            rows = rows.child(
+                div().id(("agent-access", index)).role(Role::Switch)
+                    .aria_label(format!("Acesso completo: {name}"))
+                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
+                    .tab_index(0).flex().items_center().justify_between()
+                    .px(px(10.)).py(px(7.)).rounded(px(6.)).cursor_pointer()
+                    .hover(|s| s.bg(rgb(SELECTED))).focus_visible(|s| s.bg(rgb(SELECTED)))
+                    .on_click(cx.listener(move |v, _, w, cx| v.change_agent_access(index, !on, false, w, cx)))
+                    .child(div().flex().items_center().gap(px(8.))
+                        .child(div().text_size(px(13.)).child(name))
+                        .when(terminal_only, |d| d.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Somente no terminal"))))
+                    .child(div().w(px(30.)).h(px(17.)).rounded_full().px(px(3.))
+                        .flex().items_center().when(on, |s| s.justify_end())
+                        .bg(rgb(if on { WARNING } else { SELECTED }))
+                        .child(div().size(px(11.)).rounded_full().bg(rgb(if on { PANEL } else { MUTED })))),
+            );
+        }
+        card("Acesso completo", "Desligado: o agente segue suas próprias regras de aprovação. A escolha vale para novas sessões em todos os projetos. No chat, depende do suporte nativo do agente.").child(rows)
     }
 
     fn powershell_card(&self, cx: &Context<Self>) -> Div {
@@ -423,6 +474,7 @@ impl Phoenix {
                             ),
                     )
                     .child(self.agent_mode_card(cx))
+                    .child(self.agent_access_card(cx))
                     .child(self.powershell_card(cx))
                     .child(self.worktree_card(cx))
                     .child(

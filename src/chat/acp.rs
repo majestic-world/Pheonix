@@ -577,10 +577,6 @@ impl Driver {
 }
 
 impl Protocol for Driver {
-    fn args(&self) -> Vec<String> {
-        vec!["acp".into()]
-    }
-
     fn start(&mut self, io: &mut Wire) {
         if !self.cwd.is_absolute() {
             match std::path::absolute(&self.cwd) {
