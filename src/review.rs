@@ -12,18 +12,24 @@ use std::path::PathBuf;
 
 pub struct Review {
     pub folder: PathBuf,
-    repo: Option<Snapshot>,
+    pub(crate) repo: Option<Snapshot>,
+    pub(crate) trees: crate::worktrees::Trees,
     diff: Option<Entity<DiffState>>,
     message: Entity<InputState>,
     selected: Option<Change>,
-    info: String,
+    pub(crate) info: String,
     expanded: bool,
     split: bool,
     request: u64,
-    busy: bool,
+    pub(crate) busy: bool,
 }
 impl Review {
-    pub fn new(folder: PathBuf, w: &mut Window, cx: &mut Context<Self>) -> Self {
+    pub fn new(
+        folder: PathBuf,
+        owner: WeakEntity<crate::Phoenix>,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let message = cx.new(|cx| InputState::new(w, cx).placeholder("Commit message"));
         cx.observe_window_activation(w, |v, w, cx| {
             if w.is_window_active() && v.expanded && !v.busy {
@@ -33,6 +39,7 @@ impl Review {
         .detach();
         let mut v = Self {
             folder,
+            trees: crate::worktrees::Trees::new(owner, w, cx),
             repo: None,
             diff: None,
             message,
@@ -46,20 +53,30 @@ impl Review {
         v.refresh(cx);
         v
     }
-    fn refresh(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.busy {
             return;
         }
         self.busy = true;
         self.request += 1;
         let folder = self.folder.clone();
-        let task = cx.background_spawn(async move { Snapshot::load(&folder) });
+        let open = self.trees.open;
+        let task = cx.background_spawn(async move {
+            let repo = Snapshot::load(&folder)?;
+            let rows = if open {
+                crate::worktrees::list(&repo.root)?
+            } else {
+                Vec::new()
+            };
+            Ok::<_, anyhow::Error>((repo, rows))
+        });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |v, cx| {
                 v.busy = false;
                 match result {
-                    Ok(repo) => {
+                    Ok((repo, rows)) => {
+                        v.trees.rows = rows;
                         v.repo = Some(repo);
                         if let Some(c) = v.selected.clone() {
                             if v.repo.as_ref().is_some_and(|r| r.files.contains(&c)) {
@@ -114,7 +131,7 @@ impl Review {
         .detach();
         cx.notify();
     }
-    fn modify(
+    pub(crate) fn modify(
         &mut self,
         cx: &mut Context<Self>,
         f: impl FnOnce() -> Result<String> + Send + 'static,
@@ -167,6 +184,18 @@ impl Render for Review {
                 }),
             ))
             .child(title);
+        if self.repo.is_some() {
+            bar = bar.child(action(
+                "trees",
+                "Worktrees",
+                cx.listener(|v, _, _, cx| {
+                    v.trees.open = !v.trees.open;
+                    v.expanded = true;
+                    v.refresh(cx);
+                    cx.notify();
+                }),
+            ));
+        }
         let mut panel = div().flex().flex_col().gap_1();
         if !self.expanded {
             return panel.child(bar);
@@ -177,6 +206,9 @@ impl Render for Review {
             cx.listener(|v, _, _, cx| v.refresh(cx)),
         ));
         panel = panel.child(bar);
+        if self.trees.open {
+            panel = panel.child(self.trees_view(cx));
+        }
         let Some(repo) = &self.repo else { return panel };
         let mut changes = div().id("changes").w(px(260.)).h_full().overflow_y_scroll();
         for (i, c) in repo.files.iter().enumerate() {

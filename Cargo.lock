@@ -4636,6 +4636,7 @@ dependencies = [
  "gpui-pre-platform",
  "portable-pty",
  "rfd",
+ "same-file",
  "serde",
  "serde_json",
  "tempfile",

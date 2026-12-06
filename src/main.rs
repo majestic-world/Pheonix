@@ -5,6 +5,7 @@ mod review;
 mod session;
 mod surface;
 mod workspace;
+mod worktrees;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
@@ -33,9 +34,19 @@ struct Phoenix {
     settings: bool,
     notice: String,
     review: Option<Entity<review::Review>>,
+    removing: Option<PathBuf>,
 }
 impl Phoenix {
     fn launch(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.removing.as_ref().is_some_and(|p| {
+            self.directory
+                .ancestors()
+                .any(|a| same_file::is_same_file(a, p).unwrap_or(true))
+        }) {
+            self.notice = "Worktree removal in progress".into();
+            cx.notify();
+            return;
+        }
         let (name, default) = TOOLS[index];
         let program = self.prefs.programs[index]
             .as_ref()
@@ -75,7 +86,9 @@ impl Phoenix {
         cx.notify();
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.focus.is_focused(window) { return; }
+        if !self.focus.is_focused(window) {
+            return;
+        }
         let k = &event.keystroke;
         if event.prefer_character_input && k.key_char.is_some() {
             return;
@@ -152,8 +165,9 @@ impl Render for Phoenix {
             .as_ref()
             .is_none_or(|r| r.read(cx).folder != self.directory)
         {
+            let owner = cx.weak_entity();
             self.review =
-                Some(cx.new(|cx| review::Review::new(self.directory.clone(), window, cx)));
+                Some(cx.new(|cx| review::Review::new(self.directory.clone(), owner, window, cx)));
         }
         let body = self.surface(cx);
         let mut status = self.label.clone();
@@ -208,53 +222,56 @@ impl Render for Phoenix {
     }
 }
 fn main() {
-    gpui_platform::application().with_assets(gpui_kit::assets::Assets).run(|cx| {
-        gpui_kit::init(cx);
-        cx.on_window_closed(|cx, _| {
-            if cx.windows().is_empty() {
-                cx.quit();
-            }
-        })
-        .detach();
-        gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
-            window.set_window_title("Phoenix IDE");
-            cx.new(|cx| {
-                let focus = cx.focus_handle();
-                window.focus(&focus, cx);
-                let loaded = workspace::Preferences::load();
-                let notice = loaded
-                    .as_ref()
-                    .err()
-                    .map(|e| format!("Preferences unavailable: {e}"))
-                    .unwrap_or_default();
-                let prefs = loaded.unwrap_or_default();
-                let weak: WeakEntity<Phoenix> = cx.weak_entity();
-                window.on_window_should_close(cx, move |_, cx| {
-                    weak.upgrade().is_none_or(|e| e.read(cx).may_exit())
-                });
-                Phoenix {
-                    focus,
-                    directory: prefs
-                        .current
-                        .clone()
-                        .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
-                    prefs,
-                    review: None,
-                    tabs: Vec::new(),
-                    active: 0,
-                    next: 0,
-                    settings: false,
-                    notice,
-                    session: None,
-                    label: "Choose a terminal".into(),
-                    size: Size(80, 24),
-                    composing: String::new(),
-                    origin: Point::default(),
-                    advance: 8.,
+    gpui_platform::application()
+        .with_assets(gpui_kit::assets::Assets)
+        .run(|cx| {
+            gpui_kit::init(cx);
+            cx.on_window_closed(|cx, _| {
+                if cx.windows().is_empty() {
+                    cx.quit();
                 }
             })
-        })
-        .expect("open Phoenix window");
-        cx.activate(true);
-    });
+            .detach();
+            gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                window.set_window_title("Phoenix IDE");
+                cx.new(|cx| {
+                    let focus = cx.focus_handle();
+                    window.focus(&focus, cx);
+                    let loaded = workspace::Preferences::load();
+                    let notice = loaded
+                        .as_ref()
+                        .err()
+                        .map(|e| format!("Preferences unavailable: {e}"))
+                        .unwrap_or_default();
+                    let prefs = loaded.unwrap_or_default();
+                    let weak: WeakEntity<Phoenix> = cx.weak_entity();
+                    window.on_window_should_close(cx, move |_, cx| {
+                        weak.upgrade().is_none_or(|e| e.read(cx).may_exit())
+                    });
+                    Phoenix {
+                        focus,
+                        removing: None,
+                        directory: prefs
+                            .current
+                            .clone()
+                            .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
+                        prefs,
+                        review: None,
+                        tabs: Vec::new(),
+                        active: 0,
+                        next: 0,
+                        settings: false,
+                        notice,
+                        session: None,
+                        label: "Choose a terminal".into(),
+                        size: Size(80, 24),
+                        composing: String::new(),
+                        origin: Point::default(),
+                        advance: 8.,
+                    }
+                })
+            })
+            .expect("open Phoenix window");
+            cx.activate(true);
+        });
 }
