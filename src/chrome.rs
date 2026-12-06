@@ -7,15 +7,46 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::tooltip::Tooltip;
-use std::cell::Cell;
-use std::sync::atomic::Ordering;
+use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
+use std::sync::{Arc, atomic::Ordering};
 
-const TOOLS_STYLE: [(&str, u32, u32); 4] = [
-    ("icons/terminal.svg", 0x9bc7ed, 0x1d2a35),
-    ("icons/code.svg", 0x9cd1bd, 0x1c2c26),
-    ("icons/asterisk.svg", 0xe4ad95, 0x312521),
-    ("icons/orbit.svg", ACCENT, 0x2a2639),
+/// Official marks, in TOOLS order.
+const TOOL_SVGS: [&str; 4] = [
+    include_str!("../assets/icons/powershell.svg"),
+    include_str!("../assets/icons/codex.svg"),
+    include_str!("../assets/icons/claude.svg"),
+    include_str!("../assets/icons/omp.svg"),
 ];
+/// Launcher tiles, tinted toward each mark's brand color.
+const TOOL_TILES: [u32; 4] = [0x1b2536, 0x2b2c33, 0x30231e, 0x261d33];
+
+thread_local! {
+    static TOOL_LOGOS: RefCell<HashMap<(usize, u32), Arc<Image>>> = RefCell::default();
+}
+
+/// GPUI rasterizes an SVG image at its intrinsic size and samples it without mipmaps, so each
+/// mark is rasterized at exactly the device pixels it covers instead of being scaled down.
+fn tool_logo(index: usize, dimension: f32, scale: f32) -> Img {
+    let device = (dimension * scale).round() as u32;
+    let image = TOOL_LOGOS.with_borrow_mut(|cache| {
+        cache
+            .entry((index, device))
+            .or_insert_with(|| {
+                let svg = TOOL_SVGS[index].replacen(
+                    "<svg ",
+                    &format!("<svg width=\"{device}\" height=\"{device}\" "),
+                    1,
+                );
+                Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
+            })
+            .clone()
+    });
+    img(image)
+        .size(px(dimension))
+        .flex_none()
+        .object_fit(ObjectFit::Contain)
+}
 
 fn icon(path: &'static str, color: u32, dimension: f32) -> Svg {
     svg()
@@ -51,15 +82,14 @@ fn tool_button(
         .child(icon(path, if active { TEXT } else { MUTED }, 16.))
 }
 
-fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Stateful<Div> {
+fn workspace_tab(tab: &Tab, selected: bool, scale: f32, cx: &Context<Phoenix>) -> Stateful<Div> {
     let id = tab.id;
-    let (title, label, tip, glyph, color, terminal, exited) = match &tab.content {
+    let (title, label, tip, glyph, terminal, exited) = match &tab.content {
         Content::File { path, title, .. } => (
             title.clone(),
             format!("Arquivo: {title}"),
             path.display().to_string(),
-            "icons/file-text.svg",
-            ACCENT,
+            icon("icons/file-text.svg", ACCENT, 14.).into_any_element(),
             false,
             false,
         ),
@@ -67,8 +97,7 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Stateful<D
             title.clone(),
             format!("Comparação: {title}"),
             path.clone(),
-            "icons/git-compare.svg",
-            0x9bc6b4,
+            icon("icons/git-compare.svg", 0x9bc6b4, 14.).into_any_element(),
             false,
             false,
         ),
@@ -83,8 +112,7 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Stateful<D
                 SharedString::from(*tool),
                 format!("Sessão {id}: {tool}"),
                 format!("{tool} #{id} · {state}"),
-                TOOLS_STYLE[i].0,
-                TOOLS_STYLE[i].1,
+                tool_logo(i, 14., scale).into_any_element(),
                 true,
                 exited,
             )
@@ -123,7 +151,7 @@ fn workspace_tab(tab: &Tab, selected: bool, cx: &Context<Phoenix>) -> Stateful<D
                 .focus_visible(|d| d.bg(rgb(FOCUS)))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .on_click(cx.listener(move |v, _, w, cx| v.activate_tab(id, w, cx)))
-                .child(icon(glyph, color, 14.))
+                .child(glyph)
                 .child(div().min_w_0().truncate().child(title))
                 .when(exited, |d| {
                     d.child(
@@ -222,7 +250,7 @@ impl Phoenix {
         }
     }
 
-    fn launchpad(&self, cx: &Context<Self>) -> Div {
+    fn launchpad(&self, scale: f32, cx: &Context<Self>) -> Div {
         let mut list = div()
             .flex()
             .flex_col()
@@ -234,7 +262,7 @@ impl Phoenix {
             .border_color(rgb(LINE))
             .bg(rgb(RAISED));
         for (i, (name, bin)) in TOOLS.iter().enumerate() {
-            let (glyph, color, base) = TOOLS_STYLE[i];
+            let tile = TOOL_TILES[i];
             list = list.child(
                 div()
                     .id(("launch", i))
@@ -257,8 +285,8 @@ impl Phoenix {
                             .items_center()
                             .justify_center()
                             .rounded(px(10.))
-                            .bg(rgb(base))
-                            .child(icon(glyph, color, 18.)),
+                            .bg(rgb(tile))
+                            .child(tool_logo(i, 20., scale)),
                     )
                     .child(
                         div()
@@ -405,7 +433,7 @@ impl Phoenix {
             if selected && revealed.replace(selection) != selection {
                 scroll.scroll_to_item(index);
             }
-            strip = strip.child(workspace_tab(tab, selected, cx));
+            strip = strip.child(workspace_tab(tab, selected, w.scale_factor(), cx));
         }
         let header = div()
             .flex()
@@ -491,7 +519,7 @@ impl Phoenix {
             .bg(rgb(PANEL))
             .overflow_hidden();
         let body = if launchpad {
-            body.child(self.launchpad(cx))
+            body.child(self.launchpad(w.scale_factor(), cx))
         } else if let Some(doc) = document {
             body.child(doc)
         } else if let Some(diff) = diff {
