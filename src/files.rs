@@ -167,23 +167,38 @@ pub fn rename(root: &Path, from: &Path, name: &str) -> io::Result<PathBuf> {
 /// Move `path` to the Recycle Bin, so a deletion can be undone from Windows.
 #[cfg(windows)]
 pub fn recycle(root: &Path, path: &Path) -> io::Result<()> {
-    let _guards = pinned_parent(root, path)?;
-    // SHFileOperation takes a list ending in two NULs.
-    let from: Vec<u16> = path.as_os_str().encode_wide().chain([0, 0]).collect();
-    let mut operation = SHFILEOPSTRUCTW {
-        wFunc: FO_DELETE,
-        pFrom: PCWSTR(from.as_ptr()),
-        fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-        ..Default::default()
-    };
-    let code = unsafe { SHFileOperationW(&mut operation) };
-    if code != 0 {
-        return Err(io::Error::other(format!(
-            "A Lixeira recusou a exclusão (código {code})."
-        )));
-    }
-    if operation.fAnyOperationsAborted.as_bool() {
-        return Err(io::Error::other("Exclusão cancelada."));
+    recycle_all(root, &[path.to_path_buf()])
+}
+
+/// Move `paths` to the Recycle Bin, a few hundred per shell operation.
+#[cfg(windows)]
+pub fn recycle_all(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
+    for batch in paths.chunks(256) {
+        let _guards = batch
+            .iter()
+            .map(|path| pinned_parent(root, path))
+            .collect::<io::Result<Vec<_>>>()?;
+        // SHFileOperation takes NUL-separated paths, the list ending in two NULs.
+        let from: Vec<u16> = batch
+            .iter()
+            .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
+            .chain([0])
+            .collect();
+        let mut operation = SHFILEOPSTRUCTW {
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(from.as_ptr()),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
+            ..Default::default()
+        };
+        let code = unsafe { SHFileOperationW(&mut operation) };
+        if code != 0 {
+            return Err(io::Error::other(format!(
+                "A Lixeira recusou a exclusão (código {code})."
+            )));
+        }
+        if operation.fAnyOperationsAborted.as_bool() {
+            return Err(io::Error::other("Exclusão cancelada."));
+        }
     }
     Ok(())
 }

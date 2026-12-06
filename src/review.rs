@@ -152,6 +152,8 @@ pub struct Review {
     /// The next read starts over instead of reusing the last snapshot, as the refresh
     /// button asks.
     fresh: bool,
+    /// The name field shown while creating a branch.
+    new_branch: Option<Entity<InputState>>,
 }
 
 impl Review {
@@ -217,6 +219,7 @@ impl Review {
             open_commit: None,
             commit_files: HashMap::new(),
             fresh: false,
+            new_branch: None,
         }
     }
 
@@ -332,9 +335,10 @@ impl Review {
                         if v.repo.is_none() {
                             v.info.clear();
                         }
-                        // A repository created since the last read also gives the
-                        // project its worktrees in the rail.
-                        let born = std::mem::take(&mut v.uninitialized);
+                        // A repository created, or a branch checked out, since the last
+                        // read also changes the project's worktrees in the rail.
+                        let moved = std::mem::take(&mut v.uninitialized)
+                            || v.repo.as_ref().is_some_and(|r| r.branch != repo.branch);
                         v.awaiting = None;
                         match watcher {
                             Some(Ok((watcher, events))) => {
@@ -357,7 +361,7 @@ impl Review {
                             }
                         }
                         let repo = Arc::new(repo);
-                        sync = Some((v.owner.clone(), v.folder.clone(), Arc::clone(&repo), born));
+                        sync = Some((v.owner.clone(), v.folder.clone(), Arc::clone(&repo), moved));
                         v.predicted = false;
                         v.repo = Some(repo);
                     }
@@ -389,13 +393,13 @@ impl Review {
                 }
                 cx.notify()
             });
-            if let Some((owner, folder, repo, born)) = sync {
+            if let Some((owner, folder, repo, moved)) = sync {
                 let _ = owner.update(cx, |p, cx| {
                     if p.directory == folder {
                         p.sync_diff(&repo, cx);
                     }
-                    if born && p.prefs.folders.contains(&folder) {
-                        p.load_trees(folder, cx);
+                    if moved {
+                        p.reload_trees_holding(&folder, cx);
                     }
                 });
             }
@@ -519,15 +523,51 @@ impl Review {
     /// Commit the prepared changes, or all of them when nothing is prepared, as VS Code
     /// does. Asked for while other Git work runs, it waits for that work to be confirmed.
     fn commit(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        self.commit_with(false, w, cx);
+    }
+
+    /// Fold the changes, and the message when one is written, into the last commit. An
+    /// already pushed commit is rewritten only after the user agrees.
+    fn amend(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = &self.repo else { return };
-        if repo.files.is_empty() || self.commit_waiting {
+        if !repo.head_published() {
+            return self.commit_with(true, w, cx);
+        }
+        confirm(
+            "Corrigir um commit já enviado?",
+            "O último commit já está no remoto. Corrigi-lo reescreve o histórico, e o próximo envio precisará de push forçado.",
+            "Corrigir mesmo assim",
+            true,
+            w,
+            cx,
+            |v, w, cx| v.commit_with(true, w, cx),
+        );
+    }
+
+    fn commit_with(&mut self, amend: bool, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        if self.commit_waiting {
             return;
         }
         let message = self.message.read(cx).value().to_string();
-        if message.trim().is_empty() {
-            self.info = "Escreva uma mensagem para criar o commit.".into();
-            cx.notify();
-            return;
+        if amend {
+            if !repo.has_commits() {
+                return;
+            }
+            if repo.files.is_empty() && message.trim().is_empty() {
+                self.info = "Escreva a nova mensagem ou altere arquivos para corrigir o último commit.".into();
+                cx.notify();
+                return;
+            }
+        } else {
+            if repo.files.is_empty() {
+                return;
+            }
+            if message.trim().is_empty() {
+                self.info = "Escreva uma mensagem para criar o commit.".into();
+                cx.notify();
+                return;
+            }
         }
         if self.busy || self.predicted || !self.queue.is_empty() {
             self.commit_waiting = true;
@@ -542,7 +582,7 @@ impl Review {
                     if ready {
                         let _ = this.update_in(cx, |v, w, cx| {
                             v.commit_waiting = false;
-                            v.commit(w, cx);
+                            v.commit_with(amend, w, cx);
                         });
                         return;
                     }
@@ -555,7 +595,9 @@ impl Review {
         let guard = repo.commit_guard();
         self.busy = true;
         self.revision += 1;
-        let task = cx.background_spawn(async move { repository::commit(&root, guard?, &message) });
+        let task = cx.background_spawn(async move {
+            repository::commit(&root, guard?, &message, amend)
+        });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
             let _ = this.update_in(cx, |v, w, cx| {
@@ -564,7 +606,7 @@ impl Review {
                     Ok(()) => {
                         // A failed commit keeps its message for another try.
                         v.message.update(cx, |input, cx| input.set_value("", w, cx));
-                        "Commit criado.".into()
+                        if amend { "Último commit corrigido." } else { "Commit criado." }.into()
                     }
                     Err(e) => format!("Falha na operação do Git: {e}"),
                 };
@@ -614,6 +656,112 @@ impl Review {
             repository::fetch(&root)?;
             Ok("Remoto atualizado.".into())
         });
+    }
+
+    /// Check out another branch; a remote one gets a local branch tracking it. Changes
+    /// that do not collide come along, as with `git switch`.
+    fn switch_branch(&mut self, name: String, remote: bool, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        self.info = format!("Trocando para {name}…");
+        self.modify(cx, move || {
+            repository::switch_branch(&root, &name, remote).map_err(|e| {
+                anyhow::anyhow!("{e}\nGuarde as alterações locais antes de trocar, se elas colidirem.")
+            })?;
+            Ok(String::new())
+        });
+    }
+
+    /// Show the name field for a new branch, which starts at HEAD.
+    fn start_new_branch(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let state = cx.new(|cx| InputState::new(w, cx).placeholder("Nome da nova branch"));
+        cx.subscribe_in(&state, w, |v, _, event: &InputEvent, _, cx| match event {
+            InputEvent::PressEnter { .. } => v.create_branch(cx),
+            InputEvent::Blur => v.cancel_new_branch(cx),
+            _ => {}
+        })
+        .detach();
+        state.update(cx, |s, cx| s.focus(w, cx));
+        self.new_branch = Some(state);
+        cx.notify();
+    }
+
+    fn cancel_new_branch(&mut self, cx: &mut Context<Self>) {
+        if self.new_branch.take().is_some() {
+            cx.notify();
+        }
+    }
+
+    fn create_branch(&mut self, cx: &mut Context<Self>) {
+        let (Some(state), Some(repo)) = (self.new_branch.take(), &self.repo) else { return };
+        let name = state.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return cx.notify();
+        }
+        let root = repo.root.clone();
+        self.info = format!("Criando {name}…");
+        self.modify(cx, move || {
+            repository::create_branch(&root, &name)?;
+            Ok(format!("Branch {name} criada."))
+        });
+    }
+
+    fn stash(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        self.modify(cx, move || {
+            repository::stash(&root)?;
+            Ok("Alterações guardadas.".into())
+        });
+    }
+
+    fn unstash(&mut self, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        self.modify(cx, move || {
+            repository::unstash(&root)?;
+            Ok("Alterações guardadas reaplicadas.".into())
+        });
+    }
+
+    /// Drop every unprepared change listed, after one confirmation.
+    fn discard_all(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(repo) = &self.repo else { return };
+        let changes: Vec<Change> = repo
+            .files
+            .iter()
+            .filter(|c| c.side == repository::Side::Worktree)
+            .cloned()
+            .collect();
+        if changes.is_empty() {
+            return;
+        }
+        let new = changes.iter().filter(|c| c.code == '?').count();
+        let recycled = match new {
+            1 => "1 arquivo novo irá para a Lixeira.".to_owned(),
+            n => format!("{n} arquivos novos irão para a Lixeira."),
+        };
+        let detail = match (changes.len() - new, new) {
+            (_, 0) => "As alterações não preparadas serão perdidas.".to_owned(),
+            (0, _) => recycled,
+            (_, _) => format!("As alterações não preparadas serão perdidas, e {recycled}"),
+        };
+        confirm(
+            "Descartar todas as alterações?",
+            &detail,
+            "Descartar tudo",
+            true,
+            w,
+            cx,
+            move |v, _, cx| {
+                let Some(repo) = &v.repo else { return };
+                let root = repo.root.clone();
+                v.modify(cx, move || {
+                    repository::discard_all(&root, &changes)?;
+                    Ok("Alterações descartadas.".into())
+                });
+            },
+        );
     }
 
     /// Read the repository from scratch, as the refresh button asks.
@@ -1043,6 +1191,8 @@ impl Review {
                             .tooltip(move |w, cx| Tooltip::new(root.clone()).build(w, cx))
                             .child(repo.branch.clone()),
                     )
+                    .child(self.branch_menu(repo, cx))
+                    .child(self.more_menu(repo, cx))
                     .child(
                         Button::new("refresh")
                             .ghost()
@@ -1053,6 +1203,18 @@ impl Review {
                             .on_click(cx.listener(|v, _, _, cx| v.reload(cx))),
                     ),
             )
+            .when_some(self.new_branch.clone(), |d, state| {
+                d.child(
+                    div()
+                        .pt(px(4.))
+                        .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
+                            if e.keystroke.key == "escape" {
+                                v.cancel_new_branch(cx);
+                            }
+                        }))
+                        .child(Input::new(&state).small()),
+                )
+            })
             .child(
                 div()
                     .flex()
@@ -1089,10 +1251,39 @@ impl Review {
             } else {
                 "Nada preparado: commita todas as alterações"
             };
-            primary_action("commit", "Commit", cx.listener(|v, _, w, cx| v.commit(w, cx)))
-                .aria_description(scope)
-                .tooltip(move |w, cx| Tooltip::new(scope).build(w, cx))
+            div()
                 .flex_1()
+                .flex()
+                .gap(px(2.))
+                .child(
+                    primary_action("commit", "Commit", cx.listener(|v, _, w, cx| v.commit(w, cx)))
+                        .aria_description(scope)
+                        .tooltip(move |w, cx| Tooltip::new(scope).build(w, cx))
+                        .flex_1(),
+                )
+                .when(repo.has_commits(), |d| {
+                    let this = cx.weak_entity();
+                    d.child(
+                        Button::new("commit-menu")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::ChevronDown)
+                            .accessibility_label("Mais opções de commit")
+                            .tooltip("Mais opções de commit")
+                            .cursor_pointer()
+                            .h_full()
+                            .w(px(28.))
+                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                                let this = this.clone();
+                                menu.item(
+                                    menu_entry("Corrigir último commit", "icons/pencil.svg", Entry::Normal)
+                                        .on_click(move |_, w, cx| {
+                                            let _ = this.update(cx, |v, cx| v.amend(w, cx));
+                                        }),
+                                )
+                            }),
+                    )
+                })
                 .into_any_element()
         };
         let push_label = match (&repo.upstream, &repo.remote) {
@@ -1201,6 +1392,14 @@ impl Review {
             };
             menu.separator()
                 .item(item("Fetch", "icons/refresh-cw.svg", Review::fetch))
+                .separator()
+                .item({
+                    let this = this.clone();
+                    menu_entry("Corrigir último commit", "icons/pencil.svg", Entry::Normal)
+                        .on_click(move |_, w, cx| {
+                            let _ = this.update(cx, |v, cx| v.amend(w, cx));
+                        })
+                })
         };
         div()
             .flex_none()
@@ -1236,6 +1435,107 @@ impl Review {
                             .dropdown_menu_with_anchor(Anchor::TopRight, menu),
                     ),
             )
+    }
+
+    /// The branch switcher: a new branch from HEAD, then the local branches and the
+    /// remote ones without a local branch yet.
+    fn branch_menu(&self, repo: &Snapshot, cx: &Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        let current = repo.branch.clone();
+        let local = repo.branches.clone();
+        let remote = repo.remote_branches.clone();
+        Button::new("git-branches")
+            .ghost()
+            .xsmall()
+            .icon(Icon::empty().path("icons/chevrons-up-down.svg"))
+            .accessibility_label("Trocar de branch")
+            .tooltip("Trocar de branch")
+            .cursor_pointer()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let switch = |name: &str, remote: bool| {
+                    let (this, name) = (this.clone(), name.to_owned());
+                    move |_: &ClickEvent, _: &mut Window, cx: &mut App| {
+                        let _ = this.update(cx, |v, cx| v.switch_branch(name.clone(), remote, cx));
+                    }
+                };
+                let create = this.clone();
+                let mut menu = menu.min_w(px(240.)).max_h(px(380.)).scrollable(true).item(
+                    menu_entry("Nova branch…", "icons/git-branch-plus.svg", Entry::Normal).on_click(
+                        move |_, w, cx| {
+                            let _ = create.update(cx, |v, cx| v.start_new_branch(w, cx));
+                        },
+                    ),
+                );
+                if !local.is_empty() {
+                    menu = menu.separator().label("Locais");
+                    for name in &local {
+                        menu = menu.item(if *name == current {
+                            menu_entry(name.clone(), "icons/check.svg", Entry::Normal)
+                        } else {
+                            menu_entry(name.clone(), "icons/git-branch.svg", Entry::Normal)
+                                .on_click(switch(name, false))
+                        });
+                    }
+                }
+                if !remote.is_empty() {
+                    menu = menu.separator().label("Remotas");
+                    for name in &remote {
+                        menu = menu.item(
+                            menu_entry(name.clone(), "icons/cloud.svg", Entry::Normal)
+                                .on_click(switch(name, true)),
+                        );
+                    }
+                }
+                menu
+            })
+    }
+
+    /// Branch, stash and discard commands that need no button of their own.
+    fn more_menu(&self, repo: &Snapshot, cx: &Context<Self>) -> impl IntoElement {
+        let this = cx.weak_entity();
+        let changed = !repo.files.is_empty();
+        let discardable = repo.files.iter().any(|c| c.side == repository::Side::Worktree);
+        let stashed = repo.stashed;
+        Button::new("git-more")
+            .ghost()
+            .xsmall()
+            .icon(Icon::empty().path("icons/ellipsis.svg"))
+            .accessibility_label("Mais ações do Git")
+            .tooltip("Mais ações")
+            .cursor_pointer()
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                let item = |label: &'static str,
+                            glyph: &'static str,
+                            entry: Entry,
+                            run: fn(&mut Review, &mut Window, &mut Context<Review>)| {
+                    let this = this.clone();
+                    menu_entry(label, glyph, entry).on_click(move |_, w, cx| {
+                        let _ = this.update(cx, |v, cx| run(v, w, cx));
+                    })
+                };
+                let enabled = |on: bool| if on { Entry::Normal } else { Entry::Disabled };
+                menu.min_w(px(260.))
+                    .item(item("Nova branch…", "icons/git-branch-plus.svg", Entry::Normal, |v, w, cx| {
+                        v.start_new_branch(w, cx)
+                    }))
+                    .separator()
+                    .item(item("Guardar alterações", "icons/archive.svg", enabled(changed), |v, _, cx| {
+                        v.stash(cx)
+                    }))
+                    .item(item(
+                        "Reaplicar alterações guardadas",
+                        "icons/archive-restore.svg",
+                        enabled(stashed),
+                        |v, _, cx| v.unstash(cx),
+                    ))
+                    .separator()
+                    .item(item(
+                        "Descartar todas as alterações",
+                        "icons/undo-2.svg",
+                        if discardable { Entry::Danger } else { Entry::Disabled },
+                        |v, w, cx| v.discard_all(w, cx),
+                    ))
+            })
     }
 }
 

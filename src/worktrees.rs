@@ -252,6 +252,22 @@ impl Phoenix {
         .detach();
     }
 
+    /// Re-read the worktrees of the project holding `folder`, after its repository was
+    /// created or another branch was checked out there.
+    pub fn reload_trees_holding(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let root = self.prefs.folders.iter().find(|root| {
+            root.as_path() == folder
+                || self
+                    .project_trees
+                    .get(*root)
+                    .and_then(|trees| trees.as_ref().ok())
+                    .is_some_and(|trees| trees.iter().any(|t| t.path == folder))
+        });
+        if let Some(root) = root.cloned() {
+            self.load_trees(root, cx);
+        }
+    }
+
     pub fn load_all_trees(&mut self, cx: &mut Context<Self>) {
         for root in self.prefs.folders.clone() {
             self.load_trees(root, cx);

@@ -12,9 +12,16 @@ use std::{
 };
 
 fn git(dir: &Path) -> Command {
+    let mut command = git_globbing(dir);
+    command.arg("--literal-pathspecs");
+    command
+}
+
+/// Git without `--literal-pathspecs`, for commands that pass their own pathspecs.
+fn git_globbing(dir: &Path) -> Command {
     let mut command = Command::new("git");
     command
-        .args(["--literal-pathspecs", "-c", "color.ui=false"])
+        .args(["-c", "color.ui=false"])
         .current_dir(dir)
         .creation_flags(0x08000000)
         .env("GIT_TERMINAL_PROMPT", "0")
@@ -23,7 +30,11 @@ fn git(dir: &Path) -> Command {
 }
 
 pub fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
-    let out = git(dir)
+    output(git(dir), args)
+}
+
+fn output(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
+    let out = command
         .args(args)
         .output()
         .context("Git unavailable: check the installation and PATH")?;
@@ -153,6 +164,8 @@ pub struct Snapshot {
     pub behind: u32,
     /// A remote to publish to when the branch has no upstream yet.
     pub remote: Option<String>,
+    /// At least one remote is configured.
+    pub has_remote: bool,
     /// Index changes first, then working-tree changes, each in Git's path order.
     pub files: Vec<Change>,
     pub base: Option<Base>,
@@ -163,6 +176,12 @@ pub struct Snapshot {
     pub history_loaded: bool,
     /// Commits on HEAD that no remote has, up to the history limit.
     pub unpushed: usize,
+    /// Local branches, by name.
+    pub branches: Vec<String>,
+    /// Remote-tracking branches without a local branch of the same name, e.g. `origin/x`.
+    pub remote_branches: Vec<String>,
+    /// A stash exists to reapply.
+    pub stashed: bool,
     index: Option<Vec<u8>>,
     head: Option<String>,
     history_key: HistoryKey,
@@ -318,7 +337,7 @@ struct RefEntry {
     oid: String,
 }
 
-/// Local and remote-tracking branches, read with a single `for-each-ref`.
+/// Local and remote-tracking branches and the stash, read with a single `for-each-ref`.
 fn read_refs(root: &Path) -> Result<Vec<RefEntry>> {
     let listing = text(
         root,
@@ -327,6 +346,7 @@ fn read_refs(root: &Path) -> Result<Vec<RefEntry>> {
             "--format=%(refname)%00%(symref)%00%(objectname)",
             "refs/heads",
             "refs/remotes",
+            "refs/stash",
         ],
     )?;
     Ok(listing
@@ -346,7 +366,7 @@ fn read_refs(root: &Path) -> Result<Vec<RefEntry>> {
 fn refs_fingerprint(refs: &[RefEntry], has_remote: bool) -> u64 {
     let mut hasher = DefaultHasher::new();
     has_remote.hash(&mut hasher);
-    for entry in refs {
+    for entry in refs.iter().filter(|r| r.name != "refs/stash") {
         entry.name.hash(&mut hasher);
         entry.oid.hash(&mut hasher);
     }
@@ -601,6 +621,21 @@ impl Snapshot {
             .then(|| remotes.iter().find(|&&r| r == "origin").or(remotes.first()))
             .flatten()
             .map(|r| r.to_string());
+        let branches: Vec<String> = refs
+            .iter()
+            .filter_map(|r| r.name.strip_prefix("refs/heads/"))
+            .map(str::to_owned)
+            .collect();
+        let remote_branches = refs
+            .iter()
+            .filter(|r| r.symref.is_empty())
+            .filter_map(|r| r.name.strip_prefix("refs/remotes/"))
+            .filter(|name| {
+                name.split_once('/')
+                    .is_some_and(|(_, local)| local != "HEAD" && !branches.iter().any(|b| b == local))
+            })
+            .map(str::to_owned)
+            .collect();
         Ok(Self {
             root,
             branch,
@@ -608,12 +643,16 @@ impl Snapshot {
             ahead: info.ahead,
             behind: info.behind,
             remote,
+            has_remote,
             files,
             base,
             committed,
             history,
             history_loaded,
             unpushed,
+            branches,
+            remote_branches,
+            stashed: refs.iter().any(|r| r.name == "refs/stash"),
             index,
             head,
             history_key,
@@ -623,6 +662,10 @@ impl Snapshot {
     /// The repository has at least one commit.
     pub fn has_commits(&self) -> bool {
         self.head.is_some()
+    }
+    /// The last commit is already on a remote, so amending it rewrites published history.
+    pub fn head_published(&self) -> bool {
+        self.has_remote && self.head.is_some() && self.unpushed == 0
     }
     /// What the user saw: the prepared changes (empty when nothing is staged) and HEAD.
     pub fn commit_guard(&self) -> Result<(Vec<u8>, Option<String>)> {
@@ -670,12 +713,16 @@ impl Snapshot {
             ahead: self.ahead,
             behind: self.behind,
             remote: self.remote.clone(),
+            has_remote: self.has_remote,
             files: index,
             base: self.base.clone(),
             committed: self.committed.clone(),
             history: self.history.clone(),
             history_loaded: self.history_loaded,
             unpushed: self.unpushed,
+            branches: self.branches.clone(),
+            remote_branches: self.remote_branches.clone(),
+            stashed: self.stashed,
             index: self.index.clone(),
             head: self.head.clone(),
             history_key: self.history_key.clone(),
@@ -837,14 +884,34 @@ pub fn unstage_all(dir: &Path) -> Result<()> {
 /// Drop a working-tree change: tracked files return to their prepared or committed
 /// content; new files go to the Recycle Bin, where they can still be recovered.
 pub fn discard(dir: &Path, c: &Change) -> Result<()> {
-    ensure!(c.side == Side::Worktree, "Só alterações não preparadas podem ser descartadas.");
-    match c.code {
-        '?' => crate::files::recycle(dir, &dir.join(&c.path))?,
-        'U' => bail!("Resolva o conflito antes de descartar a alteração."),
-        _ => {
-            run(dir, &["checkout", "--", &c.path])?;
-        }
+    discard_all(dir, std::slice::from_ref(c))
+}
+/// Drop the working-tree changes the user saw, as `discard` does for one.
+pub fn discard_all(dir: &Path, changes: &[Change]) -> Result<()> {
+    let working: Vec<&Change> = changes.iter().filter(|c| c.side == Side::Worktree).collect();
+    ensure!(
+        !working.is_empty() || changes.is_empty(),
+        "Só alterações não preparadas podem ser descartadas."
+    );
+    ensure!(
+        !working.iter().any(|c| c.code == 'U'),
+        "Resolva o conflito antes de descartar a alteração."
+    );
+    let tracked: Vec<&str> = working
+        .iter()
+        .filter(|c| c.code != '?')
+        .map(|c| c.path.as_str())
+        .collect();
+    // Batches keep each command line well under Windows' 32K-character limit.
+    for batch in tracked.chunks(100) {
+        run(dir, &[&["checkout", "--"][..], batch].concat())?;
     }
+    let new: Vec<PathBuf> = working
+        .iter()
+        .filter(|c| c.code == '?')
+        .map(|c| dir.join(&c.path))
+        .collect();
+    crate::files::recycle_all(dir, &new)?;
     Ok(())
 }
 /// Send the branch to its upstream, or publish it to `remote` and track it there.
@@ -866,9 +933,11 @@ pub fn fetch(dir: &Path) -> Result<()> {
     Ok(())
 }
 /// Commit the prepared changes, or every change when nothing is prepared, provided the
-/// index and HEAD still match what the user reviewed.
-pub fn commit(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str) -> Result<()> {
-    ensure!(!message.trim().is_empty(), "Escreva uma mensagem para criar o commit.");
+/// index and HEAD still match what the user reviewed. `amend` folds them into the last
+/// commit instead; an empty message then keeps that commit's message.
+pub fn commit(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str, amend: bool) -> Result<()> {
+    let message = message.trim();
+    ensure!(amend || !message.is_empty(), "Escreva uma mensagem para criar o commit.");
     ensure!(
         index_signature(dir)? == guard.0
             && text(dir, &["rev-parse", "--verify", "HEAD"]).ok() == guard.1,
@@ -877,7 +946,42 @@ pub fn commit(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str) -> Re
     if guard.0.is_empty() {
         run(dir, &["add", "-A"])?;
     }
-    run(dir, &["commit", "-m", message])?;
+    let mut args = vec!["commit"];
+    if amend {
+        args.push("--amend");
+    }
+    if message.is_empty() {
+        args.push("--no-edit");
+    } else {
+        args.extend(["-m", message]);
+    }
+    run(dir, &args)?;
+    Ok(())
+}
+/// Check out a local branch, or create a local branch tracking a remote one (`origin/x`).
+pub fn switch_branch(dir: &Path, name: &str, remote: bool) -> Result<()> {
+    if remote {
+        run(dir, &["switch", "--track", name])?;
+    } else {
+        run(dir, &["switch", name])?;
+    }
+    Ok(())
+}
+/// Create a branch at HEAD and check it out; the working tree comes along.
+pub fn create_branch(dir: &Path, name: &str) -> Result<()> {
+    run(dir, &["switch", "-c", name])?;
+    Ok(())
+}
+/// Put every uncommitted change, new files included, away on the stash.
+pub fn stash(dir: &Path) -> Result<()> {
+    // The stash saves new files through a pathspec of its own, which literal pathspecs
+    // would break: they would stay behind.
+    output(git_globbing(dir), &["stash", "push", "--include-untracked"])?;
+    Ok(())
+}
+/// Reapply the latest stash and drop it; on a conflict Git keeps it for another try.
+pub fn unstash(dir: &Path) -> Result<()> {
+    run(dir, &["stash", "pop"])?;
     Ok(())
 }
 
@@ -1044,6 +1148,67 @@ mod tests {
     }
 
     #[test]
+    fn branches_stash_discard_and_amend_change_the_repository() -> Result<()> {
+        let dir = tempdir()?;
+        let (origin, root) = (dir.path().join("origin.git"), dir.path().join("work"));
+        fs::create_dir_all(&root)?;
+        let git = |args: &[&str]| run(&root, args).map(drop);
+        run(dir.path(), &["init", "-q", "--bare", "-b", "main", origin.to_str().unwrap()])?;
+        git(&["init", "-q", "-b", "main"])?;
+        git(&["config", "user.name", "Phoenix"])?;
+        git(&["config", "user.email", "phoenix@example.invalid"])?;
+        git(&["config", "commit.gpgsign", "false"])?;
+        git(&["remote", "add", "origin", origin.to_str().unwrap()])?;
+        fs::write(root.join("a.txt"), "um\n")?;
+        git(&["add", "-A"])?;
+        git(&["commit", "-qm", "primeiro"])?;
+        git(&["push", "-q", "-u", "origin", "main"])?;
+
+        // A branch only on the remote is offered; switching to it tracks it locally.
+        git(&["push", "-q", "origin", "main:remota"])?;
+        git(&["fetch", "-q"])?;
+        let snapshot = Snapshot::load(&root, None, false)?;
+        assert_eq!(snapshot.branches, ["main"]);
+        assert_eq!(snapshot.remote_branches, ["origin/remota"]);
+        switch_branch(&root, "origin/remota", true)?;
+        let tracked = Snapshot::load(&root, None, false)?;
+        assert_eq!(tracked.branch, "remota");
+        assert_eq!(tracked.upstream.as_deref(), Some("origin/remota"));
+        assert!(tracked.remote_branches.is_empty());
+        create_branch(&root, "nova")?;
+        assert_eq!(Snapshot::load(&root, None, false)?.branch, "nova");
+
+        // Stashing puts edits and new files away until they are reapplied.
+        fs::write(root.join("a.txt"), "editado\n")?;
+        fs::write(root.join("novo.txt"), "x\n")?;
+        stash(&root)?;
+        let clean = Snapshot::load(&root, None, false)?;
+        assert!(clean.files.is_empty() && clean.stashed);
+        unstash(&root)?;
+        let back = Snapshot::load(&root, None, false)?;
+        assert_eq!(back.files.len(), 2);
+        assert!(!back.stashed);
+
+        // Discarding the edits restores the committed content. (New files would go to
+        // the real Recycle Bin, so the test leaves them out.)
+        let edits: Vec<Change> = back.files.iter().filter(|c| c.code != '?').cloned().collect();
+        discard_all(&root, &edits)?;
+        // core.autocrlf may check the file out with CRLF.
+        assert_eq!(fs::read_to_string(root.join("a.txt"))?.replace("\r\n", "\n"), "um\n");
+        fs::remove_file(root.join("novo.txt"))?;
+
+        // Amending folds a change into the pushed last commit and keeps its message.
+        fs::write(root.join("a.txt"), "corrigido\n")?;
+        let before = Snapshot::load(&root, None, false)?;
+        assert!(before.head_published());
+        commit(&root, before.commit_guard()?, "", true)?;
+        assert_eq!(text(&root, &["log", "-1", "--format=%s"])?, "primeiro");
+        assert_eq!(text(&root, &["show", "HEAD:a.txt"])?, "corrigido");
+        assert_eq!(text(&root, &["rev-list", "--count", "HEAD"])?, "1");
+        Ok(())
+    }
+
+    #[test]
     fn commit_takes_only_staged_changes_or_everything_when_none_are_staged() -> Result<()> {
         let repo = tempdir()?;
         let root = repo.path();
@@ -1057,7 +1222,7 @@ mod tests {
 
         // Nothing staged: both new files are committed, as VS Code's smart commit does.
         let snapshot = Snapshot::load(root, None, false)?;
-        commit(root, snapshot.commit_guard()?, "tudo")?;
+        commit(root, snapshot.commit_guard()?, "tudo", false)?;
         assert!(Snapshot::load(root, None, false)?.files.is_empty());
         assert_eq!(text(root, &["show", "--name-only", "--format=", "HEAD"])?, "a.txt\nb.txt");
 
@@ -1066,7 +1231,7 @@ mod tests {
         fs::write(root.join("b.txt"), "B\n")?;
         git(&["add", "a.txt"])?;
         let snapshot = Snapshot::load(root, None, false)?;
-        commit(root, snapshot.commit_guard()?, "só a")?;
+        commit(root, snapshot.commit_guard()?, "só a", false)?;
         assert_eq!(text(root, &["show", "--name-only", "--format=", "HEAD"])?, "a.txt");
         let left = Snapshot::load(root, None, false)?;
         assert_eq!(
@@ -1077,7 +1242,7 @@ mod tests {
         // A change staged after the user looked is not committed behind their back.
         let stale = Snapshot::load(root, None, false)?;
         git(&["add", "b.txt"])?;
-        assert!(commit(root, stale.commit_guard()?, "atrasado").is_err());
+        assert!(commit(root, stale.commit_guard()?, "atrasado", false).is_err());
         Ok(())
     }
 

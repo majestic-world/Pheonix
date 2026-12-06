@@ -73,12 +73,18 @@ pub(crate) enum Entry {
 
 /// A context-menu row in the app's style: a muted icon and a roomier label than the
 /// toolkit's default rows.
-pub(crate) fn menu_entry(label: &'static str, glyph: &'static str, entry: Entry) -> PopupMenuItem {
+pub(crate) fn menu_entry(
+    label: impl Into<SharedString>,
+    glyph: &'static str,
+    entry: Entry,
+) -> PopupMenuItem {
+    let label = label.into();
     let (text, tint) = match entry {
         Entry::Normal => (TEXT, MUTED),
         Entry::Danger => (GIT_DELETED, GIT_DELETED),
         Entry::Disabled => (FAINT, FAINT),
     };
+    let shown = label.clone();
     PopupMenuItem::element(move |_, _| {
         div()
             .flex()
@@ -90,7 +96,7 @@ pub(crate) fn menu_entry(label: &'static str, glyph: &'static str, entry: Entry)
             .text_size(px(13.))
             .text_color(rgb(text))
             .child(svg().path(glyph).size(px(15.)).flex_none().text_color(rgb(tint)))
-            .child(label)
+            .child(shown.clone())
     })
     .accessibility_label(label)
     .disabled(entry == Entry::Disabled)
