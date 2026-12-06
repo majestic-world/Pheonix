@@ -1,0 +1,508 @@
+use crate::{Phoenix, TOOLS, explorer::Explorer, review::Review};
+use gpui::{prelude::*, *};
+use gpui_kit::component::tooltip::Tooltip;
+use std::sync::atomic::Ordering;
+
+pub(crate) const CONSOLE: u32 = 0x141417;
+const FRAME: u32 = 0x101114;
+const PANEL: u32 = 0x19191e;
+const LINE: u32 = 0x313139;
+const TEXT: u32 = 0xececf0;
+const MUTED: u32 = 0xa5a6b2;
+const IRIS: u32 = 0xb8aaef;
+const TOOLS_STYLE: [(&str, u32, u32); 4] = [
+    ("icons/terminal.svg", 0x9bc7ed, 0x23303b),
+    ("icons/code.svg", 0x9cd1bd, 0x23342e),
+    ("icons/asterisk.svg", 0xe4ad95, 0x392b28),
+    ("icons/orbit.svg", IRIS, 0x302a3d),
+];
+
+fn icon(path: &'static str, color: u32, dimension: f32) -> Svg {
+    svg()
+        .path(path)
+        .size(px(dimension))
+        .flex_none()
+        .text_color(rgb(color))
+}
+
+fn tool_button(
+    id: &'static str,
+    title: &'static str,
+    path: &'static str,
+    active: bool,
+) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(title)
+        .size(px(30.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded_md()
+        .cursor_pointer()
+        .when(active, |d| d.bg(rgb(0x292830)))
+        .hover(|d| d.bg(rgb(0x36353e)))
+        .tooltip(move |w, cx| Tooltip::new(title).build(w, cx))
+        .child(icon(path, if active { TEXT } else { MUTED }, 16.))
+}
+
+// A small halftone flight silhouette, painted only in the session chooser.
+fn flight() -> impl IntoElement {
+    const WING: [&str; 15] = [
+        "                  ##                 ",
+        "                ####                 ",
+        "             ######                  ",
+        "           #######        ####       ",
+        "        #########       #######      ",
+        "      ###########    ########  ##    ",
+        "    #############  ########          ",
+        "        ################             ",
+        "       ##############                ",
+        "     ###########                     ",
+        "   ##########                        ",
+        "  ######  ##                         ",
+        " ####    ##                          ",
+        " ##      #                           ",
+        "#                                    ",
+    ];
+    canvas(
+        |_, _, _| (),
+        |b, _, w, _| {
+            let step = (f32::from(b.size.width) / 38.).min(4.4);
+            for (y, line) in WING.iter().enumerate() {
+                for (x, c) in line.bytes().enumerate() {
+                    let color = if c == b'#' {
+                        [0x776b9c, 0x9181bb, 0xac98d7, 0xc6b3e1][(x / 9).min(3)]
+                    } else if (x + y) % 3 == 0 {
+                        0x312e3b
+                    } else {
+                        continue;
+                    };
+                    let side = if c == b'#' { step * 0.72 } else { 1.2 };
+                    w.paint_quad(fill(
+                        Bounds::new(
+                            b.origin + point(px(x as f32 * step), px(y as f32 * step)),
+                            size(px(side), px(side)),
+                        ),
+                        rgb(color),
+                    ));
+                }
+            }
+        },
+    )
+    .w(px(162.))
+    .h(px(68.))
+    .flex_none()
+}
+
+impl Phoenix {
+    fn launchpad(&self, cx: &Context<Self>) -> Div {
+        let mut list = div()
+            .flex()
+            .flex_col()
+            .w_full()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .overflow_hidden();
+        for (i, (name, bin)) in TOOLS.iter().enumerate() {
+            let (glyph, color, base) = TOOLS_STYLE[i];
+            list = list.child(
+                div()
+                    .id(("launch", i))
+                    .role(Role::Button)
+                    .aria_label(format!("Abrir {name}"))
+                    .h(px(55.))
+                    .px_3()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .when(i > 0, |d| d.border_t_1().border_color(rgb(0x2b2b31)))
+                    .cursor_pointer()
+                    .hover(|d| d.bg(rgb(0x29282f)))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        w.focus(&v.focus, cx);
+                        v.launch(i, cx)
+                    }))
+                    .child(
+                        div()
+                            .size(px(32.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded_md()
+                            .bg(rgb(base))
+                            .child(icon(glyph, color, 18.)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(14.))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .child(*name),
+                    )
+                    .child(
+                        div()
+                            .font_family("Consolas")
+                            .text_size(px(12.))
+                            .text_color(rgb(MUTED))
+                            .child(*bin),
+                    )
+                    .child(
+                        div()
+                            .rounded_sm()
+                            .border_1()
+                            .border_color(rgb(0x39383f))
+                            .px_1()
+                            .text_size(px(11.))
+                            .text_color(rgb(MUTED))
+                            .child(format!("Ctrl {}", i + 1)),
+                    ),
+            );
+        }
+        div()
+            .absolute()
+            .inset_0()
+            .bg(rgb(CONSOLE))
+            .flex()
+            .items_center()
+            .justify_center()
+            .p_4()
+            .child(
+                div()
+                    .w_full()
+                    .max_w(px(470.))
+                    .flex()
+                    .flex_col()
+                    .gap_4()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_size(px(27.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Nova sessão"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(rgb(MUTED))
+                                            .child("Escolha o terminal ou agente."),
+                                    ),
+                            )
+                            .child(flight()),
+                    )
+                    .child(list),
+            )
+    }
+
+    pub(crate) fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        let width = f32::from(w.viewport_size().width);
+        let nav = self.show_nav.unwrap_or(width >= 780.);
+        let inspect = self.show_inspector.unwrap_or(width >= 1000.);
+        let compact = width < 780.;
+        if self.context_folder.as_ref() != Some(&self.directory) {
+            self.context_folder = Some(self.directory.clone());
+            self.review = None;
+            self.explorer = None;
+        }
+        let git_visible = inspect && self.git_tab;
+        if git_visible && self.review.is_none() {
+            let owner = cx.weak_entity();
+            self.review = Some(cx.new(|cx| Review::new(self.directory.clone(), owner, w, cx)));
+        }
+        if let Some(review) = &self.review {
+            review.update(cx, |r, cx| r.set_visible(git_visible, cx));
+        }
+        if inspect && !self.git_tab && self.explorer.is_none() {
+            self.explorer = Some(cx.new(|cx| Explorer::new(self.directory.clone(), w, cx)));
+        }
+        let name = self
+            .directory
+            .file_name()
+            .unwrap_or(self.directory.as_os_str())
+            .to_string_lossy()
+            .into_owned();
+        let session = self.session.as_ref();
+        let launchpad = session.is_none() || self.launcher_open;
+        let (status, light) = match session {
+            None => ("Sem sessão".to_string(), 0x83838e),
+            Some(s) => match s.exit.lock().unwrap().clone() {
+                Some(exit) => (exit, 0xcbac83),
+                None if s.ready.load(Ordering::Relaxed) => ("Em execução".into(), 0x91c4ad),
+                None => ("Iniciando".into(), 0xe0c68e),
+            },
+        };
+        let header = div()
+            .flex()
+            .items_center()
+            .h(px(51.))
+            .flex_none()
+            .gap_2()
+            .px_2()
+            .border_b_1()
+            .border_color(rgb(LINE))
+            .child(
+                tool_button(
+                    "side-nav",
+                    "Alternar navegação",
+                    "icons/panel-left.svg",
+                    nav,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.show_nav = Some(!nav);
+                    if compact && !nav {
+                        v.show_inspector = Some(false)
+                    }
+                    cx.notify()
+                })),
+            )
+            .child(
+                if let Some(i) = TOOLS
+                    .iter()
+                    .position(|(tool, _)| session.is_some() && *tool == self.label)
+                {
+                    let (glyph, color, base) = TOOLS_STYLE[i];
+                    div()
+                        .size(px(32.))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded_md()
+                        .bg(rgb(base))
+                        .child(icon(glyph, color, 18.))
+                } else {
+                    div()
+                        .flex_none()
+                        .child(icon("icons/folder-open.svg", MUTED, 15.))
+                },
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .when(session.is_some(), |d| {
+                        d.child(
+                            div()
+                                .text_size(px(15.))
+                                .font_weight(FontWeight::SEMIBOLD)
+                                .child(self.label.clone()),
+                        )
+                    })
+                    .child(
+                        div()
+                            .when(session.is_some(), |d| {
+                                d.text_size(px(11.)).text_color(rgb(MUTED))
+                            })
+                            .child(name),
+                    ),
+            )
+            .when(session.is_some(), |d| {
+                d.child(
+                    tool_button(
+                        "new-terminal",
+                        "Nova sessão",
+                        "icons/plus.svg",
+                        self.launcher_open,
+                    )
+                    .on_click(cx.listener(|v, _, w, cx| {
+                        v.launcher_open = !v.launcher_open;
+                        w.focus(&v.focus, cx);
+                        cx.notify()
+                    })),
+                )
+                .child(
+                    tool_button("close-terminal", "Encerrar sessão", "icons/x.svg", false)
+                        .on_click(cx.listener(|v, _, w, cx| v.close_active(w, cx))),
+                )
+            })
+            .child(
+                tool_button(
+                    "inspector",
+                    "Inspetor de arquivos e Git",
+                    "icons/panel-right.svg",
+                    inspect,
+                )
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.show_inspector = Some(!inspect);
+                    if compact && !inspect {
+                        v.show_nav = Some(false)
+                    }
+                    cx.notify()
+                })),
+            );
+        let console = div()
+            .id("console-area")
+            .role(Role::Group)
+            .aria_label("Área do terminal")
+            .relative()
+            .flex()
+            .flex_col()
+            .flex_1()
+            .min_h_0()
+            .p_2()
+            .bg(rgb(CONSOLE))
+            .overflow_hidden()
+            .child(self.surface(cx))
+            .when(launchpad, |d| d.child(self.launchpad(cx)));
+        let footer = div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .h(px(29.))
+            .px_3()
+            .gap_2()
+            .border_t_1()
+            .border_color(rgb(LINE))
+            .text_size(px(11.))
+            .text_color(rgb(MUTED))
+            .child(div().size(px(6.)).flex_none().rounded_full().bg(rgb(light)))
+            .child(status)
+            .when(session.is_some(), |d| d.child(format!("#{}", self.active)))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_right()
+                    .child(self.directory.display().to_string()),
+            );
+        let center = div()
+            .h_full()
+            .min_w_0()
+            .flex_1()
+            .flex()
+            .flex_col()
+            .rounded_lg()
+            .border_1()
+            .border_color(rgb(LINE))
+            .bg(rgb(PANEL))
+            .overflow_hidden()
+            .child(header)
+            .when(!self.notice.is_empty(), |d| {
+                d.child(
+                    div()
+                        .px_3()
+                        .py_1()
+                        .bg(rgb(0x342b23))
+                        .text_color(rgb(0xeacb9e))
+                        .child(self.notice.clone()),
+                )
+            })
+            .when(!self.composing.is_empty(), |d| {
+                d.child(div().px_3().child(self.composing.clone()))
+            })
+            .child(console)
+            .child(footer);
+        let mut layout = div()
+            .size_full()
+            .flex()
+            .p_1()
+            .gap_1()
+            .bg(rgb(FRAME))
+            .font_family("Segoe UI")
+            .text_color(rgb(TEXT))
+            .text_size(px(13.))
+            .overflow_hidden();
+        if nav {
+            layout = layout.child(
+                div()
+                    .w(px(if width < 1100. { 183. } else { 211. }))
+                    .flex_none()
+                    .h_full()
+                    .overflow_hidden()
+                    .child(self.workspace_bar(cx)),
+            );
+        }
+        layout = layout.child(center);
+        if inspect {
+            let mut bar = div()
+                .flex_none()
+                .flex()
+                .items_center()
+                .h(px(51.))
+                .gap_1()
+                .px_2()
+                .border_b_1()
+                .border_color(rgb(LINE));
+            for (git, label, glyph) in [
+                (false, "Arquivos", "icons/folder-tree.svg"),
+                (true, "Git", "icons/git-branch.svg"),
+            ] {
+                bar = bar.child(
+                    div()
+                        .id(label)
+                        .role(Role::Button)
+                        .aria_label(label)
+                        .cursor_pointer()
+                        .flex()
+                        .gap_2()
+                        .items_center()
+                        .rounded_md()
+                        .h(px(30.))
+                        .px_3()
+                        .when(git == self.git_tab, |d| {
+                            d.bg(rgb(0x302c39)).text_color(rgb(0xe6dcff))
+                        })
+                        .hover(|d| d.bg(rgb(0x34323b)))
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.git_tab = git;
+                            cx.notify()
+                        }))
+                        .child(icon(
+                            glyph,
+                            if git == self.git_tab { IRIS } else { MUTED },
+                            15.,
+                        ))
+                        .child(label),
+                );
+            }
+            let pane = div()
+                .flex()
+                .flex_col()
+                .h_full()
+                .w(px((width * 0.25).clamp(275., 355.)))
+                .flex_none()
+                .bg(rgb(PANEL))
+                .rounded_lg()
+                .border_1()
+                .border_color(rgb(LINE))
+                .overflow_hidden()
+                .child(bar)
+                .child(
+                    div()
+                        .flex()
+                        .flex_col()
+                        .flex_1()
+                        .min_h_0()
+                        .overflow_hidden()
+                        .when(git_visible, |d| {
+                            d.child(self.review.as_ref().unwrap().clone())
+                        })
+                        .when(!git_visible, |d| {
+                            d.child(self.explorer.as_ref().unwrap().clone())
+                        }),
+                );
+            layout = layout.child(pane);
+        }
+        layout
+    }
+}

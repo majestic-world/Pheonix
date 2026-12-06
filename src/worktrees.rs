@@ -7,24 +7,16 @@ use crate::{
 use anyhow::{Context as _, Result, ensure};
 use gpui::{prelude::*, *};
 use gpui_kit::component::input::{Input, InputState};
-use std::path::{Path, PathBuf};
+use std::{
+    ops::Range,
+    path::{Path, PathBuf},
+};
 #[derive(Clone)]
 pub struct Tree {
     path: PathBuf,
-    branch: String,
+    branch: Option<String>,
     primary: bool,
     locked: bool,
-}
-impl Tree {
-    fn label(&self) -> String {
-        format!(
-            "{} · {}{}{}",
-            self.branch,
-            self.path.display(),
-            if self.primary { " · primary" } else { "" },
-            if self.locked { " · locked" } else { "" }
-        )
-    }
 }
 pub fn list(root: &Path) -> Result<Vec<Tree>> {
     let raw = run(root, &["worktree", "list", "--porcelain", "-z"])?;
@@ -33,13 +25,13 @@ pub fn list(root: &Path) -> Result<Vec<Tree>> {
         if let Some(path) = field.strip_prefix("worktree ") {
             trees.push(Tree {
                 path: path.into(),
-                branch: "detached".into(),
+                branch: None,
                 primary: trees.is_empty(),
                 locked: false,
             });
         } else if let Some(t) = trees.last_mut() {
             if let Some(b) = field.strip_prefix("branch refs/heads/") {
-                t.branch = b.into()
+                t.branch = Some(b.into())
             } else if field == "locked" || field.starts_with("locked ") {
                 t.locked = true;
             }
@@ -48,14 +40,17 @@ pub fn list(root: &Path) -> Result<Vec<Tree>> {
     Ok(trees)
 }
 fn create(root: &Path, branch: &str, base: &str, dest: &Path, existing: bool) -> Result<()> {
-    ensure!(dest.is_absolute(), "Destination must be absolute");
+    ensure!(
+        dest.is_absolute(),
+        "O destino deve ser um caminho absoluto."
+    );
     ensure!(
         !branch.starts_with('-')
             && !branch.is_empty()
             && text(root, &["check-ref-format", "--branch", branch])? == branch,
-        "Invalid branch"
+        "Nome de branch inválido."
     );
-    let path = dest.to_str().context("Invalid destination")?;
+    let path = dest.to_str().context("Destino inválido.")?;
     if existing {
         run(
             root,
@@ -83,10 +78,10 @@ fn remove(root: &Path, target: &Tree) -> Result<()> {
     let current = list(root)?
         .into_iter()
         .find(|t| t.path == target.path && t.branch == target.branch)
-        .context("Worktree changed; refresh first")?;
+        .context("A worktree mudou. Atualize a lista antes de removê-la.")?;
     ensure!(
         !current.primary && !current.locked,
-        "Primary or locked worktree cannot be removed"
+        "A worktree principal ou bloqueada não pode ser removida."
     );
     ensure!(
         run(
@@ -94,7 +89,7 @@ fn remove(root: &Path, target: &Tree) -> Result<()> {
             &["status", "--porcelain=v1", "-z", "--untracked-files=all"]
         )?
         .is_empty(),
-        "Worktree contains changes or untracked files"
+        "A worktree contém alterações ou arquivos não rastreados."
     );
     run(
         root,
@@ -102,13 +97,14 @@ fn remove(root: &Path, target: &Tree) -> Result<()> {
             "worktree",
             "remove",
             "--",
-            current.path.to_str().context("Invalid path")?,
+            current.path.to_str().context("Caminho inválido.")?,
         ],
     )?;
     Ok(())
 }
 pub struct Trees {
     pub open: bool,
+    creating: bool,
     pub rows: Vec<Tree>,
     branch: Entity<InputState>,
     base: Entity<InputState>,
@@ -120,11 +116,11 @@ impl Trees {
     pub fn new(owner: WeakEntity<Phoenix>, w: &mut Window, cx: &mut App) -> Self {
         Self {
             open: false,
+            creating: false,
             rows: Vec::new(),
-            branch: cx.new(|cx| InputState::new(w, cx).placeholder("Branch name")),
+            branch: cx.new(|cx| InputState::new(w, cx).placeholder("Nome da branch")),
             base: cx.new(|cx| InputState::new(w, cx).placeholder("Base (HEAD)")),
-            dest: cx
-                .new(|cx| InputState::new(w, cx).placeholder("Destination (sibling by default)")),
+            dest: cx.new(|cx| InputState::new(w, cx).placeholder("Destino (opcional)")),
             existing: false,
             owner,
         }
@@ -132,34 +128,76 @@ impl Trees {
 }
 impl Review {
     pub fn trees_view(&self, cx: &Context<Self>) -> Div {
-        let mut view = div().flex().flex_col().gap_1();
-        let Some(repo) = &self.repo else { return view };
         let ts = &self.trees;
+        let mut view = div().flex().flex_col().flex_1().min_w_0().min_h_0();
+        let toggle = action(
+            "worktree-form",
+            if ts.creating {
+                "Voltar à lista"
+            } else {
+                "Nova worktree…"
+            },
+            cx.listener(|v, _, _, cx| {
+                v.trees.creating = !v.trees.creating;
+                cx.notify();
+            }),
+        );
+        view = view.child(div().flex().flex_shrink_0().px_3().py_2().child(toggle));
+        if !ts.creating {
+            return view.child(
+                uniform_list(
+                    "tree-list",
+                    ts.rows.len(),
+                    cx.processor(|v, range: Range<usize>, _, cx| {
+                        range.map(|i| v.tree_row(i, cx)).collect()
+                    }),
+                )
+                .min_h_0()
+                .min_w_0()
+                .flex_1(),
+            );
+        }
+        let mut modes = div().flex().flex_wrap().gap_1();
+        for (id, label, existing) in [
+            ("new-branch", "Nova branch", false),
+            ("existing-branch", "Branch existente", true),
+        ] {
+            modes = modes.child(
+                action(
+                    id,
+                    label,
+                    cx.listener(move |v, _, _, cx| {
+                        v.trees.existing = existing;
+                        cx.notify();
+                    }),
+                )
+                .when(ts.existing == existing, |b| {
+                    b.bg(rgb(0x302d3b)).text_color(rgb(0xb8aaef))
+                }),
+            );
+        }
         let mut form = div()
             .flex()
-            .gap_1()
-            .items_center()
-            .child(action(
-                "branch-mode",
-                if ts.existing {
-                    "Existing branch"
-                } else {
-                    "New branch"
-                },
-                cx.listener(|v, _, _, cx| {
-                    v.trees.existing = !v.trees.existing;
-                    cx.notify()
-                }),
-            ))
-            .child(div().w(px(170.)).child(Input::new(&ts.branch)));
+            .flex_col()
+            .px_3()
+            .py_2()
+            .gap_2()
+            .child(modes)
+            .child(Input::new(&ts.branch));
         if !ts.existing {
-            form = form.child(div().w(px(140.)).child(Input::new(&ts.base)));
+            form = form.child(Input::new(&ts.base));
         }
         form = form
-            .child(div().w(px(290.)).child(Input::new(&ts.dest)))
-            .child(action(
+            .child(Input::new(&ts.dest))
+            .child(
+                div()
+                    .text_xs()
+                    .text_color(rgb(0xa5a6b2))
+                    .child("Sem destino, a nova pasta fica ao lado do repositório."),
+            )
+            .child(div().flex().child(action(
                 "create-tree",
-                "Create worktree…",
+                "Criar worktree…",
                 cx.listener(|v, _, w, cx| {
                     if v.busy {
                         return;
@@ -185,65 +223,133 @@ impl Review {
                     };
                     let existing = v.trees.existing;
                     let detail = if existing {
-                        format!("Existing branch: {branch}")
+                        format!("Branch existente: {branch}")
                     } else {
-                        format!("New branch: {branch}\nBase: {base}")
+                        format!("Nova branch: {branch}\nBase: {base}")
                     };
                     confirm(
-                        "Create worktree?",
-                        &format!("{detail}\nDestination: {}", dest.display()),
+                        "Criar worktree?",
+                        &format!("{detail}\nDestino: {}", dest.display()),
                         w,
                         cx,
                         move |v, _, cx| {
                             v.modify(cx, move || {
                                 create(&root, &branch, &base, &dest, existing)?;
-                                Ok(format!("Created {}", dest.display()))
+                                Ok(format!("Worktree criada: {}", dest.display()))
                             });
                         },
                     );
                 }),
-            ));
-        view = view.child(form);
-        let mut rows = div().id("tree-list").max_h(px(180.)).overflow_y_scroll();
-        for (i, tree) in ts.rows.iter().enumerate() {
-            let path = tree.path.clone();
-            let mut row = div().flex().gap_1().items_center().child(action(
-                format!("open-tree-{i}"),
-                tree.label(),
-                cx.listener(move |v, _, _, cx| {
-                    if !v.busy {
-                        let _ = v.trees.owner.update(cx, |p, cx| p.choose(path.clone(), cx));
+            )));
+        view.child(
+            div()
+                .id("worktree-fields")
+                .overflow_y_scroll()
+                .flex_1()
+                .min_h_0()
+                .child(form),
+        )
+    }
+
+    fn tree_row(&self, i: usize, cx: &Context<Self>) -> Div {
+        let tree = &self.trees.rows[i];
+        let detail = if tree.primary && tree.locked {
+            "Principal · Bloqueada"
+        } else if tree.primary {
+            "Principal"
+        } else if tree.locked {
+            "Bloqueada"
+        } else {
+            ""
+        };
+        let row = div()
+            .h(px(96.))
+            .w_full()
+            .min_w_0()
+            .overflow_hidden()
+            .px_3()
+            .py_1()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_1()
+            .border_b_1()
+            .border_color(rgb(0x303139))
+            .child(
+                div()
+                    .flex()
+                    .min_w_0()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        div().min_w_0().flex_1().truncate().child(
+                            tree.branch
+                                .as_deref()
+                                .unwrap_or("HEAD destacado")
+                                .to_owned(),
+                        ),
+                    )
+                    .when(!detail.is_empty(), |b| {
+                        b.child(
+                            div()
+                                .flex_shrink_0()
+                                .text_xs()
+                                .text_color(rgb(0xb8aaef))
+                                .child(detail),
+                        )
+                    }),
+            )
+            .child(
+                div()
+                    .min_w_0()
+                    .truncate()
+                    .text_xs()
+                    .text_color(rgb(0xa5a6b2))
+                    .child(tree.path.display().to_string()),
+            );
+        let path = tree.path.clone();
+        let mut controls = div().flex().gap_2().child(action(
+            format!("open-tree-{i}"),
+            "Abrir",
+            cx.listener(move |v, _, _, cx| {
+                if !v.busy {
+                    let _ = v.trees.owner.update(cx, |p, cx| p.choose(path.clone(), cx));
+                }
+            }),
+        ));
+        if !tree.primary && !tree.locked {
+            let target = tree.clone();
+            controls = controls.child(action(
+                format!("remove-tree-{i}"),
+                "Remover…",
+                cx.listener(move |v, _, w, cx| {
+                    if v.busy {
+                        return;
                     }
-                }),
-            ));
-            if !tree.primary && !tree.locked {
-                let target = tree.clone();
-                let root = repo.root.clone();
-                row = row.child(action(
-                    format!("remove-tree-{i}"),
-                    "Remove…",
-                    cx.listener(move |v, _, w, cx| {
-                        if v.busy {
-                            return;
-                        }
-                        let owner = v.trees.owner.clone();
-                        let Some(p) = owner.upgrade() else { return };
-                        let in_use = p.read(cx).uses_folder(&target.path);
-                        if in_use {
-                            v.info = "Cannot remove a worktree with an active session".into();
-                            cx.notify();
-                            return;
-                        }
-                        let detail = format!(
-                            "Remove {}\nBranch {} will be kept.",
-                            target.path.display(),
-                            target.branch
-                        );
-                        let root = root.clone();
-                        let target = target.clone();
-                        confirm("Remove clean worktree?", &detail, w, cx, move |v, _, cx| {
+                    let owner = v.trees.owner.clone();
+                    let Some(p) = owner.upgrade() else { return };
+                    let in_use = p.read(cx).uses_folder(&target.path);
+                    if in_use {
+                        v.info = "Encerre as sessões desta worktree antes de removê-la.".into();
+                        cx.notify();
+                        return;
+                    }
+                    let Some(repo) = &v.repo else { return };
+                    let root = repo.root.clone();
+                    let mut detail = format!("Remover {}?", target.path.display());
+                    if let Some(branch) = &target.branch {
+                        detail.push_str(&format!("\nA branch {branch} será mantida."));
+                    }
+                    let target = target.clone();
+                    confirm(
+                        "Remover worktree sem alterações?",
+                        &detail,
+                        w,
+                        cx,
+                        move |v, _, cx| {
                             if p.read(cx).uses_folder(&target.path) {
-                                v.info = "Cannot remove a worktree with an active session".into();
+                                v.info =
+                                    "Encerre as sessões desta worktree antes de removê-la.".into();
                                 cx.notify();
                                 return;
                             }
@@ -265,7 +371,7 @@ impl Review {
                                 });
                                 let _ = this.update(cx, |v, cx| {
                                     v.info = result
-                                        .map(|_| "Worktree removed; branch kept".to_string())
+                                        .map(|_| "Worktree removida.".to_string())
                                         .unwrap_or_else(|e| e.to_string());
                                     v.busy = false;
                                     v.refresh(cx);
@@ -273,13 +379,12 @@ impl Review {
                             })
                             .detach();
                             cx.notify();
-                        });
-                    }),
-                ));
-            }
-            rows = rows.child(row);
+                        },
+                    );
+                }),
+            ));
         }
-        view.child(rows)
+        row.child(controls)
     }
 }
 impl Phoenix {

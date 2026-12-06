@@ -1,5 +1,7 @@
 #![windows_subsystem = "windows"]
 mod changes;
+mod chrome;
+mod explorer;
 mod input;
 mod repository;
 mod review;
@@ -36,6 +38,12 @@ struct Phoenix {
     settings: bool,
     notice: String,
     review: Option<Entity<review::Review>>,
+    explorer: Option<Entity<explorer::Explorer>>,
+    context_folder: Option<PathBuf>,
+    git_tab: bool,
+    show_nav: Option<bool>,
+    show_inspector: Option<bool>,
+    launcher_open: bool,
     removing: Option<PathBuf>,
 }
 impl Phoenix {
@@ -58,6 +66,7 @@ impl Phoenix {
         self.notice.clear();
         match opened {
             Ok(session) => {
+                self.launcher_open = false;
                 self.park();
                 self.next += 1;
                 self.active = self.next;
@@ -162,69 +171,15 @@ impl Phoenix {
 }
 impl Render for Phoenix {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        if self
-            .review
-            .as_ref()
-            .is_none_or(|r| r.read(cx).folder != self.directory)
-        {
-            let owner = cx.weak_entity();
-            self.review =
-                Some(cx.new(|cx| review::Review::new(self.directory.clone(), owner, window, cx)));
-        }
-        let body = self.surface(cx);
-        let mut status = self.label.clone();
-        if let Some(s) = &self.session {
-            if let Some(exit) = &*s.exit.lock().unwrap() {
-                status.push_str(" · ");
-                status.push_str(exit);
-            } else {
-                status.push_str(if s.ready.load(std::sync::atomic::Ordering::Relaxed) {
-                    " · Running"
-                } else {
-                    " · Starting"
-                });
-            }
-        }
-        let mut tools = div().flex().gap_3();
-        for (i, (name, _)) in TOOLS.iter().enumerate() {
-            tools = tools.child(
-                div()
-                    .id((*name).to_string())
-                    .px_2()
-                    .cursor_pointer()
-                    .hover(|d| d.bg(rgb(0x385363)))
-                    .on_click(cx.listener(move |v, _, w, cx| {
-                        w.focus(&v.focus, cx);
-                        v.launch(i, cx)
-                    }))
-                    .child(*name),
-            );
-        }
-        div()
-            .size_full()
-            .flex()
-            .flex_col()
-            .gap_2()
-            .p_3()
-            .bg(rgb(0x182733))
-            .text_color(rgb(0xe6eaf0))
-            .child(self.workspace_bar(cx))
-            .child(tools)
-            .child(div().text_sm().child(format!(
-                "{}   {}   {}",
-                self.directory.display(),
-                status,
-                format_args!("{} {}", self.notice, self.composing)
-            )))
-            .child(self.review.clone().unwrap())
-            .child(body)
+        self.render_workspace(window, cx)
     }
 }
 fn main() {
     gpui_platform::application()
-        .with_assets(gpui_kit::assets::Assets)
+        .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
+            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
             cx.bind_keys([
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
                 KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),
@@ -261,6 +216,12 @@ fn main() {
                             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
                         prefs,
                         review: None,
+                        explorer: None,
+                        context_folder: None,
+                        git_tab: false,
+                        show_nav: None,
+                        show_inspector: None,
+                        launcher_open: false,
                         tabs: Vec::new(),
                         active: 0,
                         next: 0,

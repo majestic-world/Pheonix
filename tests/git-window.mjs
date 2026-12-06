@@ -4,8 +4,9 @@ import { mkdtemp, writeFile, readFile, mkdir } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
+import { pressButton } from './window-controls.mjs';
 
-// Windows reference layout at 100% DPI. Operate Phoenix only through its window.
+// Operate Phoenix through its window and check the resulting index independently.
 export async function verifyIndex(computer, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix review '));
   const root = join(profile, 'repo');
@@ -19,13 +20,13 @@ export async function verifyIndex(computer, executable) {
   assert.equal(window.pid,app.pid,'Test needs its own Phoenix window');
   const expect = async text => {const end=Date.now()+12000;while(!(await window.expect(text))){assert.ok(Date.now()<end,text);await sleep(100)}};
   try {
-    await window.screenshot({silent:true});await expect('Git review bar identifies main branch');await window.click(52,172);
-    await expect('Index A old.txt and Working M old.txt are both shown');await window.click(93,275);await expect('Unstage file is visible');await window.click(60,207);
-    await expect('Working ? old.txt with no Index A old.txt');assert.equal(git('ls-files'),'');assert.equal(await readFile(original,'utf8'),'second\n');
+    await pressButton(window,'Git');
+    await pressButton(window,'Preparada: old.txt');await pressButton(window,'Despreparar');
+    await expect('old.txt aparece somente nas alterações não preparadas');assert.equal(git('ls-files'),'');assert.equal(await readFile(original,'utf8'),'second\n');
     git('add','old.txt');git('commit','-m','initial');git('mv','old.txt','renamed.txt');await writeFile(renamed,'third\n');
-    await expect('Index R renamed.txt and Working M renamed.txt appeared without refreshing');await window.click(100,309);await expect('Stage file button and third in diff');await window.click(55,207);
-    await expect('Working M renamed.txt disappeared');assert.equal(git('show',':renamed.txt'),'third');assert.equal(git('diff','--name-only'),'');
-    await writeFile(join(root,'bin.dat'),Buffer.from([0,1,2,3]));await expect('Working ? bin.dat appears automatically');
+    await pressButton(window,'Alteração: renamed.txt');await expect('O diff contém third');await pressButton(window,'Preparar');
+    await expect('renamed.txt aparece apenas nas alterações preparadas');assert.equal(git('show',':renamed.txt'),'third');assert.equal(git('diff','--name-only'),'');
+    await writeFile(join(root,'bin.dat'),Buffer.from([0,1,2,3]));await expect('bin.dat aparece automaticamente nas alterações');
     return {verified:['unborn index unstage preserves newer edits','RM worktree side stages new content','external index and working-tree refresh'],fixture:root};
   } finally {
     const [button]=await window.find({role:'button',title:'Fechar'});await button.press();app.unref();

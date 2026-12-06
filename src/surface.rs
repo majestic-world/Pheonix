@@ -24,8 +24,8 @@ fn color(c: Color) -> u32 {
             v[n / 36] << 16 | v[n / 6 % 6] << 8 | v[n % 6]
         }
         232..=255 => ((8 + (i - 232) * 10) as u32) * 0x10101,
-        257 => 0x172631,
-        _ => 0xe4edf4,
+        257 => crate::chrome::CONSOLE,
+        _ => 0xe6e5eb,
     }
 }
 const HEIGHT: f32 = 20.;
@@ -138,11 +138,11 @@ impl Phoenix {
                                     std::mem::swap(&mut fg, &mut bg);
                                 }
                                 if selected {
-                                    bg = 0x3a607a;
+                                    bg = 0x4b4668;
                                 }
                                 if cursor {
-                                    fg = 0x132331;
-                                    bg = 0xc4dce7;
+                                    fg = 0x16151b;
+                                    bg = 0xd0c8ea;
                                 }
                                 if bg != color(Color::Named(NamedColor::Background)) {
                                     w.paint_quad(fill(

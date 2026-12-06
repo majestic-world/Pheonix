@@ -15,10 +15,11 @@ O Rustup usa a versão indicada em `rust-toolchain.toml`. Git for Windows é nec
 
 ## Usar
 
-- **+ Project** cadastra uma pasta existente. Escolha o projeto e clique na ferramenta para abrir uma sessão nessa pasta. `Ctrl+1` a `Ctrl+4`, com foco no terminal, abrem PowerShell, Codex, Claude Code e Oh My Pi, respectivamente. PowerShell prefere `pwsh` e recorre a `powershell` se necessário.
-- **CLI paths** permite selecionar o executável de cada ferramenta ou voltar a usar `PATH`. Use o executável do CLI, não o atalho de um aplicativo gráfico. As preferências ficam em `%LOCALAPPDATA%\Phoenix IDE\projects.json`. Reabrir o Phoenix não relança processos.
-- Cada aba tem sua própria pseudoconsole. `Ctrl+C` interrompe o programa; arraste para selecionar e use `Ctrl+Shift+C` para copiar. `Ctrl+V` cola. Fechar uma sessão em execução ou sair do aplicativo pede confirmação.
-- **Git review** mostra a branch e a raiz da worktree inteira, mesmo que o terminal tenha sido aberto numa subpasta. **Working** compara o arquivo com o índice; **Index** compara o índice com o último commit. Escolha um arquivo para ver o patch unificado ou lado a lado. **Stage file**, **Unstage file** e **Commit index** não fazem push. Hooks e assinatura continuam a cargo do Git.
+- Em **Projetos**, use **+** para cadastrar uma pasta. No centro, escolha PowerShell, Codex, Claude Code ou Oh My Pi; durante uma sessão, o **+** do cabeçalho abre o seletor novamente. `Ctrl+1` a `Ctrl+4`, com foco no terminal, também abrem essas ferramentas. PowerShell prefere `pwsh` e recorre a `powershell` se necessário.
+- **Preferências** permite selecionar o executável de cada ferramenta ou voltar a usar `PATH`. As preferências ficam em `%LOCALAPPDATA%\Phoenix IDE\projects.json`. Reabrir o Phoenix não relança processos.
+- A lista **Sessões** alterna entre pseudoconsoles independentes. `Ctrl+C` interrompe o programa; arraste para selecionar e use `Ctrl+Shift+C` para copiar. `Ctrl+V` cola. Encerrar uma sessão em execução ou sair do aplicativo pede confirmação.
+- No inspetor à direita, **Arquivos** acompanha a pasta selecionada e permite expandir diretórios e consultar arquivos sem editá-los. Os controles de painel no cabeçalho liberam espaço para o terminal.
+- **Git** mostra a branch e as alterações da worktree. Selecione um arquivo para revisar o diff unificado ou dividido, preparar ou despreparar. O commit inclui somente o índice e não faz push. Hooks e assinatura continuam a cargo do Git.
 - **Worktrees** lista também checkouts criados fora da IDE. Abra um contexto existente ou crie um com branch nova e base, ou com branch local disponível. Remover uma worktree exige confirmação e preserva a branch; a principal, as bloqueadas, as sujas e as com sessão ativa não são removidas.
 
 ## Verificação no Windows
