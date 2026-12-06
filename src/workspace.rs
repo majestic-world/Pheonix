@@ -11,16 +11,6 @@ use std::{
     path::{Path, PathBuf},
 };
 
-/// Letter-tile tints for projects: (letter, tile).
-const AVATARS: [(u32, u32); 6] = [
-    (ACCENT, ACCENT_SOFT),
-    (0x9bc7ed, 0x1d2a35),
-    (0x9cd1bd, 0x1c2c26),
-    (0xe4ad95, 0x312521),
-    (0xe0c68e, 0x2e291c),
-    (0xd6a3c8, 0x2e212b),
-];
-
 #[derive(Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -125,24 +115,37 @@ fn folder_name(path: &Path) -> String {
         .into_owned()
 }
 
-fn avatar(name: &str) -> Div {
-    let hash = name
-        .bytes()
-        .fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b.into()));
-    let (letter, tile) = AVATARS[hash % AVATARS.len()];
-    let initial: String = name.chars().next().into_iter().flat_map(char::to_uppercase).collect();
+fn project_icon() -> Div {
     div()
-        .size(px(22.))
+        .size(px(24.))
         .flex_none()
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(6.))
-        .bg(rgb(tile))
-        .text_color(rgb(letter))
+        .rounded(px(7.))
+        .bg(rgb(ACCENT_SOFT))
+        .child(
+            svg()
+                .path("icons/folder-code.svg")
+                .size(px(14.))
+                .text_color(rgb(ACCENT)),
+        )
+}
+
+fn described(path: &str, sessions: usize) -> String {
+    match sessions {
+        0 => path.to_owned(),
+        1 => format!("{path}\n1 sessão em execução"),
+        n => format!("{path}\n{n} sessões em execução"),
+    }
+}
+
+fn count(sessions: usize) -> Div {
+    div()
+        .flex_none()
         .text_size(px(12.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .child(initial)
+        .text_color(rgb(FAINT))
+        .child(sessions.to_string())
 }
 
 // Halftone dots across the rail, swelling into a soft iris bloom near its foot.
@@ -153,7 +156,7 @@ fn dot_field() -> impl IntoElement {
             const STEP: f32 = 8.;
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
-            let (bloom_x, bloom_y, reach) = (width * 0.15, height * 0.9, (height * 0.5).max(1.));
+            let (bloom_x, bloom_y, reach) = (width * 0.15, height * 0.78, (height * 0.5).max(1.));
             let mut y = STEP / 2.;
             while y < height {
                 let mut x = STEP / 2.;
@@ -269,12 +272,21 @@ impl Phoenix {
                 *running.entry(dir).or_default() += 1;
             }
         }
-        let current_only =
-            (!self.prefs.folders.contains(&self.directory)).then_some(&self.directory);
-        let other_open = self
-            .parked
-            .keys()
-            .filter(|path| !self.prefs.folders.contains(path));
+        // A worktree already listed under its expanded project needs no row of its own.
+        let nested: Vec<&Path> = self
+            .prefs
+            .folders
+            .iter()
+            .filter(|root| self.expanded_projects.contains(*root))
+            .filter_map(|root| self.project_trees.get(root)?.as_ref().ok())
+            .flatten()
+            .map(|tree| tree.path.as_path())
+            .collect();
+        let extra = |path: &&PathBuf| {
+            !self.prefs.folders.contains(path) && !nested.contains(&path.as_path())
+        };
+        let current_only = Some(&self.directory).filter(extra);
+        let other_open = self.parked.keys().filter(extra);
         for (i, path) in self
             .prefs
             .folders
@@ -287,32 +299,144 @@ impl Phoenix {
             let name = folder_name(path);
             let full: SharedString = path.display().to_string().into();
             let sessions = running.get(path.as_path()).copied().unwrap_or(0);
-            let description = match sessions {
-                0 => full.to_string(),
-                1 => format!("{full}\n1 sessão em execução"),
-                n => format!("{full}\n{n} sessões em execução"),
-            };
+            let open = self.expanded_projects.contains(path);
+            let root = path.clone();
+            let toggle_path = path.clone();
             let path = path.clone();
             projects = projects.child(
                 nav_row(format!("folder-{i}"), format!("Projeto: {name}"), selected)
-                    .aria_description(description)
+                    .aria_description(described(&full, sessions))
                     .aria_selected(selected)
                     .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
                     .on_click(cx.listener(move |v, _, w, cx| v.choose(path.clone(), w, cx)))
-                    .child(avatar(&name))
-                    .child(div().flex_1().min_w_0().truncate().child(name))
-                    .when(sessions > 0, |r| {
-                        r.child(
-                            div()
-                                .flex_none()
-                                .text_size(px(12.))
-                                .text_color(rgb(FAINT))
-                                .child(sessions.to_string()),
-                        )
-                    }),
+                    .child(project_icon())
+                    .child(div().flex_1().min_w_0().truncate().child(name.clone()))
+                    .when(sessions > 0, |r| r.child(count(sessions)))
+                    .child(
+                        div()
+                            .id(("trees-toggle", i))
+                            .role(Role::Button)
+                            .aria_label(format!("Worktrees de {name}"))
+                            .aria_expanded(open)
+                            .size(px(22.))
+                            .flex_none()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(6.))
+                            .hover(|s| s.bg(rgb(LINE)))
+                            .on_click(cx.listener(move |v, _, _, cx| {
+                                cx.stop_propagation();
+                                v.toggle_trees(toggle_path.clone(), cx);
+                            }))
+                            .child(
+                                svg()
+                                    .path(if open {
+                                        "icons/chevron-up.svg"
+                                    } else {
+                                        "icons/chevron-down.svg"
+                                    })
+                                    .size(px(14.))
+                                    .text_color(rgb(if selected { MUTED } else { FAINT })),
+                            ),
+                    ),
             );
+            if open {
+                projects = projects.child(self.tree_rows(i, &root, &running, cx));
+            }
         }
         projects
+    }
+
+    fn toggle_trees(&mut self, root: PathBuf, cx: &mut Context<Self>) {
+        if self.expanded_projects.remove(&root) {
+            cx.notify();
+            return;
+        }
+        self.expanded_projects.insert(root.clone());
+        let task = cx.background_spawn({
+            let root = root.clone();
+            async move { crate::worktrees::list(&root).map_err(|e| e.to_string()) }
+        });
+        cx.spawn(async move |this, cx| {
+            let listing = task.await;
+            let _ = this.update(cx, |v, cx| {
+                v.project_trees.insert(root, listing);
+                cx.notify();
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
+    /// The worktrees of an expanded project, each opening its own folder as the context.
+    fn tree_rows(
+        &self,
+        project: usize,
+        root: &Path,
+        running: &HashMap<&Path, usize>,
+        cx: &Context<Self>,
+    ) -> Div {
+        let list = div().flex().flex_col().gap(px(1.)).pl(px(20.));
+        let note = |text: &'static str| {
+            div()
+                .h(px(28.))
+                .flex()
+                .items_center()
+                .pl(px(26.))
+                .text_size(px(12.))
+                .text_color(rgb(FAINT))
+                .child(text)
+        };
+        let trees = match self.project_trees.get(root) {
+            None => return list.child(note("Carregando worktrees…")),
+            Some(Err(_)) => return list.child(note("Sem repositório Git")),
+            Some(Ok(trees)) => trees,
+        };
+        list.children(trees.iter().enumerate().map(|(j, tree)| {
+            let selected = tree.path == self.directory;
+            let branch = tree.branch.clone().unwrap_or_else(|| "HEAD destacado".into());
+            let full: SharedString = tree.path.display().to_string().into();
+            let sessions = running
+                .iter()
+                .filter(|(dir, _)| **dir == tree.path)
+                .map(|(_, n)| n)
+                .sum();
+            let path = tree.path.clone();
+            button(
+                format!("tree-{project}-{j}"),
+                format!("Worktree: {branch}"),
+            )
+            .w_full()
+            .h(px(30.))
+            .gap(px(8.))
+            .px(px(8.))
+            .text_size(px(13.))
+            .text_color(rgb(if selected { TEXT } else { MUTED }))
+            .when(selected, |r| r.bg(rgb(SELECTED)))
+            .aria_description(described(&full, sessions))
+            .aria_selected(selected)
+            .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
+            .on_click(cx.listener(move |v, _, w, cx| v.choose(path.clone(), w, cx)))
+            .child(
+                svg()
+                    .path("icons/git-branch.svg")
+                    .size(px(13.))
+                    .flex_none()
+                    .text_color(rgb(if selected { ACCENT } else { FAINT })),
+            )
+            .child(div().flex_1().min_w_0().truncate().child(branch))
+            .when(tree.primary, |r| {
+                r.child(
+                    div()
+                        .flex_none()
+                        .text_size(px(11.))
+                        .text_color(rgb(FAINT))
+                        .child("principal"),
+                )
+            })
+            .when(sessions > 0, |r| r.child(count(sessions)))
+        }))
     }
 
     fn cli_paths(&self, cx: &Context<Self>) -> Stateful<Div> {
@@ -398,6 +522,7 @@ impl Phoenix {
 
     pub fn workspace_bar(&self, cx: &Context<Self>) -> Div {
         let settings = nav_row("settings", "Preferências", self.settings)
+            .text_color(rgb(TEXT))
             .aria_expanded(self.settings)
             .child(IconName::Settings)
             .child(div().flex_1().child("Preferências"))
@@ -437,8 +562,10 @@ impl Phoenix {
                     .child(self.projects(cx)),
             )
             .child(
+                // Solid footer: the dot field would otherwise run behind the label.
                 div()
                     .flex_shrink_0()
+                    .bg(rgb(FRAME))
                     .border_t_1()
                     .border_color(rgb(LINE))
                     .px(px(4.))

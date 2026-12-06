@@ -15,9 +15,9 @@ use std::{
 };
 #[derive(Clone)]
 pub struct Tree {
-    path: PathBuf,
-    branch: Option<String>,
-    primary: bool,
+    pub(crate) path: PathBuf,
+    pub(crate) branch: Option<String>,
+    pub(crate) primary: bool,
     locked: bool,
 }
 pub fn list(root: &Path) -> Result<Vec<Tree>> {

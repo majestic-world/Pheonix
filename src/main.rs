@@ -19,7 +19,11 @@ use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
 use session::{Session, Size};
-use std::{borrow::Cow, collections::BTreeMap, path::PathBuf};
+use std::{
+    borrow::Cow,
+    collections::{BTreeMap, HashMap, HashSet},
+    path::PathBuf,
+};
 use theme::{ACCENT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT, UI_FONT_FILES};
 actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab]);
 
@@ -50,6 +54,10 @@ struct Phoenix {
     git_tab: bool,
     show_nav: Option<bool>,
     show_inspector: Option<bool>,
+    /// Projects whose worktrees are listed in the rail.
+    expanded_projects: HashSet<PathBuf>,
+    /// Last worktree listing per expanded project, or why Git could not list it.
+    project_trees: HashMap<PathBuf, Result<Vec<worktrees::Tree>, String>>,
     launcher_open: bool,
     removing: Option<PathBuf>,
 }
@@ -289,6 +297,8 @@ fn main() {
                         git_tab: false,
                         show_nav: None,
                         show_inspector: None,
+                        expanded_projects: HashSet::new(),
+                        project_trees: HashMap::new(),
                         launcher_open: false,
                         tabs: Vec::new(),
                         parked: BTreeMap::new(),
