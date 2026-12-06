@@ -67,6 +67,9 @@ for await (const line of createInterface({input:process.stdin})) {
         break;
       }
       if (count > 2) break;
+      for (const [messageId,text] of [['idle-1','.'],['idle-2',' … '],['idle-3','...']]) {
+        update({sessionUpdate:'agent_message_chunk',messageId,content:{type:'text',text}});
+      }
       const thought = 'Conferir a entrada, ler o arquivo de exemplo e verificar a ordem dos eventos. ';
       for(let i=0;i<1000;i++) update({sessionUpdate:'agent_thought_chunk',content:{type:'text',text:i===999?'\n**Conferindo o arquivo do projeto**':thought[i%thought.length]}});
       update({sessionUpdate:'tool_call', toolCallId:'check', title:'read: sample.txt', kind:'read', status:'in_progress',rawInput:{path:'sample.txt'}});

@@ -172,6 +172,7 @@ export async function verifyChat(computer, executable, inspect, {images=false}={
     const liveClock = async () => (await win.ax()).match(/Trabalhando há (\d+)s/);
     await until(async () => Number((await liveClock())?.[1]) >= 1, 'clock advances during provider silence');
     assert.ok(await win.expect('While the agent is working, the chat composer footer visibly identifies the current model as DeepSeek and its provider as OpenRouter.'));
+    assert.equal(await find('Mensagem do agente','group'), undefined, 'dot-only updates must not add assistant headers before any actual reply');
     if (inspect) await inspect(win, 'live');
     await writeFile(`${trace}.tool`, '');
     await until(async () => (await description()).includes('Concluído'), 'tool completion within the same turn');

@@ -7,6 +7,13 @@ use std::{collections::HashMap, mem, ops::Range, sync::Arc};
 const BLOCK_BYTES: usize = 4096;
 const BLOCK_LINES: usize = 24;
 
+// A harness can stream dots between tool calls. Keep the raw prefix for a later
+// delta (e.g. ".gitignore"), without rendering an assistant header for it.
+fn only_dots_or_space(text: &str) -> bool {
+    text.chars()
+        .all(|c| matches!(c, '.' | '…') || c.is_whitespace())
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Face {
     Prose,
@@ -459,7 +466,7 @@ impl Timeline {
         self.list.set_follow_mode(FollowMode::Tail);
     }
     pub fn is_empty(&self) -> bool {
-        self.messages.is_empty()
+        self.list.item_count() == 0
     }
 
     pub fn row(&mut self, row: usize) -> (usize, usize, &mut Message) {
@@ -481,9 +488,10 @@ impl Timeline {
     pub fn mark_final_answer(&mut self, key: &str) {
         if let Some(i) = self.keyed(Kind::Assistant, key) {
             let answer = &mut self.messages[i];
+            let old = answer.rows();
             answer.final_answer = true;
-            self.list
-                .remeasure_items(answer.first..answer.first + answer.rows());
+            answer.hidden = false;
+            self.resize(i, old, 0);
         }
     }
 
@@ -696,6 +704,9 @@ impl Timeline {
         }
         let msg = &mut self.messages[i];
         let old = msg.rows();
+        if msg.kind == Kind::Assistant && !msg.final_answer && (msg.hidden || !append) {
+            msg.hidden = only_dots_or_space(text);
+        }
         // A folded code row previews its first block. Once sealed, appending
         // later bytes cannot change that preview, but a replacement still can.
         let visible_change = !msg.hidden
@@ -707,7 +718,7 @@ impl Timeline {
             0
         };
         msg.body.push(text);
-        if visible_change {
+        if visible_change || (old != 0 && msg.hidden) {
             self.resize(i, old, dirty);
         }
     }
@@ -739,7 +750,7 @@ impl Timeline {
             },
             code_path: path.map(Into::into),
             has_activity: false,
-            hidden: false,
+            hidden: kind == Kind::Assistant && only_dots_or_space(text),
             images: Box::default(),
         };
         if msg.foldable()
@@ -763,6 +774,28 @@ impl Timeline {
 #[cfg(test)]
 mod work_tests {
     use super::*;
+
+    #[test]
+    fn provisional_dots_do_not_create_answer_rows_or_lose_real_punctuation() {
+        let mut t = Timeline::new();
+        for (key, text) in [("noise", "."), ("path", "\n."), ("another", "… ...")] {
+            t.text(Kind::Assistant, key.into(), text, true);
+        }
+        assert!(t.is_empty());
+        t.text(Kind::Tool, "tool".into(), "Lendo", false);
+        t.text(Kind::Assistant, "path".into(), "gitignore", true);
+        t.text(Kind::Assistant, "path".into(), ".", true);
+        assert_eq!(t.list.item_count(), 2);
+        assert_eq!(t.row(0).2.part(0).as_str(), "\n.gitignore.");
+        assert_eq!(t.row(1).2.kind, Kind::Tool);
+        t.text(Kind::Assistant, "path".into(), "...", false);
+        assert_eq!(t.list.item_count(), 1);
+        assert_eq!(t.row(0).2.kind, Kind::Tool);
+        t.mark_final_answer("noise");
+        assert_eq!(t.list.item_count(), 2);
+        let id = t.row(0).0;
+        assert_eq!(t.copy_message(id).as_deref(), Some("."));
+    }
 
     #[test]
     fn copy_keeps_only_the_selected_turn_message_across_virtual_blocks() {
