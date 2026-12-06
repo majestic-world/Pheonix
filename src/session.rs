@@ -64,13 +64,6 @@ impl Session {
             directory.display()
         );
         let exe = which::which(program)
-            .or_else(|err| {
-                if program == std::ffi::OsStr::new("pwsh") {
-                    which::which("powershell")
-                } else {
-                    Err(err)
-                }
-            })
             .with_context(|| format!("Cannot locate {}", program.to_string_lossy()))?;
         let pair = native_pty_system().openpty(size.pty())?;
         let mut read = pair.master.try_clone_reader()?;

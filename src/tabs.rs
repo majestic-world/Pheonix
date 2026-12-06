@@ -203,6 +203,7 @@ impl Phoenix {
     fn focus_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
         self.active = id;
         self.launcher_open = false;
+        self.settings = false;
         self.composing.clear();
         self.notice.clear();
         if let Some(s) = self.session()

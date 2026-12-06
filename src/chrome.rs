@@ -401,7 +401,7 @@ impl Phoenix {
         let document = self.active_document();
         let launchpad = self.launcher_open || self.tabs.is_empty();
         let session = self.session();
-        let showing_terminal = !launchpad && session.is_some();
+        let showing_terminal = !self.settings && !launchpad && session.is_some();
         let scroll_state = w.use_state(cx, |_, _| (ScrollHandle::new(), Cell::new(None)));
         let (scroll, revealed) = scroll_state.read(cx);
         let mut strip = div()
@@ -477,6 +477,7 @@ impl Phoenix {
                         v.activate_tab(v.active, w, cx);
                     } else {
                         v.launcher_open = true;
+                        v.settings = false;
                         w.focus(&v.workspace_focus, cx);
                         cx.notify();
                     }
@@ -510,7 +511,9 @@ impl Phoenix {
             .min_h_0()
             .bg(rgb(PANEL))
             .overflow_hidden();
-        let body = if launchpad {
+        let body = if self.settings {
+            body.child(self.settings_page(cx))
+        } else if launchpad {
             body.child(self.launchpad(w.scale_factor(), cx))
         } else if let Some(doc) = document {
             body.child(doc)

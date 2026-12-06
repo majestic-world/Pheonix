@@ -12,6 +12,8 @@ mod keys;
 mod repository;
 mod review;
 mod session;
+mod settings;
+mod shell;
 mod surface;
 mod tabs;
 mod theme;
@@ -29,7 +31,7 @@ use std::{
     path::PathBuf,
 };
 use theme::{ACCENT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT, UI_FONT_FILES};
-actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab]);
+actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab, ToggleSettings]);
 
 const TOOLS: [(&str, &str); 4] = [
     ("PowerShell", "pwsh"),
@@ -52,7 +54,10 @@ struct Phoenix {
     parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
     active: u64,
     next: u64,
+    /// The preferences page replaces the center panel's content while open.
     settings: bool,
+    /// Installed PowerShell families, read while the preferences page is open.
+    shells: Option<Vec<shell::Installed>>,
     notice: String,
     review: Option<Entity<review::Review>>,
     explorer: Option<Entity<explorer::Explorer>>,
@@ -81,15 +86,31 @@ impl Phoenix {
             return;
         }
         let (name, default) = TOOLS[index];
-        let program = self.prefs.programs[index]
-            .as_ref()
-            .map(|p| p.as_os_str())
-            .unwrap_or(default.as_ref());
-        let opened = Session::open(program, &self.directory, self.size);
-        self.notice.clear();
+        let mut fallback = None;
+        let program: std::ffi::OsString = match &self.prefs.programs[index] {
+            Some(path) => path.clone().into(),
+            // The PowerShell tab follows the chosen family, found again at every launch.
+            None if index == 0 => match shell::resolve(self.prefs.powershell) {
+                Some((family, exe)) => {
+                    if let Some(chosen) = self.prefs.powershell.filter(|c| *c != family) {
+                        fallback = Some(format!(
+                            "{} não foi encontrado; usando {}.",
+                            chosen.title(),
+                            family.title()
+                        ));
+                    }
+                    exe.into()
+                }
+                None => default.into(),
+            },
+            None => default.into(),
+        };
+        let opened = Session::open(&program, &self.directory, self.size);
+        self.notice = fallback.unwrap_or_default();
         match opened {
             Ok(session) => {
                 self.launcher_open = false;
+                self.settings = false;
                 self.composing.clear();
                 self.next += 1;
                 let id = self.next;
@@ -196,6 +217,11 @@ impl Render for Phoenix {
                     cx.stop_propagation();
                 }
             }))
+            .on_action(cx.listener(|v, _: &ToggleSettings, w, cx| {
+                if !modal::is_open(cx) && v.creator.is_none() {
+                    v.toggle_settings(w, cx);
+                }
+            }))
             .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {
                 if modal::is_open(cx) || v.creator.is_some() {
                     cx.stop_propagation();
@@ -242,6 +268,7 @@ fn main() {
                 // Inside the terminal Ctrl+T belongs to the program; Ctrl+Shift+T works anywhere.
                 KeyBinding::new("ctrl-t", NewPowerShellTab, Some("!PhoenixTerminal")),
                 KeyBinding::new("ctrl-shift-t", NewPowerShellTab, None),
+                KeyBinding::new("ctrl-,", ToggleSettings, None),
                 KeyBinding::new("ctrl-s", document::SaveDocument, Some("PhoenixDocument")),
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
                 KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),
@@ -311,6 +338,7 @@ fn main() {
                         active: 0,
                         next: 0,
                         settings: false,
+                        shells: None,
                         notice,
                         size: Size(80, 24),
                         composing: String::new(),

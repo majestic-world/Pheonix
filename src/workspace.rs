@@ -23,8 +23,21 @@ pub struct Preferences {
     pub folders: Vec<PathBuf>,
     pub current: Option<PathBuf>,
     pub programs: [Option<PathBuf>; 4],
+    /// Folder that holds new worktrees as `<folder>\<project>\<name>`; `None` is
+    /// `%USERPROFILE%\phoenix`.
+    pub worktree_root: Option<PathBuf>,
+    /// The PowerShell family PowerShell tabs start; `None` prefers 7 when installed.
+    pub powershell: Option<crate::shell::Family>,
 }
 impl Preferences {
+    pub fn worktree_base(&self) -> PathBuf {
+        self.worktree_root.clone().unwrap_or_else(|| {
+            env::var_os("USERPROFILE")
+                .map(PathBuf::from)
+                .unwrap_or_default()
+                .join("phoenix")
+        })
+    }
     fn path() -> Result<PathBuf> {
         Ok(
             PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA indisponível")?)
@@ -322,7 +335,7 @@ impl Phoenix {
         }
     }
 
-    fn persist(&mut self) {
+    pub(crate) fn persist(&mut self) {
         if let Err(e) = self.prefs.save() {
             self.notice = format!("Não foi possível salvar as preferências: {e:#}");
         }
@@ -680,24 +693,8 @@ impl Phoenix {
             .when(sessions > 0, |r| r.child(count(sessions)))
     }
 
-    fn cli_paths(&self, cx: &Context<Self>) -> Stateful<Div> {
-        let mut settings = div()
-            .id("cli-paths")
-            .max_h(relative(0.52))
-            .overflow_y_scroll()
-            .mx(px(8.))
-            .mb(px(8.))
-            .p(px(6.))
-            .rounded(px(10.))
-            .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
-            .child(
-                div()
-                    .px(px(8.))
-                    .py(px(6.))
-                    .child(section_title("Caminhos CLI")),
-            );
+    pub(crate) fn cli_paths(&self, cx: &Context<Self>) -> Div {
+        let mut settings = div().flex().flex_col().gap(px(2.));
         for (i, &(name, _)) in TOOLS.iter().enumerate() {
             let full: SharedString = self.prefs.programs[i]
                 .as_ref()
@@ -761,21 +758,48 @@ impl Phoenix {
         settings
     }
 
+    pub fn toggle_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if self.settings {
+            self.settings = false;
+            cx.notify();
+        } else {
+            self.open_settings(w, cx);
+        }
+    }
+
     pub fn workspace_bar(&self, cx: &Context<Self>) -> Div {
-        let settings = nav_row("settings", "Preferências", self.settings)
-            .text_color(rgb(TEXT))
-            .aria_expanded(self.settings)
-            .child(IconName::Settings)
+        let open = self.settings;
+        let settings = button("settings", "Preferências", RAISED)
+            .aria_selected(open)
+            .aria_description("Atalho: Ctrl+,")
+            .w_full()
+            .h(px(30.))
+            .gap(px(9.))
+            .px(px(8.))
+            .rounded(px(7.))
+            .text_size(px(13.))
+            .text_color(rgb(if open { TEXT } else { MUTED }))
+            .when(open, |r| r.bg(rgb(SELECTED)))
+            .on_click(cx.listener(|v, _, w, cx| v.toggle_settings(w, cx)))
+            .child(
+                svg()
+                    .path("icons/settings.svg")
+                    .size(px(15.))
+                    .flex_none()
+                    .text_color(rgb(if open { ACCENT } else { MUTED })),
+            )
             .child(div().flex_1().child("Preferências"))
-            .child(if self.settings {
-                IconName::ChevronUp
-            } else {
-                IconName::ChevronDown
-            })
-            .on_click(cx.listener(|v, _, _, cx| {
-                v.settings = !v.settings;
-                cx.notify();
-            }));
+            .child(
+                div()
+                    .flex_none()
+                    .px(px(5.))
+                    .rounded(px(4.))
+                    .border_1()
+                    .border_color(rgb(LINE))
+                    .text_size(px(11.))
+                    .text_color(rgb(FAINT))
+                    .child("Ctrl+,"),
+            );
         div()
             .size_full()
             .min_w_0()
@@ -809,10 +833,12 @@ impl Phoenix {
                     .bg(rgb(FRAME))
                     .border_t_1()
                     .border_color(rgb(LINE))
-                    .px(px(4.))
-                    .py(px(8.))
+                    .px(px(6.))
+                    // The window's 8px bottom margin sits below; this centers the button
+                    // between the divider and the window edge.
+                    .pt(px(12.))
+                    .pb(px(0.))
                     .child(settings),
             )
-            .when(self.settings, |bar| bar.child(self.cli_paths(cx)))
     }
 }

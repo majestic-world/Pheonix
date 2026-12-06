@@ -18,7 +18,7 @@ use gpui_kit::component::{
 };
 use rfd::AsyncFileDialog;
 use std::{
-    env, fs,
+    fs,
     path::{Path, PathBuf},
 };
 
@@ -89,14 +89,10 @@ fn names(name: &str) -> Result<(String, String)> {
     Ok((folder, branch))
 }
 
-/// `%USERPROFILE%\phoenix\<project>\<worktree>`; configurable later.
-pub fn default_location(project: &Path, folder: &str) -> PathBuf {
-    env::var_os("USERPROFILE")
-        .map(PathBuf::from)
-        .unwrap_or_default()
-        .join("phoenix")
-        .join(folder_name(project))
-        .join(folder)
+/// `<base>\<project>\<worktree>`, where `base` is the preference (`%USERPROFILE%\phoenix`
+/// by default).
+fn default_location(base: &Path, project: &Path, folder: &str) -> PathBuf {
+    base.join(folder_name(project)).join(folder)
 }
 
 /// Branches a worktree may start from, and the one Orca would pick: the remote's
@@ -266,7 +262,8 @@ impl Phoenix {
         let name = cx.new(|cx| InputState::new(w, cx).placeholder("Nome da worktree"));
         let location = cx.new(|cx| {
             let mut s = InputState::new(w, cx);
-            s.set_value(default_location(&project, "").display().to_string(), w, cx);
+            let path = default_location(&self.prefs.worktree_base(), &project, "");
+            s.set_value(path.display().to_string(), w, cx);
             s
         });
         let base = cx.new(|cx| {
@@ -349,7 +346,8 @@ impl Phoenix {
         let folder = names(&c.name.read(cx).value())
             .map(|(folder, _)| folder)
             .unwrap_or_default();
-        let path = default_location(&c.project, &folder).display().to_string();
+        let path = default_location(&self.prefs.worktree_base(), &c.project, &folder);
+        let path = path.display().to_string();
         c.location.update(cx, |s, cx| s.set_value(path, w, cx));
     }
 
