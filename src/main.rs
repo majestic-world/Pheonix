@@ -7,6 +7,7 @@ mod files;
 mod input;
 mod patch_view;
 mod modal;
+mod keys;
 mod repository;
 mod review;
 mod session;
@@ -118,10 +119,14 @@ impl Phoenix {
             return;
         }
         let k = &event.keystroke;
-        if event.prefer_character_input && k.key_char.is_some() {
+        let m = &k.modifiers;
+        // Plain and AltGr characters arrive as text input; Ctrl or Alt combinations are keys.
+        if event.prefer_character_input && k.key_char.is_some() && m.control == m.alt {
             return;
         }
-        if k.modifiers.control
+        if m.control
+            && !m.alt
+            && !m.shift
             && let Some(i) = ["1", "2", "3", "4"].iter().position(|v| *v == k.key)
         {
             self.launch(i, cx);
@@ -130,58 +135,39 @@ impl Phoenix {
         let Some(s) = self.session() else {
             return;
         };
-        if k.modifiers.control && k.modifiers.shift && k.key == "c" {
-            if let Some(text) = s.grid.lock().unwrap().selection_to_string() {
+        let copy = m.control && !m.alt && k.key == "c";
+        let selection = copy.then(|| s.grid.lock().unwrap().selection_to_string()).flatten();
+        if copy && (m.shift || selection.is_some()) {
+            // Like Windows Terminal: Ctrl+C copies a selection, otherwise it interrupts.
+            if let Some(text) = selection {
                 cx.write_to_clipboard(ClipboardItem::new_string(text));
             }
+            s.grid.lock().unwrap().selection = None;
+            cx.notify();
             cx.stop_propagation();
             return;
         }
-        let mode = *s.grid.lock().unwrap().mode();
-        let text = if k.modifiers.control && k.key == "v" {
-            let Some(mut text) = cx.read_from_clipboard().and_then(|i| i.text()) else {
-                return;
-            };
-            text = text.replace("\r\n", "\n");
-            if mode.contains(TermMode::BRACKETED_PASTE) {
-                format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', ""))
-            } else {
-                text.replace('\n', "\r")
+        let paste = (m.control && !m.alt && k.key == "v") || (m.shift && k.key == "insert");
+        let text = paste
+            .then(|| cx.read_from_clipboard().and_then(|item| item.text()))
+            .flatten();
+        let bytes = match text {
+            Some(text) => {
+                let text = text.replace("\r\n", "\n");
+                let mode = *s.grid.lock().unwrap().mode();
+                if mode.contains(TermMode::BRACKETED_PASTE) {
+                    format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
+                } else {
+                    text.replace('\n', "\r").into_bytes()
+                }
             }
-        } else if k.modifiers.control
-            && !k.modifiers.alt
-            && k.key.len() == 1
-            && k.key.as_bytes()[0].is_ascii_alphabetic()
-        {
-            char::from(k.key.as_bytes()[0].to_ascii_uppercase() - 64).to_string()
-        } else {
-            match k.key.as_str() {
-                "enter" => "\r".into(),
-                "backspace" => "\x7f".into(),
-                "escape" => "\x1b".into(),
-                "delete" => "\x1b[3~".into(),
-                "home" => "\x1b[H".into(),
-                "end" => "\x1b[F".into(),
-                "pageup" => "\x1b[5~".into(),
-                "pagedown" => "\x1b[6~".into(),
-                "up" | "down" | "right" | "left" => format!(
-                    "\x1b{}{}",
-                    if mode.contains(TermMode::APP_CURSOR) {
-                        'O'
-                    } else {
-                        '['
-                    },
-                    match k.key.as_str() {
-                        "up" => 'A',
-                        "down" => 'B',
-                        "right" => 'C',
-                        _ => 'D',
-                    }
-                ),
-                _ => return,
-            }
+            // Without text on the clipboard Ctrl+V goes to the program, which may paste an image.
+            None => match keys::encode(k) {
+                Some(bytes) => bytes,
+                None => return,
+            },
         };
-        s.send(text.into_bytes());
+        s.send(bytes);
         cx.stop_propagation();
     }
 }
@@ -248,7 +234,9 @@ fn main() {
                 t.primary_foreground = rgb(PANEL).into();
             });
             cx.bind_keys([
-                KeyBinding::new("ctrl-t", NewPowerShellTab, None),
+                // Inside the terminal Ctrl+T belongs to the program; Ctrl+Shift+T works anywhere.
+                KeyBinding::new("ctrl-t", NewPowerShellTab, Some("!PhoenixTerminal")),
+                KeyBinding::new("ctrl-shift-t", NewPowerShellTab, None),
                 KeyBinding::new("ctrl-s", document::SaveDocument, Some("PhoenixDocument")),
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
                 KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),

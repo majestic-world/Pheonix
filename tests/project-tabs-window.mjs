@@ -28,7 +28,7 @@ export async function verifyProjectTabs(computer, executable) {
   const marker = async (dir,file,expected) => until(async()=> (await readFile(join(dir,file),'utf8').catch(()=>''))===expected,'Wrong terminal or directory: '+file);
   try {
     await win.press('ctrl+t');await prompt();await command("[IO.File]::WriteAllText('from-shell.txt',(Get-Location).Path)");await marker(a,'from-shell.txt',a);
-    await win.press('ctrl+t');await prompt();await command("$tabMarker='original'; [IO.File]::WriteAllText('first.txt',(Get-Location).Path)");await marker(a,'first.txt',a);
+    await win.press('ctrl+shift+t');await prompt();await command("$tabMarker='original'; [IO.File]::WriteAllText('first.txt',(Get-Location).Path)");await marker(a,'first.txt',a);
     await click('notes.txt');await until(()=>win.expect('Alpha document contents is visible in the main center panel, separate from the right file tree'),'File did not open in the center');
     await click('notes.txt');assert.equal(await count('Arquivo: notes.txt'),1);
     await win.press('ctrl+t');await prompt();await command("[IO.File]::WriteAllText('second.txt',(Get-Location).Path)");await marker(a,'second.txt',a);
@@ -40,7 +40,7 @@ export async function verifyProjectTabs(computer, executable) {
     await click('Fechar aba 3');await until(async()=>await count('Arquivo: notes.txt')===0,'Closing the inactive document did not remove it');
     await click('Projeto: Beta');await prompt();assert.equal(await count('Arquivo: notes.txt'),1);
     await click('Nova aba PowerShell');await prompt();await command("[IO.File]::WriteAllText('plus.txt',(Get-Location).Path)");await marker(b,'plus.txt',b);
-    return 'Two isolated projects, Ctrl+T from the chooser, shell, document and filter, +, duplicate-file reuse, inactive close and live shell restoration';
+    return 'Two isolated projects, Ctrl+T from the chooser, document and filter, Ctrl+Shift+T from the shell, +, duplicate-file reuse, inactive close and live shell restoration';
   } finally {
     const [close]=await win.find({role:'button',title:'Fechar'});await close.press();
     await pressButton(win,'Sair e encerrar');
