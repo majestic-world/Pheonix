@@ -717,7 +717,7 @@ impl Phoenix {
             layout = layout.child(
                 div()
                     // tests/window-timing.ps1 clicks and samples pixels at these rail widths.
-                    .w(px(if width < 1100. { 200. } else { 232. }))
+                    .w(px(if width < 1100. { 270. } else { 302. }))
                     .flex_none()
                     .h_full()
                     .overflow_hidden()

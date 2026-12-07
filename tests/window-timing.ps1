@@ -98,7 +98,7 @@ for($i=0;$i -lt $Samples;$i++){
    # Client y includes the 40 px caption drawn by src/title_bar.rs.
    $width=[WindowTiming]::Width($h)
    if($width -lt 780){throw 'Startup reference needs room for the project rail.'}
-   $rail=if($width -lt 1100){200}else{232}
+   $rail=if($width -lt 1100){270}else{302}
    [void][WindowTiming]::Until($h,$rail+90,140,0x191514,$sw)
    [WindowTiming]::Click($h,$rail+32,64);$times+=[WindowTiming]::Until($h,25,140,0x191514,$sw)
    [WindowTiming]::Click($h,30,64);[Threading.Thread]::Sleep(350);$p.Refresh();$bytes+=$p.PrivateMemorySize64
