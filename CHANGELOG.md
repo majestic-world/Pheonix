@@ -1,0 +1,33 @@
+# Changelog
+
+## 0.3
+
+### Projetos e workspaces
+- Renomear projetos apenas no painel (a pasta no disco não muda).
+- Workspaces para agrupar projetos: podem ser recolhidos, renomeados e excluídos; projetos se movem entre workspaces e a raiz pelo menu de contexto.
+- Adicionar vários projetos de uma vez a partir das subpastas de uma pasta principal, com marcar todas e subpastas já adicionadas desativadas.
+- Botão `+` no cabeçalho de cada workspace para adicionar um projeto direto nele.
+- Projetos favoritos: estrela no menu de contexto e filtro no painel para listar só os favoritos.
+- Nomes, workspaces e favoritos são mesclados quando várias instâncias salvam o perfil.
+
+### Executar
+- Botão de executar ao lado da casinha, com estados de iniciando, em execução e falha.
+- Configurações de execução por projeto: Make, Cargo, npm, Gradle, Maven, Ant ou comando do PowerShell, com tarefas detectadas.
+- `F1` executa a configuração ativa; se já estiver rodando, encerra a árvore de processos e executa de novo.
+- Saída na aba Executar, aberta sem tirar o foco.
+
+### Git
+- Diff com faixa lateral que marca cada diferença por tipo e leva até ela ao clicar.
+- Contagem de diferenças no cabeçalho com setas para anterior e próxima.
+- Worktrees bloqueadas ou com a pasta apagada agora podem ser removidas.
+
+### Atualizações
+- Seção Atualizações nas Preferências com versão instalada, verificação manual e botão de atualizar.
+- Consultas ao GitHub limitadas a uma a cada 10 segundos; falhas são exibidas.
+- Canal de atualizações corrigido para `majestic-world/Phoenix`.
+
+### Interface
+- Diálogos com visual unificado (moldura, cabeçalho com ícone, campos, dicas, erros e rodapé).
+- Botões do cabeçalho agrupados em uma barra; ícone de play substitui o de inseto.
+- Barra lateral de projetos mais larga (302px em janelas largas, 270px abaixo de 1100px).
+- Barras de rolagem sempre visíveis no explorador, listas do Git, Preferências, visualizador de arquivos, abas e chat.
