@@ -4,6 +4,9 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::{IconName, Sizable, button::{Button, ButtonVariants}, tooltip::Tooltip};
 use rfd::AsyncFileDialog;
 
+/// Width of the "Acesso completo" column, shared by its heading and the switches under it.
+const ACCESS_COLUMN: f32 = 112.;
+
 impl Phoenix {
     pub(super) fn tools_card(&self, scale: f32, cx: &Context<Self>) -> Div {
         let p = palette();
@@ -56,7 +59,7 @@ impl Phoenix {
                             }
                         }).detach();
                     })));
-            let access = div().w(px(86.)).flex_none().flex().items_center().justify_center();
+            let access = div().w(px(ACCESS_COLUMN)).flex_none().flex().items_center().justify_center();
             if agent.is_some() {
                 let on = self.prefs.full_access_agents.contains(command);
                 line = line.child(access.child(
@@ -70,8 +73,9 @@ impl Phoenix {
         }
         card("Agentes e ferramentas", "Escolha o executável de cada ferramenta. O acesso completo vale para novas sessões do agente em todos os projetos.")
             .child(div().flex().flex_col().gap(px(5.))
-                .child(div().flex().items_center().justify_between().px(px(12.)).text_size(px(11.)).text_color(rgb(p.muted))
-                    .child("Ferramenta / executável").child(div().w(px(86.)).text_center().child("Acesso completo")))
+                .child(div().flex().items_center().justify_between().px(px(12.)).text_size(px(12.)).text_color(rgb(p.muted))
+                    .child("Ferramenta / executável")
+                    .child(div().w(px(ACCESS_COLUMN)).flex_none().text_center().whitespace_nowrap().child("Acesso completo")))
                 .child(rows))
     }
 }
