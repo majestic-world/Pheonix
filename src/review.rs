@@ -1527,6 +1527,9 @@ impl Review {
             .justify_center()
             .gap(px(7.))
             .text_size(px(13.))
+            // The 26px interior minus an even line box leaves whole pixels on both sides;
+            // the default 21px box sat half a pixel high and its text read off-center.
+            .line_height(px(20.))
             .font_weight(FontWeight::MEDIUM)
             .text_color(rgb(if enabled { palette().text } else { palette().faint }))
             .when(enabled, |d| {
