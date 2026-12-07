@@ -1,0 +1,3 @@
+interface:
+  display_name: "Phoenix Implement Plan"
+  short_description: "Implementa planos e specs na branch atual"

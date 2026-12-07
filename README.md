@@ -6,6 +6,21 @@ O **Navegador do projeto** abre uma aba para páginas HTTP(S), inclusive `localh
 
 A visualização padrão é **Desktop**, com o tamanho disponível na aba. Escolha iPhone, iPad ou MacBook para testar o layout com outra resolução e outro *user agent*. A emulação usa o mesmo motor Edge, não o Safari. O Phoenix cria o [WebView2 Evergreen do Windows](https://developer.microsoft.com/microsoft-edge/webview2/#download) sob demanda, sem distribuir Chromium; fechar a aba libera seu controlador. Sem esse runtime, as outras abas continuam disponíveis.
 
+## Skills para agentes
+
+O Phoenix distribui cinco skills em `skills/`: `phoenix-start-repository`, `phoenix-create-plan`, `phoenix-implement-plan`, `phoenix-code-review` e `phoenix-clean-repository`. Elas são instaladas no agente, independentemente do aplicativo Windows.
+
+Na raiz do projeto que vai usar as skills, escolha quais instalar ou indique uma pelo nome:
+
+```bash
+npx skills add majestic-world/Phoenix
+npx skills add majestic-world/Phoenix --skill phoenix-create-plan
+```
+
+Use `npx skills check` para consultar atualizações e `npx skills update` para aplicá-las. O [CLI `skills`](https://github.com/vercel-labs/skills) acompanha o conteúdo publicado no Git; `metadata.version` identifica a versão de cada skill, independentemente da versão do IDE. Mantenha `skills-lock.json` no projeto consumidor para reproduzir a instalação.
+
+As dependências do fluxo original são separadas: `phoenix-start-repository` usa `setup-matt-pocock-skills`; `phoenix-implement-plan` usa `tdd` e `code-review` (não `phoenix-code-review`). A passagem opcional de plano para spec usa `to-spec`.
+
 ## Build
 
 Requisitos: Rustup, compilador MSVC x64 e Windows SDK. Git for Windows é necessário para o painel Git. As CLIs dos agentes são instaladas por você.
