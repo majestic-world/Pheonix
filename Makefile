@@ -16,4 +16,4 @@ dev:
 	cargo run
 
 run:
-	cargo run --release
+	cargo run --profile fast
