@@ -3,7 +3,7 @@
 ## 0.6
 
 ### Interface
-- Arquivos e pastas ignorados pelo Git, como `target` e `dist` quando estão no `.gitignore`, aparecem em tom mais discreto na árvore sem deixar de ser navegáveis.
+- Arquivos e pastas ignorados pelo Git, como `target` e `dist` quando estão no `.gitignore`, aparecem com nomes e ícones em cinza mais escuro na árvore sem deixar de ser navegáveis.
 
 ## 0.5
 

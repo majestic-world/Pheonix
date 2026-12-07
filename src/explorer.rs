@@ -897,7 +897,7 @@ impl Explorer {
                     .min_w_0()
                     .truncate()
                     .when(entry.kind != Kind::Folder, |d| d.text_size(px(12.)))
-                    .when_some(status.map(|(tint, _)| tint).or_else(|| ignored.then(|| palette().muted)), |d, tint| {
+                    .when_some(status.map(|(tint, _)| tint).or_else(|| ignored.then(|| palette().faint)), |d, tint| {
                         d.text_color(rgb(tint))
                     })
                     .child(entry.name.clone()),
