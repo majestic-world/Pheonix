@@ -1,7 +1,7 @@
 use super::Browser;
 use crate::Phoenix;
 use anyhow::{Context, Result, ensure};
-use gpui::Window;
+use gpui::{ClipboardItem, Window};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
@@ -11,18 +11,9 @@ use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
     Microsoft::Web::WebView2::Win32::*, take_pwstr,
 };
-use windows::Win32::UI::{
-    Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::GetForegroundWindow,
-};
 use windows::core::{HSTRING, PWSTR, w};
 
-#[derive(Clone)]
-pub(crate) struct Capture {
-    pub title: String,
-    pub text: String,
-}
-
-async fn call(web: &ICoreWebView2, method: &str, args: Value) -> Result<Value> {
+pub(super) async fn call(web: &ICoreWebView2, method: &str, args: Value) -> Result<Value> {
     let (tx, rx) = async_channel::bounded(1);
     unsafe {
         web.CallDevToolsProtocolMethod(
@@ -82,7 +73,7 @@ fn location(web: &ICoreWebView2) -> Result<Url> {
     Ok(url)
 }
 
-pub(super) async fn pick(web: ICoreWebView2, ready: impl FnOnce()) -> Result<Option<Capture>> {
+async fn pick(web: ICoreWebView2, ready: impl FnOnce()) -> Result<Option<String>> {
     let url = location(&web)?;
     let mut inspect = Inspect {
         web: &web,
@@ -190,7 +181,7 @@ pub(super) async fn pick(web: ICoreWebView2, ready: impl FnOnce()) -> Result<Opt
         text.truncate(text.floor_char_boundary((8192 - MARK.len()).min(text.len())));
         text.push_str(MARK);
     }
-    Ok(Some(Capture { title, text }))
+    Ok(Some(text))
 }
 
 impl Browser {
@@ -200,23 +191,19 @@ impl Browser {
         w: &mut Window,
         cx: &mut gpui::Context<Phoenix>,
     ) {
-        if self.selection.take().is_some() {
+        if self.cancel_selection() {
             cx.notify();
             return;
         }
-        let Some(chat) = host
-            .active_chat()
-            .cloned()
-            .filter(|_| !host.launcher_open && !host.settings)
-        else {
-            self.error.replace(Some(
-                "Abra ou escolha um chat neste projeto para selecionar um elemento.",
-            ));
+        if host.launcher_open || host.settings {
+            return;
+        }
+        let Some(web) = self.web() else {
+            self.error.replace(Some("Aguarde o navegador carregar antes de selecionar."));
             cx.notify();
             return;
         };
-        let Some(web) = self.web() else { return };
-        let destination = host.active;
+        let tab = host.active;
         let document = self.document.get();
         let session = Rc::downgrade(self);
         self.error.take();
@@ -233,49 +220,37 @@ impl Browser {
             let Some(browser) = session.upgrade() else {
                 return;
             };
-            let mut restore_focus = false;
-            let _ = owner.update_in(cx, |v, w, cx| {
-                browser.selection.take();
-                if !v.browser.as_ref().is_some_and(|b| Rc::ptr_eq(b, &browser))
-                    || destination != v.active
-                    || v.active_chat() != Some(&chat)
+            let _ = owner.update(cx, |v, cx| {
+                if browser.selection.take().is_none()
+                    || !v.browser.as_ref().is_some_and(|b| Rc::ptr_eq(b, &browser))
+                    || tab != v.active
                     || v.launcher_open
                     || v.settings
                     || document != browser.document.get()
                 {
                     return;
                 }
-                match result {
-                    Ok(Some(selection)) => {
-                        match chat.update(cx, |c, cx| c.attach_element(selection, w, cx)) {
-                            Ok(()) => restore_focus = true,
-                            Err(error) => v.notice = error.to_string(),
-                        }
+                let status = match result {
+                    Ok(Some(text)) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        "Elemento copiado. Cole onde quiser."
                     }
-                    Ok(None) => {}
-                    Err(error) => {
-                        v.notice = format!("Não foi possível inspecionar o elemento: {error}");
-                    }
-                }
+                    Ok(None) => "Seleção cancelada.",
+                    Err(_) => "Não foi possível selecionar. Escolha um elemento da página principal em HTTP ou HTTPS.",
+                };
+                browser.error.replace(Some(status));
                 cx.notify();
             });
-            // GPUI focus selects the composer; Win32 focus must also leave the Chromium child.
-            if restore_focus && unsafe { GetForegroundWindow() } == browser.hwnd {
-                let _ = unsafe { SetFocus(Some(browser.hwnd)) };
-            }
         });
-        self.selection.replace(Some((destination, task)));
+        self.selection.replace(Some(task));
         cx.notify();
     }
 
-    pub(crate) fn targets(&self, tab: u64) -> bool {
-        self.selection
-            .borrow()
-            .as_ref()
-            .is_none_or(|(target, _)| *target == tab)
-    }
-
     pub(crate) fn cancel_selection(&self) -> bool {
-        self.selection.take().is_some()
+        if self.selection.take().is_none() {
+            return false;
+        }
+        self.error.replace(Some("Seleção cancelada."));
+        true
     }
 }

@@ -3,8 +3,8 @@
 ## 0.3
 
 ### Navegador de projeto
-- Preview HTTP(S) ao lado do chat, usando o WebView2 Evergreen do Windows. Cada projeto mantém sua navegação durante a sessão.
-- **Selecionar elemento** anexa ao rascunho um recorte revisável de HTML, estilos e seletor, sem enviar até você confirmar.
+- Preview HTTP(S) em uma aba do projeto, com visualização Desktop ou emulação de iPhone, iPad e MacBook pelo WebView2 do Windows.
+- **Selecionar elemento** copia HTML, estilos e seletor. Cole no chat ou terminal de sua escolha; não é necessário ter um agente aberto.
 
 ### Projetos e workspaces
 - Renomear projetos apenas no painel (a pasta no disco não muda).

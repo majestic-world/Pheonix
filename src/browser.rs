@@ -1,8 +1,11 @@
+mod devices;
 mod navigation;
 mod picker;
 use gpui::{prelude::*, *};
-use gpui_kit::component::input::{Input, InputEvent, InputState};
-pub(crate) use picker::Capture;
+use gpui_kit::component::{
+    input::{Input, InputEvent, InputState},
+    tooltip::Tooltip,
+};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 use std::{
     cell::{Cell, OnceCell, RefCell},
@@ -15,24 +18,28 @@ use webview2_com::{
 };
 use windows::{
     Win32::Foundation::{E_POINTER, HWND, RECT},
+    Win32::UI::{Input::KeyboardAndMouse::{GetFocus, SetFocus}, WindowsAndMessaging::GetForegroundWindow},
     core::{Error, HSTRING, PCWSTR, w},
 };
 
 pub(crate) struct Browser {
-    hwnd: HWND,
     controller: OnceCell<ICoreWebView2Controller>,
+    closed: Cell<bool>,
+    title: RefCell<SharedString>,
     geometry: Cell<Option<RECT>>,
+    preview: devices::Preview,
     visible: Cell<bool>,
     address: Entity<InputState>,
     error: RefCell<Option<&'static str>>,
     _enter: Subscription,
-    selection: RefCell<Option<(u64, Task<()>)>>,
+    selection: RefCell<Option<Task<()>>>,
     preparing: Cell<bool>,
     document: Rc<Cell<u64>>,
 }
 
 impl Browser {
     pub(crate) fn open(
+        tab: u64,
         window: &mut Window,
         cx: &mut Context<crate::Phoenix>,
     ) -> anyhow::Result<Rc<Self>> {
@@ -59,24 +66,25 @@ impl Browser {
                 b.navigate(cx);
             }
         });
-        let document = Rc::new(Cell::new(0));
         let browser = Rc::new(Self {
-            hwnd,
             controller: OnceCell::new(),
+            closed: Cell::new(false),
+            title: RefCell::new("Navegador".into()),
             geometry: Cell::new(None),
+            preview: devices::Preview::default(),
             visible: Cell::new(false),
             address,
             error: RefCell::default(),
             _enter: enter,
             selection: RefCell::default(),
             preparing: Cell::new(false),
-            document: document.clone(),
+            document: Rc::new(Cell::new(0)),
         });
         let (events, changes) = async_channel::unbounded();
         let session = Rc::downgrade(&browser);
         cx.spawn_in(window, async move |owner, cx| {
             while let Ok(change) = changes.recv().await {
-                let Some(browser) = session.upgrade() else {
+                let Some(browser) = session.upgrade().filter(|b| !b.closed.get()) else {
                     break;
                 };
                 let _ = owner.update_in(cx, |_, w, cx| {
@@ -96,6 +104,14 @@ impl Browser {
                                     w,
                                     cx,
                                 )
+                            });
+                        }
+                        navigation::Change::Title(title) => {
+                            let title = title.trim();
+                            browser.title.replace(if title.is_empty() {
+                                "Navegador".into()
+                            } else {
+                                title[..title.floor_char_boundary(256)].to_owned().into()
                             });
                         }
                         navigation::Change::Loaded => {
@@ -118,27 +134,34 @@ impl Browser {
         })
         .detach();
         let weak = Rc::downgrade(&browser);
+        let creating = weak.clone();
+        let attaching = weak.clone();
         let (tx, rx) = async_channel::bounded(1);
         // COM completes on the window's STA. Never pump Windows messages inside a GPUI update.
         unsafe {
+            let ready = tx.clone();
+            let on_controller = CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |status, controller| {
+                let result = status
+                    .and_then(|_| controller.ok_or_else(|| Error::from(E_POINTER)))
+                    .and_then(|controller| match attaching.upgrade().filter(|b| !b.closed.get()) {
+                        Some(browser) => browser.attach_controller(controller, events),
+                        None => controller.Close(),
+                    });
+                let _ = ready.try_send(result);
+                Ok(())
+            }));
             CreateCoreWebView2EnvironmentWithOptions(
                 PCWSTR::null(),
                 &directory,
                 None,
                 &CreateCoreWebView2EnvironmentCompletedHandler::create(Box::new(
                     move |status, env| {
-                        let ready = tx.clone();
-                        let result = status.and_then(|_| env.ok_or(Error::from(E_POINTER))).and_then(|env| env.CreateCoreWebView2Controller(hwnd, &CreateCoreWebView2ControllerCompletedHandler::create(Box::new(move |status, controller| {
-                let result = status.and_then(|_| controller.ok_or(Error::from(E_POINTER))).and_then(|controller| {
-                    controller.SetIsVisible(false)?;
-                    let web = controller.CoreWebView2()?;
-                    navigation::secure(&web, events, document)?;
-                    web.NavigateToString(w!("<!doctype html><html lang='pt-BR'><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Preview do projeto</title><h1>Preview do projeto</h1><details><summary>Sobre o preview</summary>Página inicial do navegador do Phoenix.</details></html>"))?;
-                    Ok(controller)
-                });
-                if let Err(e) = ready.try_send(result) && let Ok(controller) = e.into_inner() { controller.Close()?; }
-                Ok(())
-            }))));
+                        // An environment request cannot be aborted once issued; a closed tab
+                        // must never turn a late environment into a new browser controller.
+                        if creating.upgrade().is_none_or(|b| b.closed.get()) { return Ok(()); }
+                        let result = status
+                            .and_then(|_| env.ok_or_else(|| Error::from(E_POINTER)))
+                            .and_then(|env| env.CreateCoreWebView2Controller(hwnd, &on_controller));
                         if let Err(error) = result {
                             let _ = tx.try_send(Err(error));
                         }
@@ -147,26 +170,15 @@ impl Browser {
                 )),
             )?;
         }
-        cx.spawn(async move |owner, cx| {
+        cx.spawn_in(window, async move |owner, cx| {
             let Ok(result) = rx.recv().await else { return };
-            let Some(browser) = weak.upgrade() else {
-                if let Ok(c) = result {
-                    let _ = unsafe { c.Close() };
-                }
-                return;
-            };
-            let _ = owner.update(cx, |v, cx| {
-                let active = v.browser.as_ref().is_some_and(|b| Rc::ptr_eq(b, &browser));
-                match result {
-                    Ok(controller) => {
-                        let _ = browser.controller.set(controller);
+            let Some(browser) = weak.upgrade().filter(|b| !b.closed.get()) else { return };
+            let _ = owner.update_in(cx, |v, w, cx| {
+                if let Err(error) = result {
+                    if browser.address.focus_handle(cx).is_focused(w) {
+                        w.focus(&v.workspace_focus, cx);
                     }
-                    Err(error) if active => {
-                        v.browser_failure =
-                            Some(format!("Não foi possível iniciar o WebView2: {error}"));
-                        v.browser = None;
-                    }
-                    Err(_) => v.parked_browsers.retain(|_, b| !Rc::ptr_eq(b, &browser)),
+                    v.browser_start_failed(tab, &browser, format!("Não foi possível iniciar o WebView2: {error}"));
                 }
                 cx.notify();
             });
@@ -174,12 +186,65 @@ impl Browser {
         .detach();
         Ok(browser)
     }
+
+    fn attach_controller(
+        &self,
+        controller: ICoreWebView2Controller,
+        events: async_channel::Sender<navigation::Change>,
+    ) -> windows::core::Result<()> {
+        let configured = unsafe {
+            (|| {
+                controller.SetIsVisible(false)?;
+                let web = controller.CoreWebView2()?;
+                navigation::secure(&web, events, self.document.clone())?;
+                web.NavigateToString(w!("<!doctype html><html lang='pt-BR'><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Preview do projeto</title><h1>Preview do projeto</h1><details><summary>Sobre o preview</summary>Página inicial do navegador do Phoenix.</details></html>"))
+            })()
+        };
+        if let Err(error) = configured {
+            let _ = unsafe { controller.Close() };
+            return Err(error);
+        }
+        let _ = self.controller.set(controller);
+        Ok(())
+    }
+
+    pub(crate) fn title(&self) -> SharedString { self.title.borrow().clone() }
+
+    pub(crate) fn ready(&self) -> bool { self.controller.get().is_some() }
+
+    // GPUI tracks logical focus separately from WebView2's native child HWND.
+    // Return keyboard input to our window on chrome clicks, never activate a background app.
+    pub(crate) fn focus_host(w: &Window) {
+        let Ok(handle) = HasWindowHandle::window_handle(w) else { return };
+        let RawWindowHandle::Win32(raw) = handle.as_raw() else { return };
+        let hwnd = HWND(raw.hwnd.get() as _);
+        unsafe {
+            if GetForegroundWindow() == hwnd && GetFocus() != hwnd {
+                let _ = SetFocus(Some(hwnd));
+            }
+        }
+    }
+
+    pub(crate) fn focus_address(&self, w: &mut Window, cx: &mut App) {
+        Self::focus_host(w);
+        self.address.update(cx, |field, cx| field.focus(w, cx));
+    }
+
+    pub(crate) fn close(&self) {
+        if self.closed.replace(true) { return; }
+        self.hide();
+        if let Some(controller) = self.controller.get() {
+            let _ = unsafe { controller.Close() };
+        }
+    }
+
     pub(crate) fn hide(&self) {
         self.selection.take();
-        if let Some(c) = self.controller.get() {
-            let _ = unsafe { c.SetIsVisible(false) };
+        if self.visible.get() && let Some(c) = self.controller.get()
+            && unsafe { c.SetIsVisible(false) }.is_ok()
+        {
+            self.visible.set(false);
         }
-        self.visible.set(false);
     }
 
     fn web(&self) -> Option<ICoreWebView2> {
@@ -202,7 +267,7 @@ impl Browser {
         cx.notify();
     }
 
-    pub(crate) fn toolbar(&self, cx: &mut Context<crate::Phoenix>) -> Div {
+    pub(crate) fn toolbar(self: &Rc<Self>, cx: &mut Context<crate::Phoenix>) -> Div {
         let mut bar = div().flex().items_center().gap_1().p_1();
         for (id, label, glyph) in [
             ("back", "Voltar", "‹"),
@@ -230,6 +295,7 @@ impl Browser {
             ));
         }
         bar = bar
+            .child(self.device_selector())
             .child(
                 div()
                     .flex_1()
@@ -253,9 +319,17 @@ impl Browser {
         } else {
             "Cancelar seleção"
         };
+        let tip = if armed {
+            "Cancelar seleção (Esc)"
+        } else {
+            "Selecionar um elemento para copiar seu contexto"
+        };
         bar = bar.child(
             crate::chrome::tool_frame("pick-element", label)
-                .child(svg().path("icons/mouse-pointer-2.svg").size(px(16.)))
+                .aria_description(tip)
+                .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
+                .child(svg().path("icons/square-mouse-pointer.svg").size(px(16.))
+                    .when(armed, |icon| icon.text_color(rgb(crate::theme::palette().accent))))
                 .on_click(cx.listener(|v, _, w, cx| {
                     if let Some(browser) = v.browser.clone() {
                         browser.toggle_selection(v, w, cx);
@@ -266,7 +340,7 @@ impl Browser {
             .flex()
             .flex_col()
             .child(bar)
-            .children(self.error.borrow().map(|s| {
+            .children(self.error.borrow().or(self.preview.error()).map(|s| {
                 div()
                     .id("browser-alert")
                     .role(Role::Status)
@@ -279,23 +353,29 @@ impl Browser {
         let browser = self.clone();
         canvas(
             |_, _, _| (),
-            move |bounds, _, w, _| {
+            move |bounds, _, w, cx| {
                 let Some(controller) = browser.controller.get() else {
                     return;
                 };
-                let b = bounds.scale(w.scale_factor());
+                let inspecting = browser.selection.borrow().is_some();
+                let (viewport, layout) = browser.preview.fit(bounds, inspecting);
+                let b = viewport.scale(w.scale_factor());
                 let rect = RECT {
                     left: b.origin.x.0.round() as i32,
                     top: b.origin.y.0.round() as i32,
                     right: (b.origin.x.0 + b.size.width.0).round() as i32,
                     bottom: (b.origin.y.0 + b.size.height.0).round() as i32,
                 };
-                let preparing = browser.preparing.get() && browser.selection.borrow().is_some();
+                let preparing = browser.preparing.get() && inspecting;
                 let visible = !obscured
+                    && !browser.preview.menu_open.get()
                     && !preparing
                     && rect.right > rect.left
                     && rect.bottom > rect.top
                     && !w.context_stack().iter().any(|c| c.contains("PopupMenu"));
+                if visible {
+                    browser.sync_device(layout, w, cx);
+                }
                 unsafe {
                     if visible
                         && browser.geometry.get() != Some(rect)
@@ -311,13 +391,5 @@ impl Browser {
             },
         )
         .size_full()
-    }
-}
-
-impl Drop for Browser {
-    fn drop(&mut self) {
-        if let Some(controller) = self.controller.take() {
-            let _ = unsafe { controller.Close() };
-        }
     }
 }

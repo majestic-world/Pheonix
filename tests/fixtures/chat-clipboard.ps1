@@ -40,6 +40,15 @@ try {
     [Console]::WriteLine('ready')
     while ($null -ne ($cmd = [Console]::ReadLine())) {
         if ($cmd -eq 'quit') { break }
+        if ($Marker -and !$Expected64 -and $cmd -eq 'copied') {
+            $sequence = [Sequence]::GetClipboardSequenceNumber()
+            $owner = [Sequence]::OwnerPid()
+            if ($sequence -eq $expected -or ($owner -and $owner -ne $SourcePid)) { throw 'Fixture did not replace the clipboard.' }
+            if (![Windows.Forms.Clipboard]::GetText().Contains($Marker) -or [Sequence]::GetClipboardSequenceNumber() -ne $sequence) { throw 'Clipboard is not the fixture selection.' }
+            $mine = $sequence
+            [Console]::WriteLine('confirmed')
+            continue
+        }
         if ($Expected64 -or $cmd -notin @('amber','blue','mixed')) { throw 'Invalid clipboard fixture command.' }
         if ([Sequence]::GetClipboardSequenceNumber() -ne $expected) { throw 'Clipboard changed outside the test.' }
         $width = if ($cmd -eq 'amber') { 96 } else { 64 }
@@ -76,6 +85,9 @@ try {
             if ([Sequence]::GetClipboardSequenceNumber() -ne $written) { throw 'Clipboard changed during comparison.' }
             if ($owner -eq $SourcePid -or $actual.Contains($Marker)) { $mine = $written }
             if (![string]::Equals($wanted,$actual,[StringComparison]::Ordinal)) { throw 'Copied text did not match the complete original fixture message.' }
+        } elseif ($Marker -and !$mine) {
+            $written = [Sequence]::GetClipboardSequenceNumber()
+            if ($written -ne $expected -and [Windows.Forms.Clipboard]::GetText().Contains($Marker) -and [Sequence]::GetClipboardSequenceNumber() -eq $written) { $mine = $written }
         }
     } finally {
         if ($null -ne $mine -and [Sequence]::GetClipboardSequenceNumber() -eq $mine) {

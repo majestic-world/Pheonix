@@ -3,7 +3,7 @@ use std::cell::Cell;
 use std::rc::Rc;
 use url::Url;
 use webview2_com::{
-    DownloadStartingEventHandler, LaunchingExternalUriSchemeEventHandler,
+    DocumentTitleChangedEventHandler, DownloadStartingEventHandler, LaunchingExternalUriSchemeEventHandler,
     Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler,
     NavigationStartingEventHandler, NewWindowRequestedEventHandler,
     PermissionRequestedEventHandler, SourceChangedEventHandler, take_pwstr,
@@ -13,6 +13,7 @@ use windows::core::{BOOL, Interface, PWSTR, Result};
 pub(super) enum Change {
     Navigating,
     Address(String),
+    Title(String),
     Loaded,
     Failed,
     Blocked,
@@ -117,6 +118,18 @@ pub(super) fn secure(
                     let mut uri = PWSTR::null();
                     web.Source(&mut uri)?;
                     let _ = events.try_send(Change::Address(take_pwstr(uri)));
+                }
+                Ok(())
+            })),
+            &mut token,
+        )?;
+        let events = tx.clone();
+        web.add_DocumentTitleChanged(
+            &DocumentTitleChangedEventHandler::create(Box::new(move |web, _| {
+                if let Some(web) = web {
+                    let mut title = PWSTR::null();
+                    web.DocumentTitle(&mut title)?;
+                    let _ = events.try_send(Change::Title(take_pwstr(title)));
                 }
                 Ok(())
             })),

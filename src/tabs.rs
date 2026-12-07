@@ -1,5 +1,6 @@
 use crate::{
     Phoenix, Session,
+    browser::Browser,
     chat::process::Job,
     chat_view::ChatView,
     document::{Document, DocumentChanged},
@@ -9,7 +10,7 @@ use crate::{
     repository::{Change, Side, Snapshot},
 };
 use gpui::{prelude::*, *};
-use std::{collections::HashMap, fs, io, path::{Path, PathBuf}, sync::Arc};
+use std::{collections::HashMap, fs, io, path::{Path, PathBuf}, rc::Rc, sync::Arc};
 
 pub(crate) struct Tab {
     pub id: u64,
@@ -17,6 +18,7 @@ pub(crate) struct Tab {
 }
 
 pub(crate) enum Content {
+    Browser(BrowserTab),
     Terminal {
         tool: &'static str,
         session: Session,
@@ -39,6 +41,23 @@ pub(crate) enum Content {
         title: SharedString,
         view: Entity<PatchView>,
     },
+}
+
+/// The tab, not the currently rendered canvas or the project rail, owns the native session.
+pub(crate) struct BrowserTab(pub(crate) Result<Rc<Browser>, String>);
+
+impl BrowserTab {
+    fn open(id: u64, w: &mut Window, cx: &mut Context<Phoenix>) -> Self {
+        Self(Browser::open(id, w, cx).map_err(|e| format!("Não foi possível iniciar o WebView2: {e}")))
+    }
+}
+
+impl Drop for BrowserTab {
+    fn drop(&mut self) {
+        if let Ok(browser) = &self.0 {
+            browser.close();
+        }
+    }
 }
 
 /// Which tabs a tab's context menu closes.
@@ -195,6 +214,44 @@ impl Phoenix {
     fn current_tab(&self) -> Option<&Tab> {
         self.tabs.iter().find(|t| t.id == self.active)
     }
+    pub(crate) fn browser_tab(&self) -> Option<&BrowserTab> {
+        match &self.current_tab()?.content {
+            Content::Browser(tab) => Some(tab),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn open_browser(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let id = if let Some(tab) = self.tabs.iter().find(|t| matches!(t.content, Content::Browser(_))) {
+            tab.id
+        } else {
+            self.next += 1;
+            let tab = BrowserTab::open(self.next, w, cx);
+            self.tabs.push(Tab { id: self.next, content: Content::Browser(tab) });
+            self.next
+        };
+        self.activate_tab(id, w, cx);
+    }
+
+    pub(crate) fn retry_browser(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Some(tab) = self.tabs.iter_mut().find(|t| t.id == self.active) else { return };
+        let Content::Browser(previous) = &mut tab.content else { return };
+        if previous.0.is_err() {
+            *previous = BrowserTab::open(tab.id, w, cx);
+            self.activate_tab(self.active, w, cx);
+        }
+    }
+
+    pub(crate) fn browser_start_failed(&mut self, id: u64, browser: &Rc<Browser>, error: String) {
+        let mut tabs = self.tabs.iter_mut().chain(self.parked.values_mut().flat_map(|p| &mut p.items));
+        if let Some(Tab { content: Content::Browser(tab), .. }) = tabs.find(|t| t.id == id)
+            && tab.0.as_ref().is_ok_and(|session| Rc::ptr_eq(session, browser))
+        {
+            *tab = BrowserTab(Err(error));
+            if self.active == id { self.browser = None; }
+        }
+    }
+
     pub(crate) fn session(&self) -> Option<&Session> {
         self.current_tab()?.as_terminal().map(|(_, s)| s)
     }
@@ -375,8 +432,14 @@ impl Phoenix {
         }
     }
     fn focus_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
-        if self.active != id && let Some(browser) = &self.browser { browser.cancel_selection(); }
         self.active = id;
+        let next_browser = self.browser_tab().and_then(|tab| tab.0.as_ref().ok()).cloned();
+        if let Some(previous) = &self.browser
+            && next_browser.as_ref().is_none_or(|next| !Rc::ptr_eq(next, previous))
+        {
+            previous.hide();
+        }
+        self.browser = next_browser;
         self.launcher_open = false;
         self.settings = false;
         self.composing.clear();
@@ -388,6 +451,8 @@ impl Phoenix {
         }
         if let Some(view) = self.active_chat().cloned() {
             view.update(cx, |chat, cx| chat.focus(w, cx));
+        } else if let Some(browser) = &self.browser {
+            browser.focus_address(w, cx);
         } else {
             w.focus(if self.session().is_some() { &self.focus } else { &self.workspace_focus }, cx);
         }

@@ -1,5 +1,5 @@
 use super::{Action, Driver, Event, Kind, Wire};
-use crate::chat::{PlanItem, Prompt, PromptPart, Protocol, WorkState};
+use crate::chat::{PlanItem, PromptPart, Protocol, WorkState};
 use crate::chat::prompt::mixed_fixture;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -189,8 +189,6 @@ fn skill_discovery_through_turn_start_preserves_user_input_and_resolves_only_uni
     }).unwrap();
     let [command] = commands.as_slice() else { panic!("unexpected skill choices: {commands:?}") };
     assert_eq!((&*command.name, &*command.description, &*command.invocation), ("check", "Run checks", "$check"));
-    let page = d.turn_input(Prompt(vec![PromptPart::PageContext("Button: $check".into())]));
-    assert_eq!(page, json!([{"type":"text","text":"Button: $check","text_elements":[]}]));
     let mut prompt = mixed_fixture();
     prompt.0[2] = PromptPart::Text(format!("please use {} then {} again", command.invocation, command.invocation));
     d.action(Action::Send(prompt), &mut io);

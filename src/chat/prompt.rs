@@ -9,7 +9,6 @@ pub(crate) struct Prompt(pub Vec<PromptPart>);
 #[derive(Clone)]
 pub(crate) enum PromptPart {
     Text(String),
-    PageContext(String),
     Image {
         mime: &'static str,
         bytes: Arc<[u8]>,
@@ -20,7 +19,6 @@ impl fmt::Debug for PromptPart {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Text(text) => f.debug_tuple("Text").field(text).finish(),
-            Self::PageContext(text) => f.debug_tuple("PageContext").field(&text.len()).finish(),
             Self::Image { mime, bytes } => f
                 .debug_struct("Image")
                 .field("mime", mime)
@@ -57,7 +55,7 @@ impl Prompt {
             return Value::String(std::mem::take(text));
         }
         Value::Array(self.0.into_iter().map(|part| match part {
-            PromptPart::Text(text) | PromptPart::PageContext(text) => {
+            PromptPart::Text(text) => {
                 let mut block = json!({"type":"text"});
                 block["text"] = Value::String(text);
                 if agent == Agent::Codex { block["text_elements"] = Value::Array(Vec::new()); }
@@ -92,7 +90,7 @@ impl Prompt {
 #[cfg(test)]
 pub(super) fn mixed_fixture() -> Prompt {
     Prompt(vec![
-        PromptPart::PageContext("before".into()),
+        PromptPart::Text("before".into()),
         PromptPart::Image {
             mime: "image/png",
             bytes: Arc::from([0xfb, 0xff]),

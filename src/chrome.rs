@@ -139,6 +139,11 @@ fn workspace_tab(
 ) -> impl IntoElement {
     let id = tab.id;
     let (title, label, tip, glyph, terminal, exited) = match &tab.content {
+        Content::Browser(tab) => {
+            let title = tab.0.as_ref().map_or_else(|_| "Navegador".into(), |browser| browser.title());
+            let label = format!("Navegador: {title}");
+            (title, label.clone(), label, icon("icons/globe.svg", palette().accent, 14.).into_any_element(), false, false)
+        }
         Content::File { path, title, .. } => (
             title.clone(),
             format!("Arquivo: {title}"),
@@ -491,12 +496,6 @@ impl Phoenix {
         let compact = width < 780.;
         if self.context_folder.as_ref() != Some(&self.directory) {
             let previous = self.context_folder.replace(self.directory.clone());
-            self.browser_failure = None;
-            if let Some(previous) = &previous && let Some(browser) = self.browser.take() {
-                browser.hide();
-                self.parked_browsers.insert(previous.clone(), browser);
-            }
-            self.browser = self.parked_browsers.remove(&self.directory);
             if let (Some(previous), Some(review)) = (previous, self.review.take()) {
                 review.update(cx, |r, cx| r.set_visible(false, cx));
                 if review.read(cx).has_pending_writes() {
@@ -506,7 +505,7 @@ impl Phoenix {
             self.review = self.parked_reviews.remove(&self.directory);
             self.explorer = None;
         }
-        let inspect = self.browser.is_none() && self.show_inspector.unwrap_or(width >= 1000.);
+        let inspect = self.show_inspector.unwrap_or(width >= 1000.);
         let show_files = inspect && self.prefs.inspector_mode != InspectorMode::Git;
         let show_git = inspect && self.prefs.inspector_mode != InspectorMode::Files;
         let diff = self.active_diff().cloned();
@@ -613,17 +612,9 @@ impl Phoenix {
                     )
                     .child(self.run_button(cx))
                     .child(toolbar_divider())
-                    .child(tool_button("browser", "Navegador do projeto", "icons/globe.svg", self.browser.is_some())
-                        .on_click(cx.listener(|v, _, w, cx| {
-                            if v.browser.take().is_none() {
-                                v.browser_failure = None;
-                                match crate::browser::Browser::open(w, cx) {
-                                    Ok(browser) => v.browser = Some(browser),
-                                    Err(error) => v.browser_failure = Some(format!("Não foi possível abrir o WebView2: {error}")),
-                                }
-                            }
-                            cx.notify();
-                        })))
+                    .child(tool_button("browser", "Navegador do projeto", "icons/globe.svg",
+                        self.browser_tab().is_some() && !launchpad && !self.settings)
+                        .on_click(cx.listener(|v, _, w, cx| v.open_browser(w, cx))))
                     .child(
                         tool_button(
                             "session-chooser",
@@ -652,7 +643,6 @@ impl Phoenix {
                             inspect,
                         )
                         .on_click(cx.listener(move |v, _, _, cx| {
-                            if let Some(browser) = v.browser.take() { browser.hide(); }
                             v.show_inspector = Some(!inspect);
                             if compact && !inspect {
                                 v.show_nav = Some(false)
@@ -664,6 +654,8 @@ impl Phoenix {
         let body = div()
             .id(if showing_terminal {
                 "console-area"
+            } else if self.browser_tab().is_some() && !self.settings && !launchpad {
+                "project-browser"
             } else {
                 "workspace-content"
             })
@@ -674,10 +666,38 @@ impl Phoenix {
             .min_h_0()
             .bg(rgb(palette().panel))
             .overflow_hidden();
+        let update_notice = self.render_update_notice(cx);
+        let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some() || update_notice.is_some();
+        if let Some(browser) = &self.browser {
+            if self.settings || launchpad {
+                browser.hide();
+            } else if obscured {
+                browser.cancel_selection();
+            }
+        }
         let body = if self.settings {
             body.child(self.settings_page(w.scale_factor(), cx))
         } else if launchpad {
             body.child(self.launchpad(w.scale_factor(), cx))
+        } else if let Some(tab) = self.browser_tab() {
+            let body = body.role(Role::Group).aria_label("Navegador");
+            match &tab.0 {
+                Ok(browser) => {
+                    let body = body.child(browser.toolbar(cx));
+                    if browser.ready() {
+                        body.child(div().relative().flex_1().min_h_0().child(browser.surface(obscured)))
+                    } else {
+                        body.child(div().id("browser-loading").p_3().role(Role::Status).child("Iniciando navegador…"))
+                    }
+                }
+                Err(message) => body.child(div().id("webview-error").p_3().flex().flex_col().items_start().gap_2()
+                    .child(div().id("browser-start-error").role(Role::Status).aria_label(message.clone()).child(message.clone()))
+                    .child(tool_frame("retry-webview", "Tentar novamente").w_auto().px_2().child("Tentar novamente")
+                        .on_click(cx.listener(|v, _, w, cx| v.retry_browser(w, cx))))
+                    .child(tool_frame("get-webview", "Obter WebView2 da Microsoft").w_auto().px_2()
+                        .child("Obter WebView2 da Microsoft")
+                        .on_click(|_, _, cx| cx.open_url("https://developer.microsoft.com/microsoft-edge/webview2/#download")))),
+            }
         } else if let Some(chat) = self.active_chat() {
             body.child(chat.clone())
         } else if let Some(doc) = document {
@@ -702,12 +722,6 @@ impl Phoenix {
             .bg(rgb(palette().panel))
             .overflow_hidden()
             .child(header)
-            .when_some(self.browser_failure.as_ref(), |d, message| d.child(div().id("webview-error")
-                .role(Role::Status).aria_label(message.clone()).p_2().child(message.clone())
-                .child(div().id("get-webview").role(Role::Button).tab_index(0).cursor_pointer()
-                    .aria_label("Obter WebView2 da Microsoft").child("Obter WebView2 da Microsoft")
-                    .on_click(|_, _, cx| cx.open_url("https://developer.microsoft.com/microsoft-edge/webview2/#download")))
-                .child(" Depois, abra o navegador do projeto novamente.")))
             .when(!self.notice.is_empty(), |d| {
                 d.child(
                     div()
@@ -749,14 +763,6 @@ impl Phoenix {
             );
         }
         layout = layout.child(center);
-        let update_notice = self.render_update_notice(cx);
-        if let Some(browser) = &self.browser {
-            let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some() || update_notice.is_some();
-            if obscured || self.settings || self.launcher_open || !browser.targets(self.active) { browser.cancel_selection(); }
-            layout = layout.child(div().id("project-browser").role(Role::Group).aria_label("Navegador")
-                .w(px((width * 0.35).max(180.))).h_full().flex_none().flex().flex_col()
-                .child(browser.toolbar(cx)).child(div().flex_1().min_h_0().child(browser.surface(obscured))));
-        }
         if inspect {
             let mut segments = div()
                 .flex_1()

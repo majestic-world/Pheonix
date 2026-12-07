@@ -13,7 +13,7 @@ async function until(check, label) {
   throw Error(`Not observed: ${label}`);
 }
 
-async function clipboardFixture(args, action) {
+export async function clipboardFixture(args, action) {
   const helper = spawn('powershell.exe',['-NoProfile','-STA','-ExecutionPolicy','Bypass','-File',resolve('tests/fixtures/chat-clipboard.ps1'),...args],{windowsHide:true,stdio:['pipe','pipe','pipe']});
   let error = '';
   helper.stderr.on('data',chunk=>{ error += chunk; });

@@ -1,10 +1,9 @@
 use super::ChatView;
 use crate::{
-    browser::Capture,
     chat::{Kind, Prompt, PromptPart},
     chat_image::{self, ChatImage, MAX_PROMPT_IMAGE_BYTES},
 };
-use gpui::{prelude::*, App, ClipboardEntry, ClipboardItem, Context, Div, EntityInputHandler, Image, Role, Window, div, px};
+use gpui::{App, ClipboardEntry, ClipboardItem, Context, Div, EntityInputHandler, Image, Window};
 use gpui_kit::component::input::{InlineToken, InlineTokenSpan, RopeExt};
 use std::{rc::Rc, sync::Arc};
 
@@ -12,7 +11,6 @@ enum Slot {
     Preparing,
     Ready(ChatImage),
     Failed,
-    Element(Capture),
 }
 
 #[derive(Default)]
@@ -22,7 +20,6 @@ pub(super) struct Attachments {
     slots: Vec<Slot>,
     visible: Vec<usize>,
     generation: u64,
-    expanded: Option<usize>,
 }
 
 fn token(id: usize) -> InlineToken {
@@ -57,17 +54,16 @@ impl Attachments {
         true
     }
 
-    fn image(&self, id: usize) -> Result<Option<&ChatImage>, &'static str> {
+    fn image(&self, id: usize) -> Result<&ChatImage, &'static str> {
         match &self.slots[id - 1] {
-            Slot::Ready(image) => Ok(Some(image)),
-            Slot::Element(_) => Ok(None),
+            Slot::Ready(image) => Ok(image),
             Slot::Preparing => Err("Preparando imagem…"),
             Slot::Failed => Err("Imagem inválida. Apague a referência e cole novamente."),
         }
     }
 
     pub(super) fn problem(&self, support: Option<bool>) -> Option<&'static str> {
-        if self.visible.iter().any(|&id| !matches!(self.slots[id - 1], Slot::Element(_))) {
+        if !self.visible.is_empty() {
             match support {
                 Some(false) => return Some("O agente não aceita imagens. Remova os anexos."),
                 None => return Some("Aguarde a conexão para enviar imagens."),
@@ -91,16 +87,11 @@ impl Attachments {
             if start < range.start {
                 parts.push(PromptPart::Text(text[start..range.start].to_owned()));
             }
-            match &self.slots[id-1] {
-                Slot::Element(capture) => parts.push(PromptPart::PageContext(capture.text.clone())),
-                _ => {
-                    let image = self.image(id)?.expect("image slot");
-                    remaining = remaining.checked_sub(image.bytes.len()).ok_or(
-                        "As imagens da mensagem ultrapassam 5 MiB. Remova uma imagem e tente novamente.",
-                    )?;
-                    parts.push(PromptPart::Image { mime: image.mime, bytes: image.bytes.clone() });
-                }
-            }
+            let image = self.image(id)?;
+            remaining = remaining.checked_sub(image.bytes.len()).ok_or(
+                "As imagens da mensagem ultrapassam 5 MiB. Remova uma imagem e tente novamente.",
+            )?;
+            parts.push(PromptPart::Image { mime: image.mime, bytes: image.bytes.clone() });
             start = range.end;
         }
         if start < text.len() {
@@ -112,7 +103,7 @@ impl Attachments {
     fn previews(&self) -> impl Iterator<Item = (usize, &Arc<Image>)> {
         self.visible
             .iter()
-            .filter_map(|&id| Some((id, &self.image(id).ok()??.thumbnail)))
+            .filter_map(|&id| Some((id, &self.image(id).ok()?.thumbnail)))
     }
 
     pub(super) fn take_previews(&mut self) -> Vec<(usize, Arc<Image>)> {
@@ -139,7 +130,6 @@ impl Attachments {
         self.generation += 1;
         self.visible.clear();
         self.slots.clear();
-        self.expanded = None;
     }
 
     fn decode_slot(&mut self, generation: u64, id: usize) -> Option<&mut Slot> {
@@ -148,38 +138,6 @@ impl Attachments {
 }
 
 impl ChatView {
-    pub(crate) fn attach_element(&mut self, capture: Capture, w: &mut Window, cx: &mut Context<Self>) -> anyhow::Result<()> {
-        anyhow::ensure!(!self.draft_locked(), "O rascunho não está disponível para edição.");
-        let id = self.attachments.slots.len() + 1;
-        let reference = InlineToken::new(id.to_string(), format!("[{}]",capture.title));
-        self.composer.update(cx, |s,cx| s.replace_with_token(reference,w,cx))?;
-        self.attachments.slots.push(Slot::Element(capture));
-        self.attachments.sync(self.composer.read(cx).tokens());
-        self.focus(w,cx);
-        cx.notify();
-        Ok(())
-    }
-
-    pub(super) fn element_strip(&self, cx: &Context<Self>) -> Option<gpui::Stateful<Div>> {
-        let mut elements = self.attachments.visible.iter().filter_map(|&id| match &self.attachments.slots[id-1] {
-            Slot::Element(element) => Some((id,element)), _ => None,
-        }).peekable();
-        elements.peek()?;
-        Some(div().id("selected-elements").flex().flex_col().max_h(px(160.)).overflow_y_scroll().children(elements.map(|(id,el)| {
-            let expanded = self.attachments.expanded == Some(id);
-            div().flex().flex_col().child(div().flex().items_center().gap_2()
-                .child(div().id(("review-element",id)).role(Role::Button).tab_index(0).cursor_pointer()
-                    .aria_label(format!("Seleção: {}",el.title)).aria_expanded(expanded).child(el.title.clone())
-                    .on_click(cx.listener(move |v,_,_,cx| { v.attachments.expanded = (!expanded).then_some(id); cx.notify(); })))
-                .when(!self.draft_locked(), |row| row.child(div().id(("remove-element",id)).role(Role::Button)
-                    .aria_label(format!("Remover elemento #{id}")).tab_index(0).cursor_pointer().child("×")
-                    .on_click(cx.listener(move |v,_,w,cx| { v.delete_attachment_token(id,w,cx); v.focus(w,cx); })))))
-                .when(expanded, |d| d.child(div().id(("element-text",id)).role(Role::Group)
-                    .aria_label("Contexto do elemento").child(div().id(("element-content",id)).role(Role::Paragraph)
-                        .aria_label(el.text.clone()).child(el.text.clone()))))
-        })))
-    }
-
     pub(super) fn paste_clipboard(
         &mut self,
         item: &ClipboardItem,
@@ -306,23 +264,6 @@ mod tests {
             mime: "image/png",
             bytes,
         })
-    }
-
-    #[test]
-    fn selections_and_images_follow_live_editor_spans() {
-        let element = |s: &str| Slot::Element(Capture {title:s.into(),text:format!("snapshot {s}")});
-        let mut draft = Attachments {slots:vec![element("first"),ready(Arc::from([7])),element("last")],..Default::default()};
-        let content = InputContent::new("aCbIcA")
-            .with_token(1..2,InlineToken::new("3","C")).unwrap()
-            .with_token(3..4,InlineToken::new("2","I")).unwrap()
-            .with_token(5..6,InlineToken::new("1","A")).unwrap();
-        draft.sync(content.tokens());
-        let Prompt(parts)=draft.prompt("aCbIcA",content.tokens()).unwrap();
-        assert!(matches!(parts.as_slice(),[PromptPart::Text(a),PromptPart::PageContext(c),PromptPart::Text(b),PromptPart::Image{..},PromptPart::Text(d),PromptPart::PageContext(e)] if a=="a" && c=="snapshot last" && b=="b" && d=="c" && e=="snapshot first"));
-        let only=InputContent::new("C").with_token(0..1,InlineToken::new("3","C")).unwrap();
-        draft.sync(only.tokens());
-        assert_eq!(draft.problem(Some(false)),None);
-        assert!(matches!(draft.prompt("C",only.tokens()).unwrap().0.as_slice(),[PromptPart::PageContext(s)] if s=="snapshot last"));
     }
 
     #[test]

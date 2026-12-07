@@ -64,8 +64,6 @@ enum InspectorMode {
 
 struct Phoenix {
     browser: Option<std::rc::Rc<browser::Browser>>,
-    parked_browsers: HashMap<PathBuf, std::rc::Rc<browser::Browser>>,
-    browser_failure: Option<String>,
     focus: FocusHandle,
     focused_terminal: Option<u64>,
     directory: PathBuf,
@@ -189,19 +187,14 @@ impl Phoenix {
             return;
         }
         let opened = Session::open(&program, &self.directory, self.size, agent.filter(|_| full_access));
-        self.notice = fallback.unwrap_or_default();
         match opened {
             Ok(session) => {
-                self.launcher_open = false;
-                self.settings = false;
-                self.composing.clear();
                 self.next += 1;
                 let id = self.next;
-                self.active = id;
                 self.watch_terminal(id, name, &session, true, w, cx);
                 self.tabs.push(tabs::Tab::terminal(id, name, session));
-                w.focus(&self.focus, cx);
-                self.sync_terminal_focus(w);
+                self.activate_tab(id, w, cx);
+                if let Some(message) = fallback { self.notice = message; }
             }
             Err(error) => {
                 self.notice = format!("{name}: {error:#}. Check CLI paths or the project folder.")
@@ -323,6 +316,9 @@ impl Render for Phoenix {
         self.sync_project_pickers(window, cx);
         self.render_workspace(window, cx)
             .track_focus(&self.workspace_focus)
+            .capture_any_mouse_down(cx.listener(|v, _, w, _| {
+                if v.browser.is_some() { browser::Browser::focus_host(w); }
+            }))
             .capture_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
                 if e.keystroke.key == "escape" && v.browser.as_ref().is_some_and(|b| b.cancel_selection()) {
                     cx.stop_propagation(); cx.notify();
@@ -429,8 +425,6 @@ fn main() {
                     .detach();
                     let mut phoenix = Phoenix {
                         browser: None,
-                        parked_browsers: HashMap::new(),
-                        browser_failure: None,
                         focus,
                         focused_terminal: None,
                         terminal_focus_on_return: false,

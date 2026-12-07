@@ -656,7 +656,6 @@ impl Render for ChatView {
             })
             .when(self.options_open, |d| d.child(self.settings(cx)))
             .when_some(self.attachment_strip(cx), |d, strip| d.child(strip))
-            .when_some(self.element_strip(cx), |d, strip| d.child(strip))
             .when(!self.live && self.has_draft, |d| d.child(
                 Button::new("recover-chat-draft").small().ghost()
                     .label("Recuperar rascunho em novo chat")
