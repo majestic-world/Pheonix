@@ -59,6 +59,7 @@ pub struct Session {
     pub(crate) job: Arc<Job>,
     pub grid: Arc<Mutex<Term<Replies>>>,
     pub exit: Arc<Mutex<Option<String>>>,
+    repaint: async_channel::WeakSender<()>,
     pub updates: async_channel::Receiver<()>,
     pub bell: Arc<AtomicBool>,
     input: mpsc::Sender<Input>,
@@ -89,6 +90,7 @@ impl Session {
         )));
         let exit = Arc::new(Mutex::new(None));
         let (wake, updates) = async_channel::bounded(1);
+        let repaint = wake.downgrade();
         let term = grid.clone();
         let update = wake.clone();
         thread::spawn(move || {
@@ -129,19 +131,36 @@ impl Session {
             grid,
             exit,
             updates,
+            repaint,
             bell,
             input,
             images: RefCell::default(),
             master,
         })
     }
+    fn user_input(&self, input: Input) -> Result<()> {
+        // Follow the live cursor on user input, not on output or terminal-generated replies.
+        // Reading history remains possible while an agent is streaming.
+        {
+            let mut term = self.grid.lock().unwrap();
+            if term.grid().display_offset() != 0 {
+                term.scroll_display(alacritty_terminal::grid::Scroll::Bottom);
+                if let Some(wake) = self.repaint.upgrade() {
+                    let _ = wake.try_send(());
+                }
+            }
+        }
+        self.input.send(input).map_err(|_| anyhow::anyhow!("Terminal encerrado"))
+    }
     pub fn send(&self, bytes: Vec<u8>) {
-        let _ = self.input.send(Input::Bytes(bytes));
+        if !bytes.is_empty() {
+            let _ = self.user_input(Input::Bytes(bytes));
+        }
     }
     pub fn paste_image(&self, image: Image) -> Result<async_channel::Receiver<String>> {
         let bracketed = self.grid.lock().unwrap().mode().contains(TermMode::BRACKETED_PASTE);
         let (paste, path, errors) = ImagePaste::prepare(image, bracketed)?;
-        self.input.send(Input::Image(paste)).map_err(|_| anyhow::anyhow!("Terminal encerrado"))?;
+        self.user_input(Input::Image(paste))?;
         self.images.borrow_mut().push(path);
         Ok(errors)
     }
@@ -188,6 +207,34 @@ mod tests {
         assert!(bell.swap(false, Ordering::Relaxed));
         parser.advance(&mut term, b"ordinary output");
         assert!(!bell.load(Ordering::Relaxed));
+    }
+
+    #[test]
+    fn submitting_the_next_turn_leaves_scrollback_without_erasing_previous_output() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("two-turns.cmd");
+        fs::write(&script, concat!("@echo off\r\n",
+            "for /L %%n in (1,1,32) do echo first answer %%n\r\n",
+            "echo ready>first.done\r\nset /p next=\r\n",
+            "echo second answer\r\necho ready>second.done\r\nset /p wait=\r\n")).unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(50, 8), None).unwrap();
+        until(|| (folder.path().join("first.done").exists()
+            && session.grid.lock().unwrap().history_size() >= 20).then_some(()));
+        {
+            let mut term = session.grid.lock().unwrap();
+            term.scroll_display(alacritty_terminal::grid::Scroll::PageUp);
+            let offset = term.grid().display_offset();
+            assert!(offset > 0);
+            // A cursor report received while reading history must not count as user input.
+            let mut parser: Processor = Processor::new();
+            parser.advance(&mut *term, b"\x1b[6n");
+            assert_eq!(term.grid().display_offset(), offset);
+        }
+        session.send(b"next\r".to_vec());
+        until(|| folder.path().join("second.done").exists().then_some(()));
+        let term = session.grid.lock().unwrap();
+        assert_eq!(term.grid().display_offset(), 0);
+        assert!(term.history_size() >= 20);
     }
 
     #[test]
