@@ -1151,6 +1151,7 @@ impl Review {
                 div()
                     .flex_none()
                     .max_w(relative(0.6))
+                    .text_size(px(12.))
                     .truncate()
                     .text_color(rgb(if change.code == 'D' { palette().muted } else { palette().text }))
                     .when(change.code == 'D', |d| d.line_through())
