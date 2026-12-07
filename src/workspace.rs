@@ -60,6 +60,11 @@ pub struct Preferences {
     /// Run configurations per project, for the run button and F1.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub run_configs: BTreeMap<PathBuf, crate::run::RunConfigs>,
+    /// Projects the user starred in the rail.
+    #[serde(skip_serializing_if = "BTreeSet::is_empty")]
+    pub favorites: BTreeSet<PathBuf>,
+    /// The rail lists only starred projects.
+    pub favorites_only: bool,
 }
 
 impl Default for Preferences {
@@ -82,6 +87,8 @@ impl Default for Preferences {
             workspaces: Vec::new(),
             project_workspaces: BTreeMap::new(),
             run_configs: BTreeMap::new(),
+            favorites: BTreeSet::new(),
+            favorites_only: false,
         }
     }
 }
@@ -222,6 +229,8 @@ impl Preferences {
             workspaces,
             project_workspaces,
             run_configs,
+            favorites,
+            favorites_only,
         } = self;
         list(folders, &base.folders, &mut latest.folders);
         field(current, &base.current, &mut latest.current);
@@ -247,6 +256,13 @@ impl Preferences {
         list(workspaces, &base.workspaces, &mut latest.workspaces);
         entries(project_workspaces, &base.project_workspaces, &mut latest.project_workspaces);
         entries(run_configs, &base.run_configs, &mut latest.run_configs);
+        for removed in base.favorites.difference(favorites) {
+            latest.favorites.remove(removed);
+        }
+        for added in favorites.difference(&base.favorites) {
+            latest.favorites.insert(added.clone());
+        }
+        field(favorites_only, &base.favorites_only, &mut latest.favorites_only);
     }
 }
 
@@ -704,6 +720,7 @@ impl Phoenix {
         self.collapsed_projects.remove(root);
         self.prefs.project_colors.remove(root);
         self.prefs.project_names.remove(root);
+        self.prefs.favorites.remove(root);
         self.prefs.project_workspaces.remove(root);
         self.prefs.run_configs.remove(root);
         self.project_pickers.remove(root);
@@ -876,6 +893,32 @@ impl Phoenix {
             .on_click(cx.listener(|v, _, w, cx| v.open_batch_add(w, cx)));
         let add = tool("add", "Adicionar projeto", "icons/plus.svg")
             .on_click(cx.listener(|v, _, w, cx| v.add_project(None, w, cx)));
+        let only = self.prefs.favorites_only;
+        let favorites = button(
+            "favorites-only",
+            if only { "Mostrar todos os projetos" } else { "Mostrar só os favoritos" },
+            palette().raised,
+        )
+        .size(px(24.))
+        .flex_none()
+        .justify_center()
+        .rounded(px(6.))
+        .hover(|s| s.bg(wash(palette().text, 0.06)))
+        .aria_selected(only)
+        // Active reads by color alone, like the header's toggles.
+        .child(svg().path("icons/star.svg").size(px(14.)).text_color(rgb(if only {
+            palette().git_modified
+        } else {
+            palette().muted
+        })))
+        .tooltip(move |w, cx| {
+            Tooltip::new(if only { "Mostrar todos os projetos" } else { "Mostrar só os favoritos" }).build(w, cx)
+        })
+        .on_click(cx.listener(|v, _, _, cx| {
+            v.prefs.favorites_only = !v.prefs.favorites_only;
+            v.persist();
+            cx.notify();
+        }));
         let mut projects = div().flex().flex_col().gap(px(14.)).child(
             div()
                 .flex()
@@ -889,6 +932,7 @@ impl Phoenix {
                         .flex()
                         .items_center()
                         .gap(px(2.))
+                        .child(favorites)
                         .child(collapse)
                         .child(expand)
                         .child(group)
@@ -931,13 +975,32 @@ impl Phoenix {
         for (dir, ..) in self.live_sessions(cx) {
             *running.entry(dir).or_default() += 1;
         }
+        let mut shown = 0;
         for (k, name) in self.prefs.workspaces.iter().enumerate() {
+            let starred = self.prefs.folders.iter()
+                .any(|root| self.prefs.workspace_of(root) == Some(name) && self.listed_in_rail(root));
+            // With only favorites, a workspace without one stays out of the way.
+            if only && !starred {
+                continue;
+            }
+            shown += 1;
             projects = projects.child(self.workspace_group(k, name, &running, cx));
         }
         for (i, root) in self.prefs.folders.iter().enumerate() {
-            if self.prefs.workspace_of(root).is_none() {
+            if self.prefs.workspace_of(root).is_none() && self.listed_in_rail(root) {
+                shown += 1;
                 projects = projects.child(self.project_group(i, root, &running, cx));
             }
+        }
+        if only && shown == 0 && !self.prefs.folders.is_empty() {
+            projects = projects.child(
+                div()
+                    .px(px(10.))
+                    .text_size(px(12.))
+                    .line_height(px(18.))
+                    .text_color(rgb(palette().faint))
+                    .child("Nenhum favorito. Marque projetos com a estrela pelo menu de contexto."),
+            );
         }
         // Open folders outside every project's worktrees still get a row.
         let listed: Vec<&Path> = self
@@ -983,6 +1046,19 @@ impl Phoenix {
         self.project_trees.get(root).map(|listing| listing.trees.as_slice()).filter(|trees| !trees.is_empty())
     }
 
+    /// Whether the rail lists `root`: always, or only when starred while showing favorites.
+    pub(crate) fn listed_in_rail(&self, root: &Path) -> bool {
+        !self.prefs.favorites_only || self.prefs.favorites.contains(root)
+    }
+
+    fn toggle_favorite(&mut self, root: &Path, cx: &mut Context<Self>) {
+        if !self.prefs.favorites.remove(root) {
+            self.prefs.favorites.insert(root.to_owned());
+        }
+        self.persist();
+        cx.notify();
+    }
+
     /// A project header (collapses its rows; `+` creates a worktree) and its worktrees,
     /// each opening its own folder. A folder without Git is its single row.
     fn project_group(
@@ -994,6 +1070,7 @@ impl Phoenix {
     ) -> Div {
         let name = self.prefs.project_name(root);
         let renamed = self.prefs.project_names.contains_key(root);
+        let favorite = self.prefs.favorites.contains(root);
         let open = !self.collapsed_projects.contains(root);
         let trees = self.known_trees(root);
         let tint = self.project_color(root);
@@ -1070,6 +1147,9 @@ impl Phoenix {
                     .text_color(rgb(if active { palette().text } else { palette().muted }))
                     .child(name.clone()),
             )
+            .when(favorite, |r| {
+                r.child(svg().path("icons/star.svg").size(px(11.)).flex_none().text_color(rgb(palette().git_modified)))
+            })
             // A renamed project no longer shows its folder; the tooltip does.
             .when(renamed, |r| {
                 let folder: SharedString = format!("Pasta: {}", root.display()).into();
@@ -1138,7 +1218,22 @@ impl Phoenix {
                 } else {
                     menu
                 };
-                menu.item(item(
+                menu.item(if favorite {
+                    item(
+                        "Remover dos favoritos",
+                        "icons/star-off.svg",
+                        Entry::Normal,
+                        Box::new(|v, root, _, cx| v.toggle_favorite(root, cx)),
+                    )
+                } else {
+                    item(
+                        "Adicionar aos favoritos",
+                        "icons/star.svg",
+                        Entry::Normal,
+                        Box::new(|v, root, _, cx| v.toggle_favorite(root, cx)),
+                    )
+                })
+                .item(item(
                     "Renomear…",
                     "icons/pencil.svg",
                     Entry::Normal,

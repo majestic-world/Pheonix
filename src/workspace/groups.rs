@@ -319,7 +319,7 @@ impl Phoenix {
             .folders
             .iter()
             .enumerate()
-            .filter(|(_, root)| self.prefs.workspace_of(root) == Some(name))
+            .filter(|(_, root)| self.prefs.workspace_of(root) == Some(name) && self.listed_in_rail(root))
             .collect();
         // Like a collapsed project, a collapsed workspace carries what it hides.
         let (mut active, mut live) = (false, 0);
@@ -504,5 +504,20 @@ mod tests {
         assert_eq!(latest.workspace_of(Path::new("a")), Some("Rust 2"));
         assert_eq!(latest.workspace_of(Path::new("b")), Some("Web"));
         assert_eq!(latest.project_name(Path::new("b")), "Bravo");
+    }
+
+    #[test]
+    fn concurrent_instances_keep_each_others_favorites() {
+        let mut base = Preferences { folders: vec!["a".into(), "b".into(), "c".into()], ..Default::default() };
+        base.favorites.insert("a".into());
+        let mut mine = base.clone();
+        mine.favorites.remove(Path::new("a"));
+        mine.favorites.insert("b".into());
+        mine.favorites_only = true;
+        let mut latest = base.clone();
+        latest.favorites.insert("c".into());
+        mine.rebase(&base, &mut latest);
+        assert_eq!(latest.favorites, ["b", "c"].map(PathBuf::from).into());
+        assert!(latest.favorites_only);
     }
 }
