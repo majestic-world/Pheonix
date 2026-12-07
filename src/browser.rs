@@ -19,7 +19,7 @@ use webview2_com::{
 use windows::{
     Win32::Foundation::{E_POINTER, HWND, RECT},
     Win32::UI::{Input::KeyboardAndMouse::{GetFocus, SetFocus}, WindowsAndMessaging::GetForegroundWindow},
-    core::{Error, HSTRING, PCWSTR, w},
+    core::{Error, HSTRING, PCWSTR},
 };
 
 pub(crate) struct Browser {
@@ -31,6 +31,7 @@ pub(crate) struct Browser {
     visible: Cell<bool>,
     address: Entity<InputState>,
     error: RefCell<Option<&'static str>>,
+    copy_toast: RefCell<Option<Task<()>>>,
     _enter: Subscription,
     selection: RefCell<Option<Task<()>>>,
     preparing: Cell<bool>,
@@ -75,6 +76,7 @@ impl Browser {
             visible: Cell::new(false),
             address,
             error: RefCell::default(),
+            copy_toast: RefCell::default(),
             _enter: enter,
             selection: RefCell::default(),
             preparing: Cell::new(false),
@@ -197,7 +199,7 @@ impl Browser {
                 controller.SetIsVisible(false)?;
                 let web = controller.CoreWebView2()?;
                 navigation::secure(&web, events, self.document.clone())?;
-                web.NavigateToString(w!("<!doctype html><html lang='pt-BR'><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Preview do projeto</title><h1>Preview do projeto</h1><details><summary>Sobre o preview</summary>Página inicial do navegador do Phoenix.</details></html>"))
+                web.NavigateToString(&HSTRING::from(include_str!("browser/start.html")))
             })()
         };
         if let Err(error) = configured {
@@ -320,12 +322,12 @@ impl Browser {
         } else {
             "Selecionar um elemento para copiar seu contexto"
         };
+        let color = rgb(if armed { crate::theme::palette().accent } else { crate::theme::palette().text });
         bar = bar.child(
             crate::chrome::tool_frame("pick-element", label)
                 .aria_description(tip)
                 .tooltip(move |w, cx| Tooltip::new(tip).build(w, cx))
-                .child(svg().path("icons/square-mouse-pointer.svg").size(px(16.))
-                    .when(armed, |icon| icon.text_color(rgb(crate::theme::palette().accent))))
+                .child(svg().path("icons/square-mouse-pointer.svg").size(px(16.)).flex_none().text_color(color))
                 .on_click(cx.listener(|v, _, w, cx| {
                     if let Some(browser) = v.browser.clone() {
                         browser.toggle_selection(v, w, cx);

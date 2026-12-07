@@ -451,6 +451,12 @@ impl Phoenix {
                         .child(div().min_w_0().truncate().child(branch.clone()))
                         .tooltip(move |w, cx| Tooltip::new(branch.clone()).build(w, cx)))
                 }))
+            .when(self.browser.as_ref().is_some_and(|b| b.showing_copy_toast()), |footer| {
+                footer.child(div().id("browser-copy-toast").role(Role::Status).aria_label("Elemento copiado")
+                    .flex_none().flex().items_center().gap_1().px_2().rounded(px(5.))
+                    .bg(rgb(palette().accent_soft)).text_color(rgb(palette().text))
+                    .child(icon("icons/check.svg", palette().accent, 14.)).child("Elemento copiado"))
+            })
             .child(div().w(px(1.)).h(px(14.)).flex_none().bg(rgb(palette().selected)))
             .child(div().id("resources").role(Role::Button).aria_label("Gerenciador de recursos")
                 .tab_index(0).cursor_pointer().flex_none().flex().items_center()

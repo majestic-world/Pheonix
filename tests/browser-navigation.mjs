@@ -67,8 +67,14 @@ async function verifyCopyAndPaste(win,profile,long) {
     await waitFor(win,long?'Checkout/long':'Checkout/checkout');
     await pressButton(win,'Selecionar elemento');await waitFor(win,'Cancelar seleção');
     await clipboardFixture(['-Marker',base,'-SourcePid',String(win.pid)],async command=>{
-      await clickWeb(win,'Salvar');await waitFor(win,'Elemento copiado. Cole onde quiser.');
+      await clickWeb(win,'Salvar');await waitFor(win,'Elemento copiado');
       await command('copied','confirmed');
+      const [toast]=await win.find({title:'Elemento copiado'}),[footer]=await win.find({title:'Status do projeto'});
+      const t=await toast.bounds(),f=await footer.bounds();
+      assert.ok(t.x>f.x+f.width/2 && t.y>=f.y,'Copy confirmation belongs to the right of the footer');
+      const expires=Date.now()+5000;
+      while((await win.ax()).includes('Elemento copiado') && Date.now()<expires) await delay(100);
+      assert.ok(!(await win.ax()).includes('Elemento copiado'),'Copy confirmation must expire');
       assert.ok(!(await win.ax()).includes('Checkout/submitted'));
       await pressButton(win,'Abrir: project');await pressButton(win,'Chat 1: Oh My Pi');
       assert.ok(!(await win.ax()).includes(base),'Picking must not modify any draft');

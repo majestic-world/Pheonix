@@ -6,6 +6,7 @@ use serde::Deserialize;
 use serde_json::{Value, json};
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::time::Duration;
 use url::Url;
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
@@ -230,15 +231,21 @@ impl Browser {
                 {
                     return;
                 }
-                let status = match result {
+                match result {
                     Ok(Some(text)) => {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
-                        "Elemento copiado. Cole onde quiser."
+                        let weak = Rc::downgrade(&browser);
+                        browser.copy_toast.replace(Some(cx.spawn(async move |owner, cx| {
+                            cx.background_executor().timer(Duration::from_secs(3)).await;
+                            if let Some(browser) = weak.upgrade() {
+                                browser.copy_toast.take();
+                                let _ = owner.update(cx, |_, cx| cx.notify());
+                            }
+                        })));
                     }
-                    Ok(None) => "Seleção cancelada.",
-                    Err(_) => "Não foi possível selecionar. Escolha um elemento da página principal em HTTP ou HTTPS.",
-                };
-                browser.error.replace(Some(status));
+                    Ok(None) => {}
+                    Err(_) => { browser.error.replace(Some("Não foi possível selecionar. Escolha um elemento da página principal em HTTP ou HTTPS.")); }
+                }
                 cx.notify();
             });
         });
@@ -246,11 +253,9 @@ impl Browser {
         cx.notify();
     }
 
+    pub(crate) fn showing_copy_toast(&self) -> bool { self.copy_toast.borrow().is_some() }
+
     pub(crate) fn cancel_selection(&self) -> bool {
-        if self.selection.take().is_none() {
-            return false;
-        }
-        self.error.replace(Some("Seleção cancelada."));
-        true
+        self.selection.take().is_some()
     }
 }

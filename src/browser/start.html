@@ -1,0 +1,30 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<meta name="color-scheme" content="dark light">
+<title>Preview do projeto</title>
+<style>
+:root { color-scheme: dark light; --bg:#191a1c; --ink:#f1f0ed; --muted:#acadaf; --line:#393a3c; --accent:#f7aa78 }
+@media (prefers-color-scheme:light) { :root { --bg:#faf9f7; --ink:#252527; --muted:#58595d; --line:#d7d5d2; --accent:#a64b20 } }
+* { box-sizing:border-box }
+body { min-height:100vh; margin:0; padding:clamp(24px,7vw,76px); display:grid; place-content:center; background:var(--bg); color:var(--ink); font:15px/1.55 system-ui,sans-serif }
+main { width:min(100%,28rem); margin:auto }
+svg { width:68px; height:auto; color:var(--accent) }
+h1 { margin:20px 0 8px; font-size:clamp(26px,5vw,38px); font-weight:600; line-height:1.15; letter-spacing:-.04em }
+p { margin:0; color:var(--muted) }
+code { color:var(--ink); font-size:.92em }
+details { margin-top:24px; padding-top:15px; border-top:1px solid var(--line) }
+summary { width:fit-content; cursor:pointer; font-size:13px; font-weight:600 }
+summary:focus-visible { outline:2px solid var(--accent); outline-offset:4px }
+details p { margin-top:10px; font-size:14px }
+</style>
+</head>
+<body><main>
+<svg viewBox="0 0 72 54" fill="none" stroke="currentColor" stroke-width="2" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2" width="56" height="39" rx="5"/><path d="M2 13h56M9 8h3m4 0h3"/><path fill="var(--bg)" d="m39 25 24 10-10 3 6 10-5 3-6-11-5 8z"/></svg>
+<h1>Abra seu projeto no navegador</h1>
+<p>Digite um endereço na barra acima, como <code>localhost:3000</code>, e pressione Enter.</p>
+<details><summary>Sobre o preview</summary><p>Escolha um dispositivo para testar o layout. Para copiar o HTML e os estilos, ative o seletor na barra e clique em um elemento da página.</p></details>
+</main></body>
+</html>
