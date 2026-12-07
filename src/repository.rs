@@ -1727,6 +1727,31 @@ mod tests {
         Ok(())
     }
 
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "moves four temporary files to the Windows Recycle Bin"]
+    fn discard_all_recycles_untracked_files_from_git_paths() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        init(root)?;
+        fs::create_dir_all(root.join("docs/agents"))?;
+        let names = ["AGENTS.md", "docs/agents/domain.md", "docs/agents/issue-tracker.md", "docs/agents/triage-labels.md"];
+        for name in names {
+            fs::write(root.join(name), "temporary discard test")?;
+        }
+        let snapshot = Snapshot::load(root, None, false)?;
+        assert_eq!(snapshot.files.len(), names.len());
+        // A file created after confirmation must not be swept up with its siblings.
+        let keep = root.join("docs/agents/keep.md");
+        fs::write(&keep, "not selected")?;
+        discard_all(&snapshot.root, &snapshot.files)?;
+        for name in names {
+            assert!(!root.join(name).try_exists()?);
+        }
+        assert_eq!(fs::read(keep)?, b"not selected");
+        Ok(())
+    }
+
     #[test]
     fn discard_rejects_the_whole_batch_if_a_target_changed() -> Result<()> {
         let dir = tempdir()?;

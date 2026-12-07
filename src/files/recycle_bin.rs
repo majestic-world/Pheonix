@@ -61,6 +61,9 @@ pub(super) fn batch(paths: &[PathBuf]) -> io::Result<()> {
     unsafe {
         operation.SetOperationFlags(FOFX_RECYCLEONDELETE | FOFX_ADDUNDORECORD | FOF_NOERRORUI | FOFX_EARLYFAILURE | FOF_SILENT | FOF_NO_CONNECTED_ELEMENTS)?;
         for path in paths {
+            // Git emits '/' even on Windows. The Shell parser, unlike Win32 file I/O,
+            // requires a native path. Normalize lexically without following links.
+            let path = std::path::absolute(path)?;
             let wide: Vec<_> = path.as_os_str().encode_wide().chain([0]).collect();
             let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(wide.as_ptr()), None)?;
             operation.DeleteItem(&item, &progress)?;
