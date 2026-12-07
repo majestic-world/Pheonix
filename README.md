@@ -1,96 +1,31 @@
 # Phoenix IDE
 
-Ambiente desktop local para Windows 11 x64. O Phoenix hospeda as interfaces de terminal originais do PowerShell, Codex, Claude Code, Oh My Pi e OpenCode. A janela usa Rust e GPUI, sem Electron ou WebView.
+Ambiente desktop local para Windows 11 x64. Hospeda as interfaces de terminal originais do PowerShell, Codex, Claude Code, Oh My Pi e OpenCode. Feito em Rust com GPUI, sem Electron ou WebView.
 
-## Executar
+## Build
 
-Com o Rustup, o compilador MSVC x64 e o Windows SDK instalados, abra um PowerShell na raiz:
+Requisitos: Rustup, compilador MSVC x64 e Windows SDK. Git for Windows é necessário para o painel Git. As CLIs dos agentes são instaladas por você.
 
 ```powershell
 cargo build --locked --release --bin phoenix
 .\target\release\phoenix.exe
 ```
 
-Com `make`: `make build` compila em release, `make run` abre o perfil `fast` (otimizado e de recompilação rápida, para testes), `make dev` abre em debug e `make dist` compila e gera `dist\Phoenix Installer.exe` com a versão do `Cargo.toml` (requer Inno Setup 6 no caminho de `INNO_DIR` do `Makefile`).
+Com `make`:
 
-O Rustup usa a versão indicada em `rust-toolchain.toml`. Git for Windows é necessário para o painel Git; o terminal funciona sem Git. Instale separadamente as CLIs que pretende usar. O Phoenix não instala agentes nem gerencia suas credenciais.
+| Comando | Ação |
+| --- | --- |
+| `make build` | compila em release |
+| `make run` | abre o perfil `fast` |
+| `make dev` | abre em debug |
+| `make dist` | gera `dist\Phoenix Installer.exe` (requer Inno Setup 6) |
 
-### Atualizações no Windows
+## Documentação
 
-Ao abrir, o Phoenix consulta em segundo plano a [release mais recente](https://github.com/majestic-world/Pheonix/releases/latest). Se houver uma versão mais nova com instalador, aparece um aviso no canto inferior direito. Você pode dispensá-lo ou acompanhar o download ali. Sem conexão, sem instalador ou sem versão nova, o Phoenix abre normalmente e não mostra erro.
-
-Depois do download, o Phoenix avisa se há documentos não salvos ou sessões que serão encerradas, abre o Inno Setup e sai. A instalação fica a cargo do assistente. Para publicar uma atualização, gere o instalador com `make dist`, publique a tag correspondente à versão do `Cargo.toml` e anexe `Phoenix.Installer.exe` à release marcada como **Latest**.
-
-## Usar
-
-- Em **Projetos**, use **+** para cadastrar uma pasta. Cada projeto mantém suas próprias abas e recupera a aba selecionada quando você volta a ele. `Ctrl+Shift+T` ou **+** na barra de abas abre um novo PowerShell na pasta do projeto (`Ctrl+T` também, fora do terminal). Com foco no terminal, `Ctrl+1` a `Ctrl+5` abrem, na ordem, PowerShell, Codex, Claude Code, Oh My Pi e OpenCode. No seletor **Nova sessão**, **OpenCode** aparece logo após **Oh My Pi** e executa `opencode2` na pasta do projeto.
-- No terminal, as teclas chegam ao programa como no Windows Terminal, com todos os modificadores, então os atalhos de Codex, Claude Code e Oh My Pi funcionam (`Ctrl+T`, `Alt+V`, `Shift+Enter`, `Shift+Tab`, `Ctrl+←`…). `Ctrl+V` cola o texto da área de transferência. Se você copiar uma captura de tela, o Phoenix salva a imagem em um arquivo temporário e cola o caminho sem pressionar Enter. Assim, o Claude Code pode anexá-la mesmo quando iniciado pelo PowerShell. O arquivo é removido ao fechar a aba do terminal. `Ctrl+C` copia a seleção quando há uma e, sem seleção, interrompe; `Ctrl+Shift+C` sempre copia.
-- Você pode rolar o histórico do terminal enquanto o agente escreve. Ao voltar a digitar, colar ou enviar o próximo pedido, a tela volta ao cursor ativo sem apagar as respostas anteriores.
-- Nas abas de **Oh My Pi**, vale o modo de tela configurado no seu CLI do OMP.
-- Com `Ctrl` pressionado, o terminal sublinha o caminho local sob o ponteiro, inclusive caminhos com espaços ou seguidos de `:linha:coluna`. `Ctrl+clique` abre a pasta no Explorador de Arquivos ou mostra o arquivo selecionado na pasta dele. Caminhos de rede só são consultados no clique. Caminhos relativos partem da pasta do projeto.
-- Quando você está em outro aplicativo, o Phoenix envia uma notificação do Windows se o agente no **Chat** termina o trabalho ou precisa de uma resposta ou aprovação. No **Terminal**, o aviso depende de um sinal de atenção do programa (campainha/BEL) ou do encerramento do processo da aba; o Phoenix não tenta adivinhar pelo texto se um comando terminou. Com a IDE em primeiro plano, não há notificação de desktop. Os avisos não incluem prompts, comandos nem conteúdo de arquivos.
-  A exibição do banner segue as configurações de notificação do Windows, incluindo **Não incomodar**. Se o Windows não aceitar o envio, o Phoenix sinaliza na barra de tarefas.
-- **Preferências** (ou `Ctrl+,`) abre uma página no painel central:
-  - **Interface dos agentes**: **Terminal** é o padrão. **Chat** abre novas sessões do Codex, Claude Code, Oh My Pi e OpenCode com uma conversa nativa na pasta do projeto. A escolha é global, não converte abas abertas nem afeta o PowerShell.
-  - **Agentes e ferramentas**: cada linha reúne o ícone, o caminho do executável e, para os agentes, a opção **Acesso completo**. Use a pasta para escolher um executável e **Usar PATH** para voltar à busca automática. Para PowerShell, **Automático** volta a respeitar a família escolhida.
-    O acesso completo vem desligado e vale para novas sessões do agente em todos os projetos. No OpenCode, aplica-se apenas ao terminal. Quando ativado, o agente pode executar comandos e acessar arquivos e rede com as permissões da sua conta. Trocar o acesso pelo chat abre uma nova conversa; para revogá-lo em um processo já aberto, encerre a aba.
-  - **PowerShell**: escolha entre PowerShell 7 e Windows PowerShell 5.1, com a versão e o caminho de cada um. A escolha é pela família e o executável é procurado a cada nova aba, então atualizar de 7.5 para 7.6 não exige nada. Sem o 7 instalado, um alerta oferece o download e o comando `winget`; sem escolha, o Phoenix usa o 7 quando existe. Se a família escolhida sumir, a aba abre com a outra e avisa.
-  - **Worktrees**: a pasta das novas worktrees (`%USERPROFILE%\phoenix` por padrão).
-  - **Tema**: escolha entre seis paletas para a janela, os painéis e o terminal. **Grafite** é o padrão.
-  - **Cor primária**: escolha uma amostra, ajuste a cor ou digite um hexadecimal e clique em **Aplicar cor**. A escolha vale para todos os temas e fica salva ao reabrir. **Restaurar original** recupera o destaque do tema atual (roxo no Phoenix Escuro e no Phoenix Claro).
-    Em **Texto dos botões primários**, escolha uma cor e clique em **Aplicar ao texto**. Isso muda apenas o texto e os ícones desses botões. **Usar automático** recupera o contraste padrão sem mudar a cor de fundo.
-  - **Fonte do app**: **Inter** (padrão) e **JetBrains Mono** acompanham o Phoenix. Também é possível escolher uma família instalada no sistema. A escolha vale para a interface e o código, inclusive em arquivos já abertos; só o terminal mantém a fonte fixa para preservar a grade.
-
-  As preferências ficam em `%LOCALAPPDATA%\Phoenix IDE\projects.json`. Uma build executada de dentro do checkout que a compilou (`make run`, `make dev`) usa um perfil próprio em `%LOCALAPPDATA%\Phoenix IDE\builds\<checkout>-<pasta da build>-<hash>\projects.json`, então seus projetos não se misturam com os do Phoenix instalado nem com os de outras builds; o caminho em uso aparece no topo das Preferências. Várias instâncias podem usar o mesmo perfil ao mesmo tempo: cada uma salva só o que mudou, sem desfazer as mudanças das outras, e uma permissão de acesso total revogada em uma instância não é restaurada por outra. Reabrir o Phoenix não relança processos.
-- No campo do chat, digite `/` no início ou depois de um espaço para buscar sugestões do agente, por exemplo `use a skill /`. `/config` e `/skills` são comandos locais e só aparecem no início. Use `@` para buscar arquivos do projeto e inserir o caminho no texto, sem anexar o conteúdo. As setas navegam, `Tab` ou `Enter` escolhem a sugestão, e `Esc` fecha a lista sem alterar o rascunho. Depois de escolher, `Enter` envia a mensagem.
-- No chat, o seletor ao lado de **Enviar** permite buscar um **modelo** por nome, provedor ou ID. Quando o agente identifica o provedor, ele aparece na lista e ao lado do modelo ativo. O **nível de raciocínio** fica ao lado do modelo, quando disponível; **Mais opções** reúne os demais ajustes. Use `Enter` para enviar e `Shift+Enter` para quebrar a linha. Expanda um raciocínio ou uma ferramenta para ler os detalhes; contexto, tokens e custo aparecem quando o agente os informa. Interromper um turno não exige fechar a aba. O histórico exibido pelo Phoenix fica na aba durante a sessão, não é restaurado ao reiniciar.
-- O seletor de pensamento mostra os níveis disponíveis em uma escala horizontal. **Fast** é um controle separado: só aparece quando o agente e o modelo oferecem essa opção. Ativá-lo não reduz o nível de raciocínio; pode alterar a tarifa ou o consumo de créditos do provedor.
-- O anel no canto superior direito do campo de mensagem indica pelo preenchimento quanto da janela de contexto está em uso. Passe o mouse para ver a porcentagem, os tokens usados e o limite. Se o agente não informar ambos, o anel fica neutro e a dica exibe os dados disponíveis.
-- Passe o mouse sobre um prompt enviado ou uma resposta final para copiar seu texto completo em Markdown, sem os logs do turno.
-- Cada turno mostra **Trabalhando há…**. Enquanto o agente publica raciocínio, só a etapa atual se abre automaticamente. Edições mostram o caminho e um diff: `−` para o que sai, `+` para o que entra. O código aparece durante a escrita quando o agente envia fragmentos; se ele enviar só a alteração final, ela fica disponível no histórico. Em **Trabalhou por…**, você pode reabrir as etapas anteriores.
-- Quando o agente informa um plano ou delega trabalho, **Tarefas** e **Subagentes** aparecem acima da mensagem. A primeira lista mostra quantas tarefas foram concluídas; a segunda coloca os subagentes ativos antes dos encerrados. Clique no título para recolher cada lista ou role dentro dela para ver o restante. O painel exibe o último estado informado: no Oh My Pi, o resultado de um subagente em segundo plano pode aparecer apenas quando o agente principal consultar o trabalho.
-- No Oh My Pi, planos, avisos e atualizações de ferramentas anteriores não interrompem o texto do raciocínio atual. Quando a etapa se recolhe, uma frase continua visível. O diff recolhido também mostra um trecho da alteração. O Oh My Pi envia o código pelo ACP no início da execução da ferramenta; a prévia não simula digitação antes disso.
-- Responder a um pedido de aprovação não ativa **Acesso completo**. **Permitir uma vez** vale só para a operação mostrada. Quando o agente oferece uma escolha para memorizar, o próprio agente define o alcance da autorização. O Phoenix não responde automaticamente a pedidos de segurança, mesmo no modo de acesso completo.
-- No chat, `Ctrl+V` prioriza o texto quando a área de transferência contém tanto texto quanto imagem (por exemplo, células de uma planilha). Uma captura sem texto entra no ponto do cursor como `[Imagem #1]`, com miniatura e botão **×**. O envio preserva a ordem dos marcadores e depende do suporte do agente e do modelo.
-- Se o agente recusar o início de um envio, a mensagem e os anexos continuam no rascunho. Se o processo encerrar antes de aceitar, **Recuperar rascunho em novo chat** abre outra conversa com o rascunho, sem enviá-lo automaticamente. No Oh My Pi e no OpenCode, uma mensagem enviada durante a troca de modelo aguarda a confirmação da opção antes de sair.
-- A barra central reúne terminais, arquivos e comparações Git. Fechar uma aba de terminal em execução pede confirmação; alternar abas ou projetos não encerra o processo.
-- O botão direito em uma aba oferece **Fechar**, **Fechar outras**, **Fechar à direita** e **Fechar todas**; quando isso encerraria sessões em execução ou perderia arquivos não salvos, uma única confirmação lista o que será perdido. O botão direito no nome de um projeto oferece **Remover da lista**: o projeto e suas worktrees saem da barra sem que nada seja apagado do disco, e as abas dele são fechadas (com confirmação se houver sessões em execução ou arquivos não salvos).
-- **Recursos**, no centro do rodapé entre a branch e a pasta, mostra o uso de CPU e memória do Phoenix e das sessões abertas, inclusive as de outros projetos. Expanda uma pasta para ver suas sessões. As abas abertas como agentes ficam separadas das abas de PowerShell; os processos iniciados dentro de uma sessão contam para essa sessão. O painel atualiza a cada dois segundos enquanto está aberto. `Esc` fecha o painel.
-- O painel direito começa em **Arquivos**. Escolha **Git** para ver só o Git ou **Split** para ver os arquivos acima e o Git abaixo. A IDE lembra a última escolha para todos os projetos e sessões, inclusive depois de fechar e reabrir.
-- Em **Arquivos**, clique em um arquivo para abri-lo em uma aba central. Arquivos de texto UTF-8 de até 1 MiB abrem no editor: `Ctrl+S` ou **Salvar** gravam o arquivo mantendo as quebras de linha e o BOM originais, e fechar uma aba com alterações não salvas pede confirmação. Arquivos maiores mostram os primeiros 16 KiB, somente leitura. Clicar novamente no mesmo caminho seleciona a aba já aberta. O editor e o diff usam as mesmas cores de sintaxe para Rust, JavaScript, TypeScript (inclusive JSX/TSX), JSON, Python, PHP, HTML, CSS e TOML.
-  Se outro programa alterar o arquivo e não houver rascunho, a aba mostra a nova versão sozinha. Se houver, o Phoenix preserva seu rascunho e avisa antes de sobrescrever a versão do disco; o mesmo vale se o arquivo for excluído.
-  Se a pasta tiver sido removida ou o volume não permitir atualizar o arquivo existente em uma transação, use **Salvar uma cópia** para gravar o rascunho com outro nome. O Phoenix não substitui um arquivo que já exista no destino da cópia. Uma worktree com recuperação pendente não pode ser removida pela IDE até você restaurar ou descartar a recuperação.
-- Arquivos Markdown (`.md`) abrem formatados: títulos, listas, citações, código, tabelas e links. **Editar** troca para o editor e **Visualizar** volta à formatação, já com o que foi digitado.
-- O botão direito na árvore abre o menu de arquivos: no espaço vazio ou em uma pasta, **Novo arquivo** e **Nova pasta**; em um item, **Renomear** e **Mover para a Lixeira** (com confirmação), além de **Mostrar no Explorador de Arquivos**, **Copiar caminho** e **Copiar caminho relativo**. Renomear acompanha as abas abertas; excluir fecha as abas dos arquivos removidos.
-- **Git** mostra a branch, quanto ela está à frente ou atrás do upstream e o total de linhas alteradas. As alterações aparecem em **Preparadas**, **Alterações** e **Commitado na branch** (desde a base, como `origin/main`), cada arquivo com a cor e a letra do status e as linhas adicionadas e removidas. Clique em um arquivo para abrir sua comparação em uma aba central: arquivos modificados mostram **Antes** à esquerda e **Depois** à direita; novos ocupam toda a largura. Os botões **+** e **−** preparam ou despreparam um arquivo ou a seção inteira: o arquivo muda de seção na hora, e cliques seguidos entram em fila. O botão direito oferece também descartar alterações (arquivos novos vão para a Lixeira), copiar o caminho e mostrar no Explorador. **Commit** (ou Enter na mensagem) commita o que está preparado; sem nada preparado, commita todas as alterações, como o VS Code. **Publicar branch**/**Enviar** fazem o push.
-  Se uma preparação falhar, o commit que dependia dela não é feito. Revise o índice e tente novamente. Trocar de projeto não cancela operações Git já enfileiradas.
-- Numa pasta sem repositório, **Git** oferece **Iniciar repositório**, que roda `git init` e `git branch -M main`. Um `git init` feito no terminal também é percebido na hora, e o projeto passa a listar suas worktrees.
-- As setas ao lado do nome da branch trocam de branch: a lista traz as locais e as remotas que ainda não têm cópia local (escolher uma remota cria a branch local que a acompanha). Alterações que não colidem vão junto, como no `git switch`. **Nova branch…** cria uma a partir do commit atual. O menu **⋯** tem também **Guardar alterações** (stash, inclusive arquivos novos), **Reaplicar alterações guardadas** e **Descartar todas as alterações**, que pede confirmação e manda os arquivos novos para a Lixeira.
-- Em **Git → ⋯ → Merge local…**, a janela mostra a branch atual como **Origem**. Para levar `dev` para `main`, abra a janela em `dev`, escolha `main` em **Destino** e clique em **Verificar e fazer merge**. Se houver conflito, o Phoenix avisa e não altera nenhuma das branches. O merge não troca a branch atual, não faz push e não inclui alterações ainda não commitadas.
-  Use Git for Windows 2.43 ou posterior. O Phoenix usa os atributos commitados e as políticas de avanço rápido e assinatura do destino. Se uma assinatura exigida não puder ser verificada ou criada sem interação, o destino não é atualizado.
-  Se a configuração Git depender da branch (`includeIf.onbranch`), abra o destino em uma worktree limpa. Assim o Phoenix usa as regras do destino, não as da origem.
-  Se o destino estiver aberto em outra worktree, ela precisa estar limpa. Evite trocar essa branch pelo terminal durante o merge: as instâncias do Phoenix coordenam seus checkouts entre si, mas outros clientes Git não participam da trava. Se uma atualização de arquivos falhar, confira o diagnóstico antes de tentar de novo; não use `reset --hard` para limpar a worktree.
-  Se a worktree de destino usar *sparse checkout*, o Phoenix não materializa alterações de arquivos nela. Faça o merge pelo Git ou use uma worktree completa.
-- A seta ao lado de **Commit**, e o menu do **Push**, oferecem **Commit amend**: leva as alterações para o último commit e usa a mensagem digitada, ou mantém a anterior se a caixa estiver vazia. Se o commit já foi enviado, o Phoenix pede confirmação, porque o próximo envio precisará de push forçado.
-- Com tudo commitado, a caixa de commit vira o botão **Push** (ou **Publicar branch**, sem upstream, e **Pull**, quando só há commits a receber); ele fica desativado quando a branch está em dia. A seta ao lado abre **Push**, **Pull** (só avanço rápido) e **Fetch**.
-- Abaixo das alterações, **Commits** começa recolhida e, assim, só conta os commits ainda não enviados; a lista é lida ao abrir a seção. Clique no cabeçalho para mostrar ou ocultar os últimos 300 commits da branch, do mais novo ao mais antigo. Cada linha mostra a mensagem, o autor e as branches que apontam para o commit; a dica mostra o e-mail, o hash e a data. Commits ainda não enviados a nenhum remoto ganham ponto e seta laranja, e o total aparece no cabeçalho (↑N), junto à branch e no botão **Push**. Clique em um commit para ver os arquivos que ele alterou e em um arquivo para abrir a comparação com o commit anterior; o botão direito copia o hash ou a mensagem.
-- A árvore de **Arquivos** usa as mesmas cores de status, e pastas com alterações ganham um ponto. Arquivos alterados fora do Phoenix atualizam a árvore e o Git sozinhos: o observador de arquivos agrupa cada rajada de escritas em uma atualização, nunca roda o Git duas vezes em menos de 1 segundo (mais, em repositórios lentos) e faz uma verificação de segurança a cada minuto enquanto a janela está ativa.
-- Em **Projetos**, cada projeto lista suas worktrees pelo nome da branch, inclusive as criadas fora da IDE; a principal tem o ícone de branch e as demais, o de bifurcação. Ao lado do nome, uma placa com a inicial usa a cor de destaque do tema; clique nela, ou use **Mudar cor…** no botão direito, para escolher outra cor, e **Restaurar cor padrão** para voltar. Os botões ao lado de **+** em **Projetos** recolhem ou expandem todos os projetos. Um ponto verde conta as sessões em execução (no cabeçalho, quando a lista está recolhida). Clique em uma worktree para abrir o projeto na pasta dela, e no nome do projeto para recolher ou expandir a lista. O **+** do projeto, visível ao passar o mouse, abre **Criar worktree**: informe o nome, a branch base (por padrão a branch principal do remoto, como `origin/main`, atualizada antes de criar) e o local, que por padrão é `<pasta das worktrees>\<projeto>\<nome>` (veja **Preferências**). O nome vira a pasta e a branch nova; espaços e símbolos viram `-`. `Enter` ou `Ctrl+Enter` cria e abre a worktree; `Esc` cancela. Ao passar o mouse sobre uma worktree, a lixeira remove-a com confirmação e preserva a branch; a principal, as bloqueadas, as sujas e as com sessão ativa não são removidas.
-
-## Verificação no Windows
-
-Os cenários em `tests/*.mjs` recebem o adaptador de automação de janela `computer` do omp. `verifyPowerShell` usa um arquivo sentinela para conferir o diretório inicial. `verifyIndex` lança o Phoenix com preferências isoladas, interage com o painel e confere o índice com Git. `measureInteraction` prepara uma worktree temporária, quatro terminais e um diff de 20 mil linhas. Execute os cenários de janela separadamente, a partir da raiz, sem outra janela do mesmo executável. Os cenários de medição usam a disposição de referência a 100% de escala e exigem a janela descoberta.
-`verifyMerge` abre o projeto por uma subpasta, com o ambiente inicial apontando para outro repositório, e verifica o cancelamento pelo teclado, a invalidação do destino e quais referências o merge realmente alterou.
-
-`verifyChat` usa um agente ACP de teste local, sem rede ou credenciais, para verificar os dois modos de abertura, a mudança de configuração, uma rajada de 1.000 fragmentos, a recusa de uma permissão e o cancelamento de um turno.
-`verifyChatPermission` usa um Claude simulado localmente para verificar quatro etapas de raciocínio, as prévias de `Write` e `Edit` antes de os últimos fragmentos chegarem e a recusa de um pedido que oferece aprovação por sessão.
-
-Para medir abertura a quente sem agentes, forneça uma pasta de trabalho e um diretório temporário de preferências vazio:
-
-```powershell
-$profileDir = Join-Path $env:TEMP ([guid]::NewGuid())
-New-Item -ItemType Directory $profileDir | Out-Null
-.\tests\window-timing.ps1 -Executable (Resolve-Path .\target\release\phoenix.exe) -Directory $PWD -ProfileRoot $profileDir -Samples 20
-```
-
-O cronômetro para quando a janela apresenta a resposta ao clique, não quando o comando de entrada retorna. As medições de interação usam uma célula de terminal colorida como confirmação visível da tecla e da troca de aba.
+- [Projetos, terminal e abas](docs/projetos-e-terminal.md)
+- [Chat dos agentes](docs/chat.md)
+- [Arquivos e Git](docs/arquivos-e-git.md)
+- [Preferências](docs/preferencias.md)
+- [Atualizações](docs/atualizacoes.md)
+- [Verificação no Windows](docs/testes.md)
+- [Changelog](CHANGELOG.md)
