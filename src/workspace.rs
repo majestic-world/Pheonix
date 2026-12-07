@@ -452,7 +452,7 @@ fn dot_field() -> impl IntoElement {
         |_, _, _| (),
         |bounds, _, window, _| {
             const STEP: f32 = 8.;
-            const SIDE: f32 = 1.6;
+            const SIDE: f32 = 1.;
             let dot = rgba(palette().rail_dot << 8 | 0x2e);
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
