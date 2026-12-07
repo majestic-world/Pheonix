@@ -3,10 +3,110 @@ use crate::{
     theme::palette,
 };
 use gpui::{prelude::*, *};
-use gpui_kit::component::diff::{
-    Diff, DiffFile, DiffFileStatus, DiffHunkSeparator, DiffMode, DiffState,
+use gpui_kit::component::{
+    diff::{Diff, DiffFile, DiffFileStatus, DiffHunkSeparator, DiffLinePosition, DiffMode, DiffSide, DiffState},
+    tooltip::Tooltip,
 };
 use std::{path::PathBuf, sync::Arc};
+
+/// What a group of consecutive changed lines does.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Kind {
+    Added,
+    Deleted,
+    Modified,
+}
+
+/// A group of consecutive changed lines: where it starts and on which display row.
+#[derive(Clone, Debug)]
+struct Group {
+    position: DiffLinePosition,
+    row: usize,
+    rows: usize,
+    kind: Kind,
+}
+
+/// The changes of a patch laid out over its display rows, for the overview ruler.
+#[derive(Default)]
+struct Overview {
+    groups: Vec<Group>,
+    rows: usize,
+}
+
+/// Read the change groups from the unified patch the view shows. `split` pairs deleted
+/// and added lines on one row, as the split view draws them.
+fn overview(bytes: &[u8], files: &[DiffFile], split: bool) -> Overview {
+    struct Open {
+        deleted: usize,
+        added: usize,
+        first_old: usize,
+        first_new: usize,
+        row: usize,
+    }
+    let mut out = Overview::default();
+    let mut file: Option<usize> = None;
+    let (mut old, mut new, mut in_hunk) = (0, 0, false);
+    let mut open: Option<Open> = None;
+    let flush = |open: &mut Option<Open>, out: &mut Overview, file: Option<usize>| {
+        let (Some(group), Some(path)) = (open.take(), file.and_then(|ix| files.get(ix)).map(DiffFile::path)) else {
+            return;
+        };
+        let rows = if split { group.deleted.max(group.added) } else { group.deleted + group.added };
+        let (kind, position) = match (group.deleted, group.added) {
+            (0, _) => (Kind::Added, DiffLinePosition::new(path.clone(), DiffSide::Modified, group.first_new)),
+            (_, 0) => (Kind::Deleted, DiffLinePosition::new(path.clone(), DiffSide::Original, group.first_old)),
+            _ => (Kind::Modified, DiffLinePosition::new(path.clone(), DiffSide::Modified, group.first_new)),
+        };
+        out.groups.push(Group { position, row: group.row, rows, kind });
+        out.rows = group.row + rows;
+    };
+    for line in String::from_utf8_lossy(bytes).lines() {
+        if line.starts_with("diff --git ") {
+            flush(&mut open, &mut out, file);
+            file = Some(file.map_or(0, |ix| ix + 1));
+            in_hunk = false;
+            // A file's header row shows when the patch holds several files.
+            if files.len() > 1 {
+                out.rows += 1;
+            }
+            continue;
+        }
+        if let Some(header) = line.strip_prefix("@@ ") {
+            flush(&mut open, &mut out, file);
+            let start = |sign: char| {
+                header.split_whitespace().find_map(|part| part.strip_prefix(sign))
+                    .and_then(|range| range.split(',').next()?.parse::<usize>().ok())
+                    .unwrap_or(1)
+            };
+            (old, new, in_hunk) = (start('-'), start('+'), true);
+            continue;
+        }
+        if !in_hunk {
+            continue;
+        }
+        match line.as_bytes().first() {
+            Some(b'-') | Some(b'+') => {
+                let group = open.get_or_insert(Open { deleted: 0, added: 0, first_old: old, first_new: new, row: out.rows });
+                if line.starts_with('-') {
+                    group.deleted += 1;
+                    old += 1;
+                } else {
+                    group.added += 1;
+                    new += 1;
+                }
+            }
+            Some(b'\\') => {}
+            _ => {
+                flush(&mut open, &mut out, file);
+                out.rows += 1;
+                old += 1;
+                new += 1;
+            }
+        }
+    }
+    flush(&mut open, &mut out, file);
+    out
+}
 
 struct Column {
     title: &'static str,
@@ -112,6 +212,7 @@ pub struct PatchView {
     columns: Option<Columns>,
     body: Body,
     bytes: Option<Arc<Vec<u8>>>,
+    overview: Overview,
     generation: u64,
 }
 
@@ -123,6 +224,7 @@ impl PatchView {
             columns: None,
             body: Body::Notice("Carregando comparação…".into()),
             bytes: None,
+            overview: Overview::default(),
             generation: 0,
         };
         view.reload(Some(change), cx);
@@ -149,8 +251,14 @@ impl PatchView {
         let Some(change) = change else { return };
         let root = self.root.clone();
         let cached = self.bytes.clone();
+        let split = matches!(self.columns, Some(Columns::Two(..)));
         let task = cx.background_spawn(async move {
-            repository::patch(&root, &change, cached.as_deref().map(Vec::as_slice))
+            repository::patch(&root, &change, cached.as_deref().map(Vec::as_slice)).map(|patch| {
+                patch.map(|patch| {
+                    let overview = overview(&patch.bytes, &patch.files, split);
+                    (patch, overview)
+                })
+            })
         });
         cx.spawn(async move |this, cx| {
             let result = task.await;
@@ -160,12 +268,14 @@ impl PatchView {
                 }
                 match result {
                     Ok(None) => return, // Keep the exact selection, folds and scroll handles.
-                    Ok(Some(Patch { bytes, files })) => {
+                    Ok(Some((Patch { bytes, files }, overview))) => {
                         view.bytes = Some(Arc::new(bytes));
+                        view.overview = overview;
                         view.install(files, cx);
                     }
                     Err(error) => {
                         view.bytes = None;
+                        view.overview = Overview::default();
                         view.body = Body::Notice(
                             format!("Não foi possível exibir a comparação. {error}").into(),
                         );
@@ -218,8 +328,92 @@ fn patch_notice(files: &[DiffFile]) -> Option<&'static str> {
     })
 }
 
+impl PatchView {
+    /// The count of changes and the arrows that step through them.
+    fn navigator(&self, state: &Entity<DiffState>) -> Div {
+        let count = self.overview.groups.len();
+        let step = |id: &'static str, label: &'static str, glyph: &'static str, next: bool| {
+            let state = state.clone();
+            div()
+                .id(id)
+                .role(Role::Button)
+                .aria_label(label)
+                .size(px(24.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(6.))
+                .cursor_pointer()
+                .hover(|s| s.bg(rgb(palette().selected)))
+                .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+                .on_click(move |_, _, cx| {
+                    state.update(cx, |diff, cx| if next { diff.next_change(cx) } else { diff.previous_change(cx) })
+                })
+                .child(svg().path(glyph).size(px(14.)).text_color(rgb(palette().muted)))
+        };
+        div()
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(2.))
+            .px(px(8.))
+            .border_l_1()
+            .border_color(rgb(palette().line))
+            .child(
+                div()
+                    .pr(px(6.))
+                    .text_xs()
+                    .text_color(rgb(palette().muted))
+                    .child(if count == 1 { "1 diferença".to_owned() } else { format!("{count} diferenças") }),
+            )
+            .child(step("previous-change", "Diferença anterior", "icons/arrow-up.svg", false))
+            .child(step("next-change", "Próxima diferença", "icons/arrow-down.svg", true))
+    }
+
+    /// Marks where each change sits in the whole file; a click scrolls to it.
+    fn ruler(&self, state: &Entity<DiffState>) -> Stateful<Div> {
+        let total = self.overview.rows.max(1) as f32;
+        let p = palette();
+        div()
+            .id("change-overview")
+            .role(Role::Group)
+            .aria_label("Mapa das diferenças")
+            .relative()
+            .flex_none()
+            .w(px(12.))
+            .h_full()
+            .border_l_1()
+            .border_color(rgb(p.line))
+            .bg(rgb(p.raised))
+            .children(self.overview.groups.iter().enumerate().map(|(ix, group)| {
+                let color = match group.kind {
+                    Kind::Added => p.git_added,
+                    Kind::Deleted => p.git_deleted,
+                    Kind::Modified => p.git_modified,
+                };
+                let (state, position) = (state.clone(), group.position.clone());
+                div()
+                    .id(("change-mark", ix))
+                    .absolute()
+                    .left(px(2.))
+                    .right(px(2.))
+                    .top(relative(group.row as f32 / total))
+                    .h(relative(group.rows as f32 / total))
+                    .min_h(px(3.))
+                    .rounded(px(1.))
+                    .bg(rgb(color))
+                    .cursor_pointer()
+                    .on_click(move |_, _, cx| state.update(cx, |diff, cx| diff.scroll_to_line(position.clone(), cx)))
+            }))
+    }
+}
+
 impl Render for PatchView {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let state = match &self.body {
+            Body::Code(state) if !self.overview.groups.is_empty() => Some(state),
+            _ => None,
+        };
         let panel = div()
             .id("git-comparison")
             .role(Role::Group)
@@ -233,7 +427,7 @@ impl Render for PatchView {
             .bg(rgb(palette().panel))
             .text_color(rgb(palette().text))
             .when_some(self.columns.as_ref(), |panel, columns| {
-                panel.child(columns.render())
+                panel.child(columns.render().when_some(state, |row, state| row.child(self.navigator(state))))
             });
         match &self.body {
             Body::Notice(text) => panel.child(
@@ -246,14 +440,44 @@ impl Render for PatchView {
                     .text_color(rgb(palette().muted))
                     .child(text.clone()),
             ),
-            Body::Code(state) => panel.child(
-                div().flex_1().min_w_0().min_h_0().overflow_hidden().child(
-                    Diff::new(state)
-                        .header_visible(state.read(cx).files().len() > 1)
-                        .hunk_separator(DiffHunkSeparator::LineInfo)
-                        .size_full(),
-                ),
+            Body::Code(diff) => panel.child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .overflow_hidden()
+                    .flex()
+                    .child(
+                        div().flex_1().min_w_0().h_full().child(
+                            Diff::new(diff)
+                                .header_visible(diff.read(cx).files().len() > 1)
+                                .hunk_separator(DiffHunkSeparator::LineInfo)
+                                .size_full(),
+                        ),
+                    )
+                    .when_some(state, |body, state| body.child(self.ruler(state))),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Kind, overview};
+    use gpui_kit::component::diff::{DiffFile, DiffSide};
+
+    #[test]
+    fn change_groups_land_on_their_rows_and_lines() {
+        let patch = "diff --git a/a.rs b/a.rs\n--- a/a.rs\n+++ b/a.rs\n@@ -1,6 +1,6 @@\n one\n-two\n+TWO\n three\n+new\n four\n-five\n six\n";
+        let files = DiffFile::parse(patch).unwrap();
+        let unified = overview(patch.as_bytes(), &files, false);
+        let kinds: Vec<_> = unified.groups.iter().map(|g| (g.kind, g.row, g.rows)).collect();
+        assert_eq!(kinds, [(Kind::Modified, 1, 2), (Kind::Added, 4, 1), (Kind::Deleted, 6, 1)]);
+        assert_eq!(unified.rows, 8);
+        let lines: Vec<_> = unified.groups.iter().map(|g| (g.position.side(), g.position.line())).collect();
+        assert_eq!(lines, [(DiffSide::Modified, 2), (DiffSide::Modified, 4), (DiffSide::Original, 5)]);
+        let split = overview(patch.as_bytes(), &files, true);
+        assert_eq!(split.groups[0].rows, 1);
+        assert_eq!(split.rows, 7);
     }
 }
