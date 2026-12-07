@@ -8,7 +8,7 @@ A visualização padrão é **Desktop**, com o tamanho disponível na aba. Escol
 
 Nos perfis iPhone e iPad, o mouse simula toque e a página detecta cinco pontos de contato. No MacBook, o mouse continua como mouse: o WebView2 não simula a ausência de uma tela sensível ao toque. Se o Windows informar pontos de contato físicos, a página continuará detectando esses pontos também no perfil MacBook. Voltar a **Desktop** restaura os valores nativos.
 
-Ao trocar de dispositivo, o layout CSS acompanha a nova orientação sem recarregar a página: iPhone e iPad ficam em retrato, e MacBook, em paisagem. No documento já aberto, porém, o WebView2 para Windows pode manter o valor anterior de `screen.orientation.type`. Para consultar essa propriedade no novo perfil, recarregue a página ou navegue para outro documento.
+Ao trocar de dispositivo, o navegador recarrega a página automaticamente na mesma URL, já com a resolução, a orientação e o *user agent* do perfil escolhido. Redimensionar a janela não recarrega a página.
 
 ## Skills para agentes
 

@@ -204,7 +204,12 @@ impl Browser {
                 let Some(browser) = browser.upgrade() else { break };
                 let preview = &browser.preview;
                 let ready = ok && preview.finish_layout(target);
-                if ready { browser.flush_navigation(); }
+                if ready {
+                    if browser.current_url.borrow().is_some() {
+                        browser.pending.borrow_mut().get_or_insert(super::BrowserCommand::Reload);
+                    }
+                    browser.flush_navigation();
+                }
                 // A newer menu choice can precede its canvas paint; never start an obsolete queued profile.
                 let next = preview.requested.get().filter(|next| *next != target && next.device == preview.selected.get());
                 let failed = !ok && next.is_none() && target.device == preview.selected.get();

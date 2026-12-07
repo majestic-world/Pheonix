@@ -8,7 +8,7 @@
 ### Navegador de projeto
 - A barra preserva o que você está digitando ao receber redirecionamentos e aceita o primeiro endereço durante a inicialização. Caminhos como `C:\Meu Projeto\README.md` não vão para o Google; buscas como `CI/CD para iniciantes` continuam funcionando.
 - A aba permite tentar novamente após o encerramento inesperado do WebView2. Os atalhos de nova aba funcionam com foco na página, e a paleta de cores tem precedência sobre o navegador.
-- A troca de dispositivo aguarda a aplicação do perfil antes de navegar. O MacBook simula o layout horizontal sem rotação; a orientação informada pelo WebView2 e a detecção de toque podem depender do dispositivo Windows.
+- Trocar de dispositivo, inclusive ao voltar ao Desktop, recarrega a página automaticamente com o novo perfil. O MacBook simula o layout horizontal sem rotação; a orientação informada pelo WebView2 e a detecção de toque podem depender do dispositivo Windows.
 - **Selecionar elemento** preserva o alvo mesmo em páginas com URL longa, melhora nomes e HTML de controles e só confirma a cópia quando a área de transferência é atualizada.
 - Ao colar várias linhas em um terminal sem colagem protegida, revise e confirme antes de enviá-las. Colar contexto de página no chat do Codex não seleciona skills por conta própria.
 

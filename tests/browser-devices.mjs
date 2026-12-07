@@ -106,14 +106,14 @@ export async function verifyDevices(win) {
     const area = await nativeArea(win);
     let doc = native.id;
     for (const model of models) {
+      const before = requests.length;
       await select(model.name);
-      const matches = r => matchesModel(r, model, native);
-      const live = await report(matches,`Emulação ao vivo: ${model.name}`);
-      assert.equal(live.id,doc,'Changing devices must not reload or recreate the page');
+      const live = await report(r => r.id !== doc && matchesNewDocument(r,model,native),`Recarga automática: ${model.name}`);
+      assert.deepEqual(requests.slice(before), [{path:live.path, ua:live.ua}]);
       await edgeHit(win,report,live,model,fit(model,native,area));
       const path = `/page-${model.width}`;
       await go(win,(model.mobile ? mobileBase : base)+path);
-      const navigated = await report(r => r.id !== doc && r.path === path && matchesNewDocument(r,model,native),
+      const navigated = await report(r => r.id !== live.id && r.path === path && matchesNewDocument(r,model,native),
         `Emulação e orientação no novo documento: ${model.name}`);
       assert.equal(requests.find(req => req.path === path).ua,navigated.ua);
       doc = navigated.id;
@@ -121,7 +121,7 @@ export async function verifyDevices(win) {
     const restored = r => ['width','height','dpr','touch','ua','platform'].every(k => r[k] === native[k]) &&
       r.screen.every((n,i) => n === native.screen[i]);
     await select('Desktop');
-    assert.equal((await report(restored,'Restauração dos valores nativos')).id,doc);
+    await report(r => r.id !== doc && restored(r),'Recarga automática ao voltar ao Desktop');
 
     // Submit the already prepared URL immediately after selecting; do not wait for a page report first.
     const [field] = await win.find({role:'textfield',title:'Endereço do navegador'});
@@ -153,13 +153,13 @@ export async function verifyViewportResize(win, resize) {
     const fittedSmall = fit(model,small,smallArea), fittedLarge = fit(model,large,largeArea);
     assert.notEqual(fittedLarge.scale,fittedSmall.scale,'Fixture must exercise two distinct visual scales');
     await select(model.name);
-    const matches = r => r.id === small.id && matchesModel(r,model,small);
-    const live = await report(matches,'Viewport emulado maximizado');
+    const live = await report(r => r.id !== small.id && matchesNewDocument(r,model,small),'Viewport emulado maximizado');
+    const matches = r => r.id === live.id && matchesModel(r,model,small);
     await edgeHit(win,report,live,model,fittedLarge);
     win = await resize(false);
     await edgeHit(win,report,await report(matches,'Viewport emulado restaurado'),model,fittedSmall);
     await select('Desktop');
-    await report(r => r.id === small.id && r.width === small.width && r.height === small.height,'Restaurar deve recuperar a geometria nativa');
+    await report(r => r.id !== live.id && r.width === small.width && r.height === small.height,'Restaurar deve recuperar a geometria nativa');
 
     await go(win,base+'/second'); await report(r => r.path === '/second','Segundo documento');
     await pressButton(win,'Chat 1: Oh My Pi');
