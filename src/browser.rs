@@ -1,4 +1,6 @@
 mod navigation;
+mod picker;
+pub(crate) use picker::Capture;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui::{prelude::*, *};
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
@@ -13,6 +15,9 @@ pub(crate) struct Browser {
     address: Entity<InputState>,
     error: RefCell<Option<&'static str>>,
     _enter: Subscription,
+    selection: RefCell<Option<(u64, Task<()>)>>,
+    capture: RefCell<Option<Capture>>,
+    document: Rc<Cell<u64>>,
 }
 
 impl Browser {
@@ -28,7 +33,8 @@ impl Browser {
                 b.navigate(cx);
             }
         });
-        let browser = Rc::new(Self { controller: OnceCell::new(), geometry: Cell::new(None), visible: Cell::new(false), address, error: RefCell::default(), _enter: enter });
+        let document = Rc::new(Cell::new(0));
+        let browser = Rc::new(Self { controller: OnceCell::new(), geometry: Cell::new(None), visible: Cell::new(false), address, error: RefCell::default(), _enter: enter, selection: RefCell::default(), capture: RefCell::default(), document: document.clone() });
         let (events, changes) = async_channel::unbounded();
         let session = Rc::downgrade(&browser);
         cx.spawn_in(window, async move |owner, cx| {
@@ -36,6 +42,7 @@ impl Browser {
                 let Some(browser) = session.upgrade() else { break };
                 let _ = owner.update_in(cx, |_, w, cx| {
                     match change {
+                        navigation::Change::Navigating => { browser.selection.take(); }
                         navigation::Change::Address(url) => {
                             browser.error.replace(None);
                             browser.address.update(cx, |s,cx| s.set_value(if url == "about:blank" { String::new() } else { url },w,cx));
@@ -57,7 +64,7 @@ impl Browser {
                 let result = status.and_then(|_| controller.ok_or(Error::from(E_POINTER))).and_then(|controller| {
                     controller.SetIsVisible(false)?;
                     let web = controller.CoreWebView2()?;
-                    navigation::secure(&web, events)?;
+                    navigation::secure(&web, events, document)?;
                     web.NavigateToString(w!("<!doctype html><html lang='pt-BR'><meta charset='utf-8'><meta name='color-scheme' content='light dark'><title>Preview do projeto</title><h1>Preview do projeto</h1><details><summary>Sobre o preview</summary>Página inicial do navegador do Phoenix.</details></html>"))?;
                     Ok(controller)
                 });
@@ -88,6 +95,7 @@ impl Browser {
         Ok(browser)
     }
     pub(crate) fn hide(&self) {
+        self.selection.take();
         if let Some(c) = self.controller.get() { let _ = unsafe { c.SetIsVisible(false) }; }
         self.visible.set(false);
     }
@@ -117,7 +125,13 @@ impl Browser {
             .child(crate::chrome::tool_frame("go","Abrir endereço").child("→").on_click(cx.listener(|v,_,_,cx| {
                 if let Some(b) = v.browser.clone() { b.navigate(cx); }
             })));
+        let armed = self.selection.borrow().is_some();
+        bar = bar.child(crate::chrome::tool_frame("pick-element",if armed { "Cancelar seleção" } else { "Selecionar elemento" })
+            .child(svg().path("icons/mouse-pointer-2.svg").size(px(16.)))
+            .on_click(cx.listener(|v,_,w,cx| { if let Some(browser) = v.browser.clone() { browser.toggle_selection(v,w,cx); } })));
         div().flex().flex_col().child(bar).children(self.error.borrow().map(|s| div().id("browser-alert").role(Role::Status).aria_label(s).child(s)))
+            .children(self.capture.borrow().as_ref().map(|s| div().id("selection-preview").role(Role::Group)
+                .aria_label(format!("Seleção: {}",s.title)).aria_description(s.text.clone()).max_h(px(160.)).overflow_y_scroll().child(s.text.clone())))
     }
 
 

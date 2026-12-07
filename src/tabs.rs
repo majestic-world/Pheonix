@@ -375,6 +375,7 @@ impl Phoenix {
         }
     }
     fn focus_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
+        if self.active != id && let Some(browser) = &self.browser { browser.cancel_selection(); }
         self.active = id;
         self.launcher_open = false;
         self.settings = false;

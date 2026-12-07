@@ -1,16 +1,17 @@
 use async_channel::Sender;
 use std::cell::Cell;
+use std::rc::Rc;
 use url::Url;
 use webview2_com::{DownloadStartingEventHandler, LaunchingExternalUriSchemeEventHandler, Microsoft::Web::WebView2::Win32::*, NavigationCompletedEventHandler, NavigationStartingEventHandler, NewWindowRequestedEventHandler, PermissionRequestedEventHandler, SourceChangedEventHandler, take_pwstr};
 use windows::core::{BOOL, Interface, PWSTR, Result};
 
-pub(super) enum Change { Address(String), Loaded, Failed, Blocked }
+pub(super) enum Change { Navigating, Address(String), Loaded, Failed, Blocked }
 
 pub(super) fn allowed(s: &str) -> bool {
     Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
 }
 
-pub(super) fn secure(web: &ICoreWebView2, tx: Sender<Change>) -> Result<()> {
+pub(super) fn secure(web: &ICoreWebView2, tx: Sender<Change>, document: Rc<Cell<u64>>) -> Result<()> {
     let mut token = 0;
     unsafe {
         let settings = web.Settings()?;
@@ -23,6 +24,8 @@ pub(super) fn secure(web: &ICoreWebView2, tx: Sender<Change>) -> Result<()> {
         let events = tx.clone();
         web.add_NavigationStarting(&NavigationStartingEventHandler::create(Box::new(move |_, args| {
             if let Some(args) = args {
+                document.set(document.get().wrapping_add(1));
+                let _ = events.try_send(Change::Navigating);
                 let mut uri = PWSTR::null(); args.Uri(&mut uri)?;
                 let uri = take_pwstr(uri);
                 // NavigateToString sends the trusted start page as the first data URI.
