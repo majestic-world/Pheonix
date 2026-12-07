@@ -788,6 +788,7 @@ impl Phoenix {
         frame.child(
             layout
                 .relative()
+                .children(self.render_update_notice(cx))
                 .children(self.resources_overlay(cx))
                 .children(self.creator_overlay(cx))
                 .children(crate::modal::overlay(cx)),

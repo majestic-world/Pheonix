@@ -10,6 +10,7 @@ mod chrome;
 mod explorer;
 mod files;
 mod input;
+mod installer;
 mod paste;
 mod patch_view;
 mod modal;
@@ -24,6 +25,8 @@ mod shell;
 mod surface;
 mod tabs;
 mod theme;
+mod update_notice;
+mod updater;
 mod usage;
 mod workspace;
 mod worktrees;
@@ -85,6 +88,7 @@ struct Phoenix {
     /// Installed PowerShell families, read while the preferences page is open.
     shells: Option<Vec<shell::Installed>>,
     notice: String,
+    update_notice: update_notice::UpdateNotice,
     review: Option<Entity<review::Review>>,
     parked_reviews: HashMap<PathBuf, Entity<review::Review>>,
     git_results: HashMap<PathBuf, String>,
@@ -424,6 +428,7 @@ fn main() {
                         resources: None,
                         shells: None,
                         notice,
+                        update_notice: Default::default(),
                         size: Size(80, 24),
                         composing: String::new(),
                         origin: Point::default(),
@@ -435,6 +440,7 @@ fn main() {
                         terminal_frame: Vec::new(),
                     };
                     phoenix.load_all_trees(cx);
+                    phoenix.check_for_update(cx);
                     phoenix
                 })
             })

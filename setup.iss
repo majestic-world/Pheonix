@@ -8,7 +8,7 @@
   #error MyAppVersion is not defined. Build the installer with `make dist`.
 #endif
 #define MyAppPublisher "Majestic World Studio"
-#define MyAppURL "https://www.example.com/"
+#define MyAppURL "https://github.com/majestic-world/Pheonix"
 #define MyAppExeName "phoenix.exe"
 
 [Setup]
@@ -21,7 +21,7 @@ AppVersion={#MyAppVersion}
 AppPublisher={#MyAppPublisher}
 AppPublisherURL={#MyAppURL}
 AppSupportURL={#MyAppURL}
-AppUpdatesURL={#MyAppURL}
+AppUpdatesURL={#MyAppURL}/releases/latest
 DefaultDirName={autopf}\{#MyAppName}
 UninstallDisplayIcon={app}\{#MyAppExeName}
 ; "ArchitecturesAllowed=x64compatible" specifies that Setup cannot run

@@ -15,6 +15,12 @@ Com `make`: `make build` compila em release, `make run` abre o perfil `fast` (ot
 
 O Rustup usa a versão indicada em `rust-toolchain.toml`. Git for Windows é necessário para o painel Git; o terminal funciona sem Git. Instale separadamente as CLIs que pretende usar. O Phoenix não instala agentes nem gerencia suas credenciais.
 
+### Atualizações no Windows
+
+Ao abrir, o Phoenix consulta em segundo plano a [release mais recente](https://github.com/majestic-world/Pheonix/releases/latest). Se houver uma versão mais nova com instalador, aparece um aviso no canto inferior direito. Você pode dispensá-lo ou acompanhar o download ali. Sem conexão, sem instalador ou sem versão nova, o Phoenix abre normalmente e não mostra erro.
+
+Depois do download, o Phoenix avisa se há documentos não salvos ou sessões que serão encerradas, abre o Inno Setup e sai. A instalação fica a cargo do assistente. Para publicar uma atualização, gere o instalador com `make dist`, publique a tag correspondente à versão do `Cargo.toml` e anexe `Phoenix.Installer.exe` à release marcada como **Latest**.
+
 ## Usar
 
 - Em **Projetos**, use **+** para cadastrar uma pasta. Cada projeto mantém suas próprias abas e recupera a aba selecionada quando você volta a ele. `Ctrl+Shift+T` ou **+** na barra de abas abre um novo PowerShell na pasta do projeto (`Ctrl+T` também, fora do terminal). Com foco no terminal, `Ctrl+1` a `Ctrl+5` abrem, na ordem, PowerShell, Codex, Claude Code, Oh My Pi e OpenCode. No seletor **Nova sessão**, **OpenCode** aparece logo após **Oh My Pi** e executa `opencode2` na pasta do projeto.

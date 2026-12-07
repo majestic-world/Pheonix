@@ -739,13 +739,31 @@ impl Phoenix {
         self.persist();
     }
     pub fn may_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let Some((detail, sessions)) = self.exit_warning(cx) else { return true };
+        confirm("Sair do Phoenix?", &detail, if sessions { "Sair e encerrar" } else { "Sair sem salvar" },
+            true, window, cx, |_, w, _| w.remove_window());
+        false
+    }
+
+    pub(crate) fn confirm_exit_then(
+        &mut self, w: &mut Window, cx: &mut Context<Self>,
+        proceed: impl FnOnce(&mut Self, &mut Window, &mut Context<Self>) + 'static,
+    ) {
+        if let Some((detail, _)) = self.exit_warning(cx) {
+            confirm("Fechar o Phoenix e instalar a atualização?", &detail, "Fechar e instalar", true, w, cx, proceed);
+        } else {
+            proceed(self, w, cx);
+        }
+    }
+
+    fn exit_warning(&self, cx: &App) -> Option<(String, bool)> {
         let active: Vec<_> = self
             .sessions_to_stop(cx, |_| true)
             .map(|(dir, name)| format!("{name} · {}", dir.display()))
             .collect();
         let unsaved = self.unsaved_documents(cx);
         if active.is_empty() && unsaved.is_empty() {
-            return true;
+            return None;
         }
         let mut detail = Vec::new();
         if !active.is_empty() {
@@ -755,20 +773,7 @@ impl Phoenix {
             let names: Vec<_> = unsaved.iter().map(|p| p.display().to_string()).collect();
             detail.push(format!("Estas alterações serão perdidas:\n{}", names.join("\n")));
         }
-        confirm(
-            "Sair do Phoenix?",
-            &detail.join("\n\n"),
-            if active.is_empty() {
-                "Sair sem salvar"
-            } else {
-                "Sair e encerrar"
-            },
-            true,
-            window,
-            cx,
-            |_, w, _| w.remove_window(),
-        );
-        false
+        Some((detail.join("\n\n"), !active.is_empty()))
     }
     /// Ask for a folder and add it to the rail as a project.
     fn add_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
