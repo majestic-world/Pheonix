@@ -1,10 +1,12 @@
 # Changelog
 
-## 0.3
+## 0.4
 
 ### Navegador de projeto
 - Preview HTTP(S) em uma aba do projeto, com visualização Desktop ou emulação de iPhone, iPad e MacBook pelo WebView2 do Windows.
 - **Selecionar elemento** copia HTML, estilos e seletor. Cole no chat ou terminal de sua escolha; não é necessário ter um agente aberto.
+
+## 0.3
 
 ### Projetos e workspaces
 - Renomear projetos apenas no painel (a pasta no disco não muda).
