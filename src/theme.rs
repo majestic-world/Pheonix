@@ -169,7 +169,7 @@ const fn harmonize(mut p: Palette) -> Palette {
     p.selected_hover = p.focus;
     p.graph_line = p.line;
     p.rail_dot = p.muted;
-    p.scrim = if p.light { p.text << 8 | 0x70 } else { p.frame << 8 | 0xb0 };
+    p.scrim = if p.light { p.text << 8 | 0x70 } else { 0x000000b0 };
     p.track = p.line;
     p.thumb = p.text;
     p.tick_on = p.panel;

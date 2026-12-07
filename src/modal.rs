@@ -204,6 +204,7 @@ fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
 
 pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
     let pending = cx.global::<Modal>().0.as_ref()?;
+    let p = palette();
     let dialog = match &pending.content {
         Content::Confirm(question) => confirmation(question, &pending.focus),
         Content::Form { title, view } => div()
@@ -216,7 +217,8 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
                 }
             })
             .w_full().max_w(px(420.)).rounded(px(12.)).border_1()
-            .border_color(rgb(palette().line)).bg(rgb(palette().raised)).shadow_lg()
+            .border_color(rgb(if p.light { p.line } else { p.faint }))
+            .bg(rgb(if p.light { p.panel } else { p.selected })).shadow_lg()
             .child(view.clone()),
     };
     Some(

@@ -98,9 +98,11 @@ impl Render for MergeForm {
             }
             menu
         });
+        let can_submit = !unavailable && target.is_some();
         let submit = Button::new("git-merge-submit").primary()
             .label("Verificar e fazer merge").accessibility_label("Verificar e fazer merge")
-            .disabled(unavailable || target.is_none())
+            .disabled(!can_submit)
+            .when(can_submit, |button| button.cursor_pointer())
             .on_click(cx.listener(|form, _, w, cx| form.submit(w, cx)));
         div().flex().flex_col().text_color(rgb(p.text))
             .child(div().p(px(20.)).flex().flex_col().gap(px(6.))
@@ -119,7 +121,7 @@ impl Render for MergeForm {
                     .child(hint.unwrap_or("Se houver conflito, nenhuma branch será alterada."))))
             .child(div().border_t_1().border_color(rgb(p.line)).px(px(20.)).py(px(12.))
                 .flex().justify_end().items_center().gap(px(8.))
-                .child(Button::new("cancel-merge").ghost().label("Cancelar")
+                .child(Button::new("cancel-merge").ghost().label("Cancelar").cursor_pointer()
                     .on_click(|_, w, cx| modal::cancel(w, cx)))
                 .child(submit))
     }
