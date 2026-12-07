@@ -1121,9 +1121,9 @@ mod tests {
     }
 
     #[test]
-    fn appearance_survives_restarting_and_old_profiles_keep_the_original_defaults() {
+    fn appearance_survives_restarting_and_old_profiles_get_the_defaults() {
         let mut prefs: Preferences = serde_json::from_str(r#"{"agent_chat":true}"#).unwrap();
-        assert_eq!(prefs.theme.name(), "Phoenix Escuro");
+        assert_eq!(prefs.theme.name(), "Grafite");
         assert_eq!(prefs.ui_font, "Inter");
         assert!(prefs.primary_color.is_none());
         assert!(prefs.primary_button_text.is_none());

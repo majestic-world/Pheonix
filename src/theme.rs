@@ -14,11 +14,11 @@ pub(crate) fn set_app_font(theme: &mut Theme, family: SharedString) {
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum AppearanceTheme {
-    #[default]
     PhoenixDark,
     PhoenixLight,
     HighContrast,
     Atlantic,
+    #[default]
     #[serde(alias = "grove")]
     Graphite,
     #[serde(alias = "ember")]
@@ -335,7 +335,7 @@ impl AppearanceTheme {
             t.list_hover = rgb(p.raised).into();
             t.primary = rgb(p.primary).into();
             t.primary_foreground = rgb(p.primary_foreground).into();
-            // With no override, graphite keeps the kit's stock dark controls.
+            // With no override, Phoenix Escuro keeps the kit's stock dark controls.
             if self != Self::PhoenixDark || accent.is_some() {
                 t.accent = rgb(p.accent_soft).into();
                 t.accent_foreground = rgb(p.accent).into();
