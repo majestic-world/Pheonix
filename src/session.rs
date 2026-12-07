@@ -7,11 +7,9 @@ use crate::chat::{Agent, process::Job};
 use crate::paste::ImagePaste;
 use gpui::Image;
 use std::cell::RefCell;
-use std::ffi::{OsStr, OsString};
-use std::fs::File;
+use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::os::windows::{ffi::OsStringExt, fs::OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
@@ -21,13 +19,8 @@ use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
 use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use anyhow::{Context, Result};
-use tempfile::{NamedTempFile, TempPath};
-use windows::Win32::{
-    Storage::FileSystem::{FILE_FLAG_DELETE_ON_CLOSE, FILE_SHARE_READ},
-    System::Com::CoTaskMemFree,
-    UI::Shell::{FOLDERID_LocalAppData, KF_FLAG_DEFAULT, SHGetKnownFolderPath},
-};
+use anyhow::Result;
+use tempfile::TempPath;
 
 #[derive(Clone, Copy)]
 pub struct Size(pub usize, pub usize);
@@ -63,20 +56,6 @@ impl EventListener for Replies {
     }
 }
 
-fn fullscreen_overlay() -> Result<NamedTempFile> {
-    // Use the account's private known folder, not a TEMP override inherited from a workspace.
-    let known = unsafe { SHGetKnownFolderPath(&FOLDERID_LocalAppData, KF_FLAG_DEFAULT, None)? };
-    let parent = PathBuf::from(unsafe { OsString::from_wide(known.as_wide()) });
-    unsafe { CoTaskMemFree(Some(known.0.cast())) };
-    // Atomic creation; other handles may read but never write, rename or replace the file.
-    // The kernel removes it on last close, including after a crash or a failed launch.
-    let mut overlay = tempfile::Builder::new().prefix("Phoenix OMP ").suffix(".yml").disable_cleanup(true)
-        .make_in(parent, |path| File::options().write(true).create_new(true).share_mode(FILE_SHARE_READ.0)
-            .custom_flags(FILE_FLAG_DELETE_ON_CLOSE.0).open(path))?;
-    overlay.write_all(b"tui:\n  screen: fullscreen\n")?;
-    Ok(overlay)
-}
-
 pub struct Session {
     pub(crate) job: Arc<Job>,
     pub grid: Arc<Mutex<Term<Replies>>>,
@@ -87,26 +66,21 @@ pub struct Session {
     input: mpsc::Sender<Input>,
     images: RefCell<Vec<TempPath>>,
     master: conpty::Console,
-    _omp_overlay: Option<NamedTempFile>,
 }
 impl Session {
     pub fn running(&self) -> bool {
         self.exit.lock().unwrap().is_none()
     }
-    pub fn open(program: &OsStr, directory: &Path, size: Size, full_agent: Option<Agent>, omp_fullscreen: bool) -> Result<Self> {
+    pub fn open(program: &OsStr, directory: &Path, size: Size, full_agent: Option<Agent>) -> Result<Self> {
         anyhow::ensure!(
             directory.is_dir(),
             "Pasta indisponível: {}",
             directory.display()
         );
         let (exe, vars) = environment::prepare(program)?;
-        let overlay = omp_fullscreen.then(fullscreen_overlay).transpose()
-            .context("Preparar o modo tela cheia do OMP")?;
         let job = Arc::new(Job::new()?);
         let (master, mut read, mut write) = conpty::Console::open(size)?;
-        let flags = full_agent.map_or(&[][..], Agent::full_terminal_args);
-        let args = flags.iter().map(OsStr::new)
-            .chain(overlay.iter().flat_map(|file| [OsStr::new("--config"), file.path().as_os_str()]));
+        let args = full_agent.map_or(&[][..], Agent::full_terminal_args).iter().map(OsStr::new);
         let child = master.spawn(&exe, args, directory, &job, vars)?;
         let (input, rx) = mpsc::channel();
         let bell = Arc::new(AtomicBool::new(false));
@@ -163,7 +137,6 @@ impl Session {
             input,
             images: RefCell::default(),
             master,
-            _omp_overlay: overlay,
         })
     }
     pub(crate) fn report_focus(&self, focused: bool) {
@@ -251,7 +224,7 @@ mod tests {
             "for /L %%n in (1,1,32) do echo first answer %%n\r\n",
             "echo ready>first.done\r\nset /p next=\r\n",
             "echo second answer\r\necho ready>second.done\r\nset /p wait=\r\n")).unwrap();
-        let session = Session::open(script.as_os_str(), folder.path(), Size(50, 8), None, false).unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(50, 8), None).unwrap();
         until(|| (folder.path().join("first.done").exists()
             && session.grid.lock().unwrap().history_size() >= 20).then_some(()));
         {
@@ -276,7 +249,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let script = folder.path().join("ação & teste %TEMP%!.cmd");
         fs::write(&script, "@echo off\r\nset /p answer=\r\n>answer.txt echo %~1;%~2;%answer%;%TERM%\r\nexit /b 7\r\n").unwrap();
-        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), Some(Agent::Omp), false).unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), Some(Agent::Omp)).unwrap();
         session.resize(Size(100, 30)).unwrap();
         session.send(b"terminal input\r".to_vec());
         let exit = until(|| session.exit.lock().unwrap().clone());
@@ -286,43 +259,13 @@ mod tests {
     }
 
     #[test]
-    fn omp_fullscreen_overlay_is_an_independent_private_launch_argument() {
-        for fullscreen in [false, true] {
-            for full_access in [false, true] {
-                let project = tempfile::tempdir().unwrap();
-                let script = project.path().join("agent launcher.cmd");
-                fs::write(&script, concat!("@echo off\r\n",
-                    "if \"%~1\"==\"--approval-mode\" (\r\n if not \"%~2\"==\"yolo\" exit /b 2\r\n",
-                    " echo yes>approved\r\n shift\r\n shift\r\n)\r\n",
-                    "if \"%~1\"==\"--config\" (\r\n if not exist \"%~2\" exit /b 3\r\n",
-                    " echo yes>configured\r\n shift\r\n shift\r\n)\r\n",
-                    "if not \"%~1\"==\"\" exit /b 4\r\nexit /b 0\r\n")).unwrap();
-                let session = Session::open(script.as_os_str(), project.path(), Size(80, 25),
-                    full_access.then_some(Agent::Omp), fullscreen).unwrap();
-                assert_eq!(until(|| session.exit.lock().unwrap().clone()), "Código de saída: 0");
-                assert_eq!(project.path().join("approved").exists(), full_access);
-                assert_eq!(project.path().join("configured").exists(), fullscreen);
-                if fullscreen {
-                    let path = session._omp_overlay.as_ref().unwrap().path().to_owned();
-                    assert!(path.is_absolute() && !path.canonicalize().unwrap().starts_with(project.path().canonicalize().unwrap()));
-                    assert_eq!(fs::read(&path).unwrap(), b"tui:\n  screen: fullscreen\n");
-                    assert!(fs::write(&path, b"replacement").is_err());
-                    assert!(fs::remove_file(&path).is_err());
-                    drop(session);
-                    assert!(!path.exists());
-                }
-            }
-        }
-    }
-
-    #[test]
     fn ordinary_powershell_descendants_stay_in_the_terminal_job_until_the_tab_closes() {
         let folder = tempfile::tempdir().unwrap();
         let script = folder.path().join("session.cmd");
         fs::write(&script, concat!("@echo off\r\n",
             "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NoLogo -Command ",
             "\"[IO.File]::WriteAllText('worker.pid', [string]$PID); [Console]::ReadLine()\"\r\n")).unwrap();
-        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), None, false).unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), None).unwrap();
         let pid = until(|| fs::read_to_string(folder.path().join("worker.pid")).ok()?.parse::<u32>().ok());
         assert!(session.job.member_pids(&mut Vec::new()).unwrap().contains(&(pid as usize)));
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();

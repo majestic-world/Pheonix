@@ -4,9 +4,6 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::{IconName, Sizable, button::{Button, ButtonVariants}, tooltip::Tooltip};
 use rfd::AsyncFileDialog;
 
-const OMP_SCREEN_LABEL: &str = "Tela dedicada do OMP";
-const OMP_SCREEN_HELP: &str = "Em novas abas de terminal, o OMP cuida do histórico quando esta opção está ligada. Desligada, vale o modo configurado no CLI. O chat não muda.";
-
 impl Phoenix {
     pub(super) fn tools_card(&self, scale: f32, cx: &Context<Self>) -> Div {
         let p = palette();
@@ -70,21 +67,6 @@ impl Phoenix {
                 line = line.child(access.text_color(rgb(p.faint)).child("—"));
             }
             rows = rows.child(line);
-            if agent == Some(Agent::Omp) {
-                let on = self.prefs.omp_terminal_fullscreen;
-                rows = rows.child(div().pl(px(49.)).pr(px(12.)).pb(px(9.)).child(
-                    preference_switch("omp-terminal-fullscreen", OMP_SCREEN_LABEL, on, p.accent)
-                        .aria_description(OMP_SCREEN_HELP).gap(px(9.))
-                        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
-                            .child(div().text_size(px(13.)).child(OMP_SCREEN_LABEL))
-                            .child(div().text_size(px(12.)).text_color(rgb(p.muted)).child(OMP_SCREEN_HELP)))
-                        .on_click(cx.listener(|v, _, _, cx| {
-                            v.prefs.omp_terminal_fullscreen = !v.prefs.omp_terminal_fullscreen;
-                            v.persist();
-                            cx.notify();
-                        })),
-                ));
-            }
         }
         card("Agentes e ferramentas", "Escolha o executável de cada ferramenta. O acesso completo vale para novas sessões do agente em todos os projetos.")
             .child(div().flex().flex_col().gap(px(5.))

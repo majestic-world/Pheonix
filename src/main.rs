@@ -174,10 +174,7 @@ impl Phoenix {
             cx.notify();
             return;
         }
-        let opened = Session::open(
-            &program, &self.directory, self.size, agent.filter(|_| full_access),
-            agent == Some(chat::Agent::Omp) && self.prefs.omp_terminal_fullscreen,
-        );
+        let opened = Session::open(&program, &self.directory, self.size, agent.filter(|_| full_access));
         self.notice = fallback.unwrap_or_default();
         match opened {
             Ok(session) => {
