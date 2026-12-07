@@ -22,7 +22,10 @@ wire: for await (const line of createInterface({input:process.stdin})) {
     case 'initialized': break;
     case 'thread/start': reply({thread:{id:'fixture'},model:'vision'}); break;
     case 'model/list': reply({data:[{model:'vision',displayName:'Visão local',inputModalities:['image','text']}]}); break;
-    case 'skills/list': case 'collaborationMode/list': reply({data:[]}); break;
+    case 'skills/list':
+      reply({data:[{cwd:frame.params.cwds[0], skills:['check','page'].map(name => ({name,path:`local/${name}/SKILL.md`,enabled:true}))}]});
+      break;
+    case 'collaborationMode/list': reply({data:[]}); break;
     case 'turn/start':
       if (++starts === 1) {
         await checkpoint('reject-turn');

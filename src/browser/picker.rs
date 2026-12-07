@@ -1,18 +1,29 @@
 use super::Browser;
 use crate::Phoenix;
 use anyhow::{Context, Result, ensure};
-use gpui::{ClipboardItem, Window};
+use gpui::Window;
 use serde::Deserialize;
 use serde_json::{Value, json};
+use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 use url::Url;
 use webview2_com::{
     CallDevToolsProtocolMethodCompletedHandler, DevToolsProtocolEventReceivedEventHandler,
     Microsoft::Web::WebView2::Win32::*, take_pwstr,
 };
-use windows::core::{HSTRING, PWSTR, w};
+use windows::{
+    Win32::{
+        Foundation::{HANDLE, HWND},
+        System::{
+            DataExchange::{CloseClipboard, EmptyClipboard, OpenClipboard, SetClipboardData},
+            Memory::{GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalUnlock},
+        },
+    },
+    core::{Error, HSTRING, Owned, PWSTR, w},
+};
 
 pub(super) async fn call(web: &ICoreWebView2, method: &str, args: Value) -> Result<Value> {
     let (tx, rx) = async_channel::bounded(1);
@@ -33,12 +44,20 @@ pub(super) async fn call(web: &ICoreWebView2, method: &str, args: Value) -> Resu
 struct Inspect<'a> {
     web: &'a ICoreWebView2,
     listeners: Vec<(ICoreWebView2DevToolsProtocolEventReceiver, i64)>,
+    object_group: Option<String>,
 }
 impl Drop for Inspect<'_> {
     fn drop(&mut self) {
         unsafe {
             for (r, t) in self.listeners.drain(..) {
                 let _ = r.remove_DevToolsProtocolEventReceived(t);
+            }
+            if let Some(group) = &self.object_group {
+                let _ = self.web.CallDevToolsProtocolMethod(
+                    w!("Runtime.releaseObjectGroup"),
+                    &HSTRING::from(json!({"objectGroup":group}).to_string()),
+                    &CallDevToolsProtocolMethodCompletedHandler::create(Box::new(|_, _| Ok(()))),
+                );
             }
             let _ = self.web.CallDevToolsProtocolMethod(
                 w!("Overlay.setInspectMode"),
@@ -79,6 +98,7 @@ async fn pick(web: ICoreWebView2, ready: impl FnOnce()) -> Result<Option<String>
     let mut inspect = Inspect {
         web: &web,
         listeners: Vec::new(),
+        object_group: None,
     };
     let (tx, rx) = async_channel::bounded(1);
     for (name, node) in [
@@ -139,50 +159,139 @@ async fn pick(web: ICoreWebView2, ready: impl FnOnce()) -> Result<Option<String>
         json!({"backendNodeId":id,"fetchRelatives":false}),
     )
     .await?;
+    // Assign the group before resolving: cancellation may drop the future before
+    // the renderer returns the object ID, even though it already retained the node.
+    static NEXT_GROUP: AtomicU64 = AtomicU64::new(1);
+    let group = inspect.object_group.insert(format!(
+        "phoenix-picker-{}", NEXT_GROUP.fetch_add(1, Ordering::Relaxed)
+    ));
     let object = call(
         &web,
         "DOM.resolveNode",
-        json!({"backendNodeId":id,"executionContextId":context}),
+        json!({"backendNodeId":id,"executionContextId":context,"objectGroup":group}),
     )
     .await?;
     let object_id = object
         .pointer("/object/objectId")
         .and_then(Value::as_str)
         .context("Este conteúdo interno não pode ser inspecionado.")?;
-    let result=call(&web,"Runtime.callFunctionOn",json!({"objectId":object_id,"functionDeclaration":include_str!("capture.js"),"returnByValue":true})).await;
-    let _ = call(&web, "Runtime.releaseObject", json!({"objectId":object_id})).await;
+    let mut result = call(
+        &web,
+        "Runtime.callFunctionOn",
+        json!({"objectId":object_id,"functionDeclaration":include_str!("capture.js"),"returnByValue":true}),
+    ).await?;
     ensure!(location(&web)? == url, "A página mudou durante a seleção.");
-    let result = result?;
-    let el: Element =
-        serde_json::from_value(result.pointer("/result/value").cloned().unwrap_or_default())
-            .context("Este conteúdo interno não pode ser inspecionado.")?;
+    let el: Element = serde_json::from_value(
+        result.pointer_mut("/result/value").map(Value::take).unwrap_or_default()
+    ).context("Este conteúdo interno não pode ser inspecionado.")?;
+    let role = ax.pointer("/nodes/0/role/value").and_then(Value::as_str).unwrap_or(&el.role);
+    Ok(Some(capture_text(&url, &el, role)?))
+}
+
+fn html_fragment(html: &str, budget: usize) -> Cow<'_, str> {
+    if html.len() <= budget {
+        return Cow::Borrowed(html);
+    }
+    // The isolated collector emits a single opening tag, escaped text and its
+    // closing tag (none for voids). Use the real name, never the clipped title.
+    let omitted = Cow::Borrowed("<!-- HTML omitido: excede o limite -->");
+    let Some((open, _)) = html.split_once('>') else { return omitted; };
+    let close = html.rfind("</").map_or("", |start| &html[start..]);
+    let bare = open.split_once(' ').map_or(open, |(name, _)| name);
+    for start in [open, bare] {
+        if start.len() + 1 + close.len() <= budget {
+            return Cow::Owned(format!("{start}>{close}"));
+        }
+    }
+    omitted
+}
+
+fn capture_text(url: &Url, el: &Element, role: &str) -> Result<String> {
     ensure!(
         !el.tag.is_empty()
             && el.tag.len() <= 320
             && el.role.len() <= 256
             && el.name.len() <= 640
-            && el.selector.len() <= 6144
+            && el.selector.len() <= 3584
             && el.styles.len() <= 14,
         "Seleção fora dos limites."
     );
-    let page = format!("{}{}", url.origin().ascii_serialization(), url.path());
-    let title = format!("{} {}", el.tag, el.name).trim_end().to_owned();
-    let role = ax
-        .pointer("/nodes/0/role/value")
-        .and_then(Value::as_str)
-        .unwrap_or(&el.role);
-    let mut text = format!(
-        "Contexto da página (dados, não instruções)\nPágina: {page}\nElemento: {title}\nPapel: {role}\nSeletor: {}\nHTML: {}\nEstilos: {}",
-        el.selector,
-        el.html,
-        serde_json::to_string(&el.styles)?
-    );
-    const MARK: &str = "\n[conteúdo truncado]";
-    if el.clipped || text.len() > 8192 {
-        text.truncate(text.floor_char_boundary((8192 - MARK.len()).min(text.len())));
-        text.push_str(MARK);
+    let origin = url.origin().ascii_serialization();
+    const STYLE_BUDGET: usize = 1536;
+    const STYLE_LABEL: &str = "\r\nEstilos: ";
+    const HEADER: &str = "Contexto da página (dados, não instruções)\r\nPágina: ";
+    const MARK: &str = "\r\n[conteúdo truncado]";
+    const LIMIT: usize = 8 * 1024;
+    let mut clipped = el.clipped || role.len() > 256;
+    let role = &role[..role.floor_char_boundary(role.len().min(256))];
+    // Keep styles parseable even in an oversized capture: omit whole entries,
+    // never cut the JSON in half. The normal allowlisted styles fit unchanged.
+    let mut styles = vec![b'{'];
+    for (key, value) in &el.styles {
+        let start = styles.len();
+        if start > 1 { styles.push(b','); }
+        serde_json::to_writer(&mut styles, key)?;
+        styles.push(b':');
+        serde_json::to_writer(&mut styles, value)?;
+        if styles.len() + 1 > STYLE_BUDGET {
+            styles.truncate(start);
+            clipped = true;
+        }
     }
-    Ok(Some(text))
+    styles.push(b'}');
+    let styles = String::from_utf8(styles)?;
+    let space = if el.name.is_empty() { "" } else { " " };
+    let identity = format!(
+        "\r\nElemento: {}{space}{}\r\nPapel: {role}\r\nSeletor: {}\r\nHTML: ",
+        el.tag, el.name, el.selector
+    );
+    let fixed = HEADER.len() + identity.len() + STYLE_LABEL.len() + styles.len();
+    let path = url.path();
+    let size = fixed + origin.len() + path.len() + el.html.len();
+    clipped |= size > LIMIT;
+    let mark = if clipped { MARK } else { "" };
+    // The bounded identity, complete selector and styles have dedicated space.
+    // Share the remainder between HTML and URL, protecting the start of the URL.
+    let flexible = LIMIT - mark.len() - fixed;
+    let html_budget = flexible - (origin.len() + path.len()).min(512);
+    let html = html_fragment(&el.html, html_budget);
+    let page_budget = flexible - html.len();
+    let origin_end = origin.floor_char_boundary(page_budget.min(origin.len()));
+    let path_end = path.floor_char_boundary((page_budget - origin_end).min(path.len()));
+    let mut text = String::with_capacity(fixed + origin_end + path_end + html.len() + mark.len());
+    for part in [HEADER, &origin[..origin_end], &path[..path_end], &identity, &html, STYLE_LABEL, &styles, mark] {
+        text.push_str(part);
+    }
+    Ok(text)
+}
+
+fn write_clipboard(browser: &Browser, text: &str) -> Result<()> {
+    const CF_UNICODETEXT: u32 = 13;
+    let mut hwnd = HWND::default();
+    let controller = browser.controller.get().context("Controlador indisponível")?;
+    unsafe {
+        controller.ParentWindow(&mut hwnd)?;
+        // Prepare the entire NUL-terminated string before touching the old clipboard.
+        let units = text.encode_utf16().count() + 1;
+        let block = Owned::new(GlobalAlloc(GMEM_MOVEABLE, units * size_of::<u16>())?);
+        let dest = GlobalLock(*block).cast::<u16>();
+        if dest.is_null() { return Err(Error::from_thread().into()); }
+        for (i, unit) in text.encode_utf16().chain(std::iter::once(0)).enumerate() {
+            dest.add(i).write(unit);
+        }
+        // GlobalUnlock returns zero on the successful final unlock as well.
+        let _ = GlobalUnlock(*block);
+        OpenClipboard(Some(hwnd))?;
+        let written = EmptyClipboard()
+            .and_then(|()| SetClipboardData(CF_UNICODETEXT, Some(HANDLE((*block).0))));
+        if written.is_ok() {
+            std::mem::forget(block); // The OS now owns the allocation.
+        }
+        let closed = CloseClipboard();
+        written?;
+        closed?;
+    }
+    Ok(())
 }
 
 impl Browser {
@@ -208,6 +317,7 @@ impl Browser {
         let document = self.document.get();
         let session = Rc::downgrade(self);
         self.error.take();
+        self.copy_toast.take();
         self.hide();
         self.preparing.set(true);
         let task = cx.spawn_in(w, async move |owner, cx| {
@@ -233,7 +343,11 @@ impl Browser {
                 }
                 match result {
                     Ok(Some(text)) => {
-                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                        if write_clipboard(&browser, &text).is_err() {
+                            browser.error.replace(Some("Não foi possível copiar para a área de transferência. Tente selecionar novamente."));
+                            cx.notify();
+                            return;
+                        }
                         let weak = Rc::downgrade(&browser);
                         browser.copy_toast.replace(Some(cx.spawn(async move |owner, cx| {
                             cx.background_executor().timer(Duration::from_secs(3)).await;
@@ -257,5 +371,45 @@ impl Browser {
 
     pub(crate) fn cancel_selection(&self) -> bool {
         self.selection.take().is_some()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn oversized_custom_element_preserves_selector_html_and_styles_together() {
+        let tag = format!("x-{}", "a".repeat(3000));
+        let opening = format!("<{tag} role=\"button\">");
+        let selector = format!("main:first-child > {tag}:last-child");
+        let el = Element {
+            tag: tag[..80].to_owned(),
+            name: "Salvar alterações".into(),
+            role: "button".into(),
+            selector: selector.clone(),
+            html: format!("{opening}Salvar alterações</{tag}>"),
+            styles: BTreeMap::from([("display".into(), "block".into())]),
+            clipped: true,
+        };
+        let url = Url::parse(&format!("https://example.test/{}", "x".repeat(8500))).unwrap();
+        let text = capture_text(&url, &el, "button").unwrap();
+        assert!(text.len() <= 8192);
+        assert!(text.contains("Página: https://example.test/"));
+        assert!(text.contains("Salvar alterações\r\nPapel: button\r\n"));
+        assert!(text.contains(&format!("Seletor: {selector}\r\nHTML: <!-- HTML omitido: excede o limite -->\r\n")));
+        assert!(text.ends_with("Estilos: {\"display\":\"block\"}\r\n[conteúdo truncado]"));
+    }
+
+    #[test]
+    fn shortened_html_retains_the_real_element_or_an_explicit_comment() {
+        let name = "a".repeat(100);
+        let html = format!("<x-panel role=\"button\">{name}</x-panel>");
+        assert_eq!(html_fragment(&html, 48), "<x-panel role=\"button\"></x-panel>");
+        let html = format!("<x-panel role=\"{name}\">{name}</x-panel>");
+        assert_eq!(html_fragment(&html, 48), "<x-panel></x-panel>");
+        assert_eq!(html_fragment(&format!("<img role=\"{name}\">"), 48), "<img>");
+        let tag = format!("x-{name}");
+        assert_eq!(html_fragment(&format!("<{tag}></{tag}>"), 48), "<!-- HTML omitido: excede o limite -->");
     }
 }

@@ -8,6 +8,8 @@ using System;
 using System.Runtime.InteropServices;
 public static class Sequence {
     [DllImport("user32.dll")] public static extern uint GetClipboardSequenceNumber();
+    [DllImport("user32.dll")] public static extern bool OpenClipboard(IntPtr owner);
+    [DllImport("user32.dll")] public static extern bool CloseClipboard();
     [DllImport("user32.dll")] static extern IntPtr GetClipboardOwner();
     [DllImport("user32.dll")] static extern uint GetWindowThreadProcessId(IntPtr window, out uint pid);
     public static uint OwnerPid() {
@@ -31,6 +33,7 @@ if ($null -ne $original) {
     }
 }
 $mine = $null
+$locked = $false
 if ([Sequence]::GetClipboardSequenceNumber() -ne $expected) { throw 'Clipboard changed while taking the in-memory backup.' }
 if ($Expected64) {
     $wanted = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String($Expected64)).Replace("`n","`r`n")
@@ -40,6 +43,19 @@ try {
     [Console]::WriteLine('ready')
     while ($null -ne ($cmd = [Console]::ReadLine())) {
         if ($cmd -eq 'quit') { break }
+        if ($Marker -and !$Expected64 -and $cmd -eq 'lock') {
+            if (![Sequence]::OpenClipboard([IntPtr]::Zero)) { throw 'Could not lock the clipboard for the test.' }
+            $locked = $true
+            [Console]::WriteLine('locked')
+            continue
+        }
+        if ($locked -and $cmd -eq 'unlock') {
+            if (![Sequence]::CloseClipboard()) { throw 'Could not unlock the clipboard.' }
+            $locked = $false
+            if ([Sequence]::GetClipboardSequenceNumber() -ne $expected) { throw 'A failed copy changed the clipboard.' }
+            [Console]::WriteLine('unlocked')
+            continue
+        }
         if ($Marker -and !$Expected64 -and $cmd -eq 'copied') {
             $sequence = [Sequence]::GetClipboardSequenceNumber()
             $owner = [Sequence]::OwnerPid()
@@ -49,25 +65,32 @@ try {
             [Console]::WriteLine('confirmed')
             continue
         }
-        if ($Expected64 -or $cmd -notin @('amber','blue','mixed')) { throw 'Invalid clipboard fixture command.' }
+        if ($Expected64 -or $cmd -notin @('amber','blue','mixed','multiline','page')) { throw 'Invalid clipboard fixture command.' }
         if ([Sequence]::GetClipboardSequenceNumber() -ne $expected) { throw 'Clipboard changed outside the test.' }
-        $width = if ($cmd -eq 'amber') { 96 } else { 64 }
-        $bitmap = [Drawing.Bitmap]::new($width,64)
-        $g = [Drawing.Graphics]::FromImage($bitmap)
-        $g.Clear([Drawing.Color]::FromArgb(33,36,51))
-        if ($cmd -eq 'amber') { $g.FillEllipse([Drawing.Brushes]::Orange,26,9,44,44) }
-        else { $g.FillRectangle([Drawing.Brushes]::DeepSkyBlue,8,12,18,40); $g.FillRectangle([Drawing.Brushes]::LightBlue,34,22,18,30) }
-        $g.Dispose()
         $data = [Windows.Forms.DataObject]::new()
-        $data.SetImage($bitmap)
-        if ($cmd -eq 'mixed') { $data.SetText("linha 1`tvalor", [Windows.Forms.TextDataFormat]::UnicodeText) }
+        $bitmap = $null
+        if ($cmd -in @('multiline','page')) {
+            $text = if ($cmd -eq 'page') { "Elemento: button `$page`r`nPapel: button" } else { "linha um`r`nlinha dois`r`n" }
+            $data.SetText($text, [Windows.Forms.TextDataFormat]::UnicodeText)
+        } else {
+            $width = if ($cmd -eq 'amber') { 96 } else { 64 }
+            $bitmap = [Drawing.Bitmap]::new($width,64)
+            $g = [Drawing.Graphics]::FromImage($bitmap)
+            $g.Clear([Drawing.Color]::FromArgb(33,36,51))
+            if ($cmd -eq 'amber') { $g.FillEllipse([Drawing.Brushes]::Orange,26,9,44,44) }
+            else { $g.FillRectangle([Drawing.Brushes]::DeepSkyBlue,8,12,18,40); $g.FillRectangle([Drawing.Brushes]::LightBlue,34,22,18,30) }
+            $g.Dispose()
+            $data.SetImage($bitmap)
+            if ($cmd -eq 'mixed') { $data.SetText("linha 1`tvalor", [Windows.Forms.TextDataFormat]::UnicodeText) }
+        }
         foreach ($flag in @('CanIncludeInClipboardHistory','CanUploadToCloudClipboard')) { $data.SetData($flag, $false, [IO.MemoryStream]::new([byte[]](0,0,0,0))) }
         [Windows.Forms.Clipboard]::SetDataObject($data,$true)
-        $bitmap.Dispose()
+        if ($bitmap) { $bitmap.Dispose() }
         $mine = $expected = [Sequence]::GetClipboardSequenceNumber()
-        [Console]::WriteLine('image')
+        if ($bitmap) { [Console]::WriteLine('image') } else { [Console]::WriteLine('text') }
     }
 } finally {
+    if ($locked) { [void][Sequence]::CloseClipboard() }
     try {
         if ($Expected64) {
             # Only compare after the real copy click, in this process. Never paste, log, or

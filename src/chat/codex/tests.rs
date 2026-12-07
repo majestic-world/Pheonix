@@ -1,5 +1,5 @@
 use super::{Action, Driver, Event, Kind, Wire};
-use crate::chat::{PlanItem, PromptPart, Protocol, WorkState};
+use crate::chat::{PlanItem, Prompt, PromptPart, Protocol, WorkState};
 use crate::chat::prompt::mixed_fixture;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -190,12 +190,16 @@ fn skill_discovery_through_turn_start_preserves_user_input_and_resolves_only_uni
     let [command] = commands.as_slice() else { panic!("unexpected skill choices: {commands:?}") };
     assert_eq!((&*command.name, &*command.description, &*command.invocation), ("check", "Run checks", "$check"));
     let mut prompt = mixed_fixture();
-    prompt.0[2] = PromptPart::Text(format!("please use {} then {} again", command.invocation, command.invocation));
+    // Plain page context is preserved as text, including names of installed skills.
+    prompt.parts[0] = PromptPart::Text("Elemento: button $check".into());
+    assert!(d.turn_input(prompt.clone()).as_array().unwrap().iter().all(|block| block["type"] != "skill"));
+    prompt.parts[2] = PromptPart::Text(format!("please use {} then {} again", command.invocation, command.invocation));
+    prompt.selected_skills.push(command.name.clone());
     d.action(Action::Send(prompt), &mut io);
     let turn = io.test_frames().pop().unwrap();
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["input"], json!([
-        {"type":"text","text":"before","text_elements":[]},
+        {"type":"text","text":"Elemento: button $check","text_elements":[]},
         {"type":"image","url":"data:image/png;base64,+/8="},
         {"type":"text","text":"please use $check then $check again","text_elements":[]},
         {"type":"skill","name":"check","path":path}
@@ -229,7 +233,9 @@ fn invalidation_discards_stale_lists_and_a_failed_refresh_cannot_bind_an_old_pat
     }).collect();
     assert_eq!(snapshots.first().unwrap(), &["check"]);
     assert!(snapshots.last().unwrap().is_empty());
-    d.action(Action::Send("$check now".into()), &mut io);
+    let mut prompt = Prompt::from("$check now");
+    prompt.selected_skills.push("check".into());
+    d.action(Action::Send(prompt), &mut io);
     let turn = io.test_frames().pop().unwrap();
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["input"], json!([{"type":"text","text":"$check now","text_elements":[]}]));

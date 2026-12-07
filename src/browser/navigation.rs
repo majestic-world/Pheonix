@@ -11,6 +11,7 @@ use webview2_com::{
 use windows::core::{BOOL, Interface, PWSTR, Result};
 
 pub(super) enum Change {
+    Host(super::host::Event),
     Navigating,
     Address(String),
     Title(String),
@@ -28,13 +29,18 @@ pub(super) fn typed_url(input: &str) -> Option<Url> {
     let input = input.trim();
     let authority = input.split(['/', '?', '#']).next()?;
     if input.is_empty() || input.starts_with(['/', '\\']) { return None; }
+    if matches!(input.as_bytes(), [drive, b':', b'/' | b'\\', ..] if drive.is_ascii_alphabetic()) {
+        return None;
+    }
     if authority.eq_ignore_ascii_case("http:") || authority.eq_ignore_ascii_case("https:") {
         return Url::parse(input).ok().filter(Url::has_host);
     }
+    // Backslashes and explicit relative-path prefixes are never useful in a search fallback.
+    if input.contains('\\') || input.starts_with("./") || input.starts_with("../") { return None; }
     if !authority.contains(char::is_whitespace) {
-        if authority.ends_with(':') || authority.contains(['@', '\\']) { return None; }
+        if authority.ends_with(':') || authority.contains('@') { return None; }
         if authority.eq_ignore_ascii_case("localhost") || authority.contains(['.', ':', '['])
-            || input.strip_prefix(authority).is_some_and(|tail| tail.starts_with('/'))
+            || (!input.contains(char::is_whitespace) && input[authority.len()..].starts_with('/'))
         {
             return Url::parse(&format!("http://{input}")).ok().filter(Url::has_host);
         }
@@ -59,14 +65,16 @@ mod tests {
         ] {
             assert_eq!(typed_url(input).unwrap().as_str(), expected);
         }
-        for input in ["", "file:///C:/Windows", "javascript:alert(1)", "about:blank", "/path"] {
+        for input in ["", "file:///C:/Windows", "javascript:alert(1)", "about:blank", "/path",
+                      r"C:\Meu Projeto\README.md", "D:/Outra Pasta/arquivo", r"\\servidor\pasta",
+                      r".\Meu Projeto\README.md", "../Meu Projeto/README.md", r"Meu Projeto\README.md"] {
             assert!(typed_url(input).is_none(), "{input}");
         }
     }
 
     #[test]
     fn text_is_a_single_google_query_parameter() {
-        for query in ["ferrugem", "programação em Rust", "C# & C++", "como abrir google.com?"] {
+        for query in ["ferrugem", "programação em Rust", "C# & C++", "como abrir google.com?", "CI/CD para iniciantes"] {
             let url = typed_url(query).unwrap();
             assert_eq!(url.origin().ascii_serialization(), "https://www.google.com");
             assert_eq!(url.path(), "/search");

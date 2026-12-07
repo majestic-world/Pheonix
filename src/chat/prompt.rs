@@ -4,7 +4,11 @@ use serde_json::{Value, json};
 use std::{fmt, sync::Arc};
 
 #[derive(Clone, Debug)]
-pub(crate) struct Prompt(pub Vec<PromptPart>);
+pub(crate) struct Prompt {
+    pub parts: Vec<PromptPart>,
+    // Only live skill tokens chosen in the composer, never inferred from message text.
+    pub selected_skills: Vec<String>,
+}
 
 #[derive(Clone)]
 pub(crate) enum PromptPart {
@@ -30,7 +34,7 @@ impl fmt::Debug for PromptPart {
 
 impl From<String> for Prompt {
     fn from(text: String) -> Self {
-        Self(vec![PromptPart::Text(text)])
+        Self { parts: vec![PromptPart::Text(text)], selected_skills: Vec::new() }
     }
 }
 
@@ -42,7 +46,7 @@ impl From<&str> for Prompt {
 
 impl Prompt {
     pub(super) fn has_images(&self) -> bool {
-        self.0
+        self.parts
             .iter()
             .any(|part| matches!(part, PromptPart::Image { .. }))
     }
@@ -50,11 +54,11 @@ impl Prompt {
     // Called by the protocol worker, never by the composer or history view.
     pub(super) fn into_content(mut self, agent: Agent) -> Value {
         if agent == Agent::Claude
-            && let [PromptPart::Text(text)] = self.0.as_mut_slice()
+            && let [PromptPart::Text(text)] = self.parts.as_mut_slice()
         {
             return Value::String(std::mem::take(text));
         }
-        Value::Array(self.0.into_iter().map(|part| match part {
+        Value::Array(self.parts.into_iter().map(|part| match part {
             PromptPart::Text(text) => {
                 let mut block = json!({"type":"text"});
                 block["text"] = Value::String(text);
@@ -89,12 +93,15 @@ impl Prompt {
 
 #[cfg(test)]
 pub(super) fn mixed_fixture() -> Prompt {
-    Prompt(vec![
-        PromptPart::Text("before".into()),
-        PromptPart::Image {
-            mime: "image/png",
-            bytes: Arc::from([0xfb, 0xff]),
-        },
-        PromptPart::Text("after".into()),
-    ])
+    Prompt {
+        parts: vec![
+            PromptPart::Text("before".into()),
+            PromptPart::Image {
+                mime: "image/png",
+                bytes: Arc::from([0xfb, 0xff]),
+            },
+            PromptPart::Text("after".into()),
+        ],
+        selected_skills: Vec::new(),
+    }
 }

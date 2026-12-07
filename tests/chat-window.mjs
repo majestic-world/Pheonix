@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { mkdtemp, mkdir, readFile, rm, writeFile } from 'node:fs/promises';
+import { copyFile, mkdtemp, mkdir, readFile, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
@@ -153,7 +153,9 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
   const fixture = codexRecovery ? 'tests/fixtures/chat-codex.mjs' : 'tests/fixtures/chat-acp.mjs';
   await writeFile(shim, `@echo off\r\nnode.exe "${resolve(fixture)}" %*\r\n`);
   await writeFile(settings, JSON.stringify({folders:[project],current:project,agent_chat:tracker || codexRecovery || acpRecovery,programs:[null,codexRecovery ? shim : process.env.ComSpec,null,shim]}));
-  const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer,PHOENIX_CHAT_BURST:burstCancel?'1':'0'},stdio:'ignore'});
+  const isolatedExe = join(root, 'phoenix.exe');
+  await copyFile(executable, isolatedExe);
+  const app = spawn(isolatedExe, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer,PHOENIX_CHAT_BURST:burstCancel?'1':'0'},stdio:'ignore'});
   const exited = new Promise(resolve => app.once('exit',resolve));
   let win;
   try {
@@ -177,7 +179,13 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     if (codexRecovery) {
       const starts = async () => (await frames()).filter(f=>f.method==='turn/start');
       await click('Abrir Codex'); await get('Modelo: Visão local');
-      await click('Mensagem ao agente'); await win.type('Revisar imagem ');
+      await click('Mensagem ao agente'); await win.type('Revisar imagem /ch'); await click('/check');
+      await clipboardFixture([], async command => {
+        const composer = await get('Mensagem ao agente');
+        await composer.click(); await composer.press('end');
+        await command('page','text'); await composer.press('ctrl+v');
+        await until(async () => (await win.ax()).includes('Papel: button'), 'plain page context in draft');
+      });
       await pasteFixture(win,'amber',()=>get('Remover imagem #1'));
       await click('Enviar');
       await get('Cancelar envio');
@@ -190,8 +198,9 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
       await click('Enviar'); await get('Cancelar envio');
       const attempts = await until(async()=>{const rows=await starts(); return rows.length===2 && rows;},'second turn requested');
       const input = attempts[0].params.input;
-      assert.deepEqual(input.map(p=>p.type),['text','image']);
-      assert.equal(input[0].text,'Revisar imagem ');
+      assert.deepEqual(input.map(p=>p.type),['text','image','skill']);
+      assert.equal(input[0].text.replaceAll('\r\n','\n'),'Revisar imagem $check Elemento: button $page\nPapel: button');
+      assert.deepEqual(input[2],{type:'skill',name:'check',path:'local/check/SKILL.md'});
       assert.equal(Buffer.from(input[1].url.split(',')[1],'base64').readUInt32BE(16),96);
       assert.deepEqual(attempts[1].params.input,input,'retry must preserve original bytes and interleaved text');
       await win.press('ctrl+t'); await get('Sessão 2: PowerShell');
@@ -451,6 +460,7 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
   } finally {
     if(app.exitCode===null) app.kill();
     await exited;
-    await rm(root,{recursive:true,force:true,maxRetries:5,retryDelay:150});
+    // Node retries locked fixture files while ConPTY and the copied executable are released.
+    execFileSync('node.exe', ['-e', "require('fs').rmSync(process.argv[1],{recursive:true,force:true,maxRetries:12,retryDelay:150})", root], {windowsHide:true});
   }
 }

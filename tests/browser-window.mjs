@@ -7,13 +7,14 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { gitEnvironment } from './git-environment.mjs';
 import { pressButton } from './window-controls.mjs';
 import { waitFor } from './browser-navigation.mjs';
+import { verifyViewportResize } from './browser-devices.mjs';
 
 function runtimeCount(pid) {
   const command = `@(Get-CimInstance Win32_Process -Filter "ParentProcessId=${pid} AND Name='msedgewebview2.exe'").Count`;
   return Number(execFileSync('powershell.exe',['-NoProfile','-Command',command],{encoding:'utf8',windowsHide:true}).trim());
 }
 
-export async function verifyBrowserPanel(computer, executable, { missingRuntime = false, installed = false, scenario } = {}) {
+export async function verifyBrowserPanel(computer, executable, { missingRuntime = false, installed = false, scenario, earlyScenario } = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix browser '));
   const config = join(profile, 'Phoenix IDE');
   let app;
@@ -42,6 +43,7 @@ export async function verifyBrowserPanel(computer, executable, { missingRuntime 
     await pressButton(win, 'Abrir Oh My Pi');
     if (!scenario) assert.equal(runtimeCount(app.pid),0,'No browser runtime on chat startup');
     await pressButton(win, 'Navegador do projeto');
+    if (earlyScenario) { await earlyScenario(win, profile); return; }
     if (missingRuntime) {
       const deadline = Date.now() + 8000;
       while (!(await win.ax()).includes('WebView2:') && Date.now() < deadline) await delay(100);
@@ -58,23 +60,25 @@ export async function verifyBrowserPanel(computer, executable, { missingRuntime 
     assert.ok(await welcome(), 'WebView2 must display its start page');
     assert.ok(!(await win.ax()).includes('Mensagem ao agente'), 'Browser occupies its own tab');
     if (scenario) { await scenario(win, profile); return; }
-    const resize = async command => {
-      // UIA refuses caption actions on some background windows; target the fixture HWND only.
-      const script = `Add-Type 'using System;using System.Runtime.InteropServices;public class FixtureWindow{[DllImport("user32")] public static extern bool ShowWindowAsync(IntPtr w,int c);}'; [void][FixtureWindow]::ShowWindowAsync([IntPtr]${Number(record.id)},${command})`;
+    const resize = async maximized => {
+      // UIA refuses caption actions on some background windows; resize only the fixture HWND.
+      const script = `Add-Type 'using System;using System.Runtime.InteropServices;public class FixtureWindow {
+        [DllImport("user32")] public static extern bool ShowWindow(IntPtr w,int c);
+        [DllImport("user32")] public static extern bool SetWindowPos(IntPtr w,IntPtr after,int x,int y,int width,int height,uint flags);
+      }'; $handle = [IntPtr]${Number(record.id)}; [void][FixtureWindow]::ShowWindow($handle,${maximized ? 3 : 9});
+      ${maximized ? '' : `Add-Type -AssemblyName System.Windows.Forms
+        $area = [System.Windows.Forms.Screen]::FromHandle($handle).WorkingArea
+        $width = [Math]::Min(900,[int]($area.Width * 0.75)); $height = [Math]::Min(640,[int]($area.Height * 0.75))
+        if (-not [FixtureWindow]::SetWindowPos($handle,[IntPtr]::Zero,0,0,$width,$height,0x16)) {throw "Could not size the fixture"}`}`;
       execFileSync('powershell.exe',['-NoProfile','-Command',script],{windowsHide:true});
-      const caption = command === 3 ? 'Restaurar' : 'Maximizar';
-      const deadline = Date.now() + 3000;
-      while (!(await win.find({role:'button',title:caption})).length && Date.now() < deadline) await delay(100);
-      const [page] = await win.find({role:'button',title:'Sobre o preview'});
-      assert.ok(page, 'Interactive page must remain available after resizing');
-      const [address] = await win.find({role:'textfield',title:'Endereço do navegador'});
-      return (await address.bounds()).width;
+      await waitFor(win, maximized ? 'Restaurar' : 'Maximizar');
+      return computer.window(record.id);
     };
-    const maximizedX = await resize(3);
-    const restoredX = await resize(9);
-    assert.notEqual(maximizedX, restoredX, 'The page must follow the resized layout');
     assert.ok(runtimeCount(app.pid)>0,'The fixture owns a running WebView2');
-    await pressButton(win,'Navegador do projeto');
+    await pressButton(win,'Nova aba');
+    const [browserItem] = await win.find({role:'menuitem',title:'Navegador'});
+    assert.ok(browserItem,'Nova aba must offer the browser');
+    await browserItem.click();
     await waitFor(win,'Fechar aba 3');
     await waitFor(win,'Sobre o preview');
     assert.equal((await win.find({role:'button',title:'Navegador: Preview do projeto'})).length,2);
@@ -103,6 +107,7 @@ export async function verifyBrowserPanel(computer, executable, { missingRuntime 
     const reopened = Date.now() + 12000;
     while (!await welcome() && Date.now() < reopened) await delay(100);
     assert.ok(await welcome(), 'Closed browser must reopen');
+    await verifyViewportResize(win, resize);
     await pressButton(win,'Fechar aba 4');
   } finally {
     if (app && app.exitCode === null && app.signalCode === null) {

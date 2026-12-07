@@ -56,23 +56,16 @@ impl Driver {
         io.emit(Event::Commands(commands));
     }
 
-    pub(super) fn turn_input(&self, prompt: Prompt) -> Value {
+    pub(super) fn turn_input(&self, mut prompt: Prompt) -> Value {
+        let selected = std::mem::take(&mut prompt.selected_skills);
         let mut content = prompt.into_content(Agent::Codex);
-        if !self.skills.is_empty() && let Some(blocks) = content.as_array_mut() {
-            let mut selected = Vec::new();
-            for word in blocks.iter().filter_map(|part| part["text"].as_str())
-                .filter(|text| text.contains('$')).flat_map(str::split_whitespace)
-            {
-                if let Some(name) = word.strip_prefix('$')
-                    && let Ok(i) = self.skills.binary_search_by(|(known, _)| known.as_str().cmp(name))
-                    && !selected.contains(&i)
-                {
-                    selected.push(i);
+        if !selected.is_empty() && let Some(blocks) = content.as_array_mut() {
+            for name in selected {
+                // Recheck availability at submission; a selection may predate a refresh.
+                if let Ok(i) = self.skills.binary_search_by(|(known, _)| known.cmp(&name)) {
+                    let path = &self.skills[i].1;
+                    blocks.push(json!({"type":"skill","name":name,"path":path}));
                 }
-            }
-            for i in selected {
-                let (name, path) = &self.skills[i];
-                blocks.push(json!({"type":"skill","name":name,"path":path}));
             }
         }
         content

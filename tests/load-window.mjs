@@ -1,13 +1,14 @@
 import assert from 'node:assert/strict';
 import { spawn, execFileSync } from 'node:child_process';
 import { once } from 'node:events';
-import { access, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { access, copyFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { openPowerShellTab, pressButton } from './window-controls.mjs';
 import { gitEnvironment } from './git-environment.mjs';
+import { clipboardFixture } from './chat-window.mjs';
 
 const timingScript = fileURLToPath(new URL('./window-timing.ps1', import.meta.url));
 
@@ -29,7 +30,7 @@ function waitFile(path) {
 }
 
 async function withWindowFixture(computer, executable, prepare, run) {
-  executable = resolve(executable);
+  const source = resolve(executable);
   const profile = await mkdtemp(join(tmpdir(), 'PhoenixBench-'));
   const directory = join(profile, 'repo'), settings = join(profile, 'Phoenix IDE');
   const receipt = join(profile, 'key-receipt.txt');
@@ -37,6 +38,10 @@ async function withWindowFixture(computer, executable, prepare, run) {
   let app, primary, phase = 'preparing isolated profile';
   const step = async (name, action) => { phase = name; return action(); };
   try {
+    // Checkout binaries use a build-specific profile. Launch this disposable copy with
+    // the same installed layout as the projects.json prepared below.
+    executable = join(profile, 'phoenix.exe');
+    await copyFile(source, executable);
     await Promise.all([mkdir(directory), mkdir(settings)]);
     const overrides = await prepare(profile, directory, env);
     await writeFile(join(settings, 'projects.json'), JSON.stringify({folders:[directory], current:directory, ...overrides}));
@@ -91,6 +96,41 @@ export function verifyPhysicalKeys(computer, executable) {
     await step('launching single keyboard fixture with Ctrl+1', () => win.press('ctrl+1'));
     await step('waiting for console ReadKey', () => waitFile(`${receipt}.ready`));
     return step('checking physical G/R receipt', () => timing('Keyboard', 1));
+  });
+}
+
+// Both targets are copies of the local byte recorder. No pasted text reaches a shell.
+export function verifyTerminalPaste(computer, executable) {
+  return withWindowFixture(computer, executable, async profile => {
+    const plain = join(profile, 'plain.exe'), framed = join(profile, 'framed.exe');
+    const compiler = join(process.env.SystemRoot, 'Microsoft.NET', 'Framework64', 'v4.0.30319', 'csc.exe');
+    execFileSync(compiler, ['/nologo', '/target:exe', `/out:${plain}`, fileURLToPath(new URL('./fixtures/terminal-paste.cs', import.meta.url))], {windowsHide:true});
+    await copyFile(plain, framed);
+    return {programs:[plain, framed, plain, plain, plain], agent_chat:false};
+  }, async ({win, receipt}) => {
+    const plain = `${receipt}.plain`, framed = `${receipt}.framed`;
+    const payload = 'linha um\rlinha dois\r', title = 'Revisar colagem no terminal';
+    const expectBytes = async (file, expected) => {
+      await until(async () => (await readFile(file)).length >= expected.length, 'The recorder did not receive the expected input');
+      assert.ok((await readFile(file)).equals(Buffer.from(expected)), 'Unexpected PTY bytes');
+    };
+    await openPowerShellTab(win); await waitFile(`${plain}.ready`);
+    await clipboardFixture([], async command => {
+      await command('multiline','text'); await win.press('ctrl+v');
+      await until(async () => (await win.ax()).includes(title), 'Unprotected paste should open a review');
+      const tree = await win.ax();
+      assert.ok(tree.includes('linha um↵') && tree.includes('linha dois↵'), 'Show the full payload, including its final Enter');
+      assert.equal((await readFile(plain)).length, 0);
+      await pressButton(win,'Cancelar');
+      await win.press('z'); await expectBytes(plain, 'z'); // FIFO fence: cancellation sent nothing.
+      await win.press('shift+insert'); await pressButton(win,'Colar no terminal');
+      await expectBytes(plain, 'z' + payload);
+      await win.press('ctrl+2'); await waitFile(`${framed}.ready`);
+      await win.press('ctrl+v'); await expectBytes(framed, '\x1b[200~' + payload + '\x1b[201~');
+      assert.ok(!(await win.ax()).includes(title), 'Protected pastes are direct');
+      await expectBytes(plain, 'z' + payload);
+    });
+    return {cancelledWithoutWriting:true,confirmedOnce:true,protectedFrame:true};
   });
 }
 

@@ -295,18 +295,14 @@ impl Phoenix {
             cx.stop_propagation();
             return;
         }
-        let bytes = match text {
-            Some(text) => {
-                let bracketed = s.grid.lock().unwrap().mode().contains(TermMode::BRACKETED_PASTE);
-                paste::terminal_bytes(&text, bracketed)
-            }
+        match text {
+            Some(text) => paste::TerminalText::Clipboard(text).deliver(self, s, window, cx),
             // Unhandled clipboard formats leave the shortcut to the foreground program.
             None => match keys::encode(k, event.prefer_character_input) {
-                Some(bytes) => bytes,
+                Some(bytes) => s.send(bytes),
                 None => return,
             },
-        };
-        s.send(bytes);
+        }
         cx.stop_propagation();
     }
 }
@@ -407,6 +403,9 @@ fn main() {
                     window.focus(&workspace_focus, cx);
                     cx.on_focus(&focus, window, |v: &mut Phoenix, w, _| v.sync_terminal_focus(w)).detach();
                     cx.on_blur(&focus, window, |v: &mut Phoenix, w, _| v.sync_terminal_focus(w)).detach();
+                    cx.observe_window_bounds(window, |v: &mut Phoenix, _, _| {
+                        if let Some(browser) = &v.browser { browser.parent_moved(); }
+                    }).detach();
                     let weak: WeakEntity<Phoenix> = cx.weak_entity();
                     window.on_window_should_close(cx, move |w, cx| {
                         weak.upgrade()

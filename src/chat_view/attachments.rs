@@ -79,9 +79,16 @@ impl Attachments {
         spans: &[InlineTokenSpan],
     ) -> Result<Prompt, &'static str> {
         let mut parts = Vec::with_capacity(self.visible.len() * 2 + 1);
+        let mut selected_skills = Vec::new();
         let mut start = 0;
         let mut remaining = MAX_PROMPT_IMAGE_BYTES;
         for span in spans {
+            if let Some(skill) = span.token().id().strip_prefix('$') {
+                if !selected_skills.iter().any(|name| name == skill) {
+                    selected_skills.push(skill.to_owned());
+                }
+                continue;
+            }
             let Some(id) = attachment_id(span) else { continue };
             let range = span.range();
             if start < range.start {
@@ -97,7 +104,7 @@ impl Attachments {
         if start < text.len() {
             parts.push(PromptPart::Text(text[start..].to_owned()));
         }
-        Ok(Prompt(parts))
+        Ok(Prompt { parts, selected_skills })
     }
 
     fn previews(&self) -> impl Iterator<Item = (usize, &Arc<Image>)> {
@@ -324,7 +331,7 @@ mod tests {
             .unwrap();
 
         draft.sync(content.tokens());
-        let Prompt(parts) = draft.prompt(text, content.tokens()).unwrap();
+        let parts = draft.prompt(text, content.tokens()).unwrap().parts;
         assert!(matches!(parts.as_slice(),
             [PromptPart::Text(before), PromptPart::Image { bytes: b, .. }, PromptPart::Text(between),
              PromptPart::Image { bytes: a, .. }, PromptPart::Text(after)]
@@ -332,6 +339,20 @@ mod tests {
                     && Arc::ptr_eq(a, &first) && after == "!"
         ));
         assert!(draft.take_previews().iter().map(|(id, _)| *id).eq([2, 1]));
+    }
+
+    #[test]
+    fn only_live_skill_tokens_select_codex_skills_alongside_pasted_page_text() {
+        let text = "Elemento: button $page\nUse $check e $check";
+        let selected = InlineToken::new("$check", "$check");
+        let mut draft = InputContent::new(text);
+        for (i, word) in text.match_indices("$check") {
+            draft = draft.with_token(i..i + word.len(), selected.clone()).unwrap();
+        }
+        let prompt = Attachments::default().prompt(text, draft.tokens()).unwrap();
+        assert_eq!(prompt.selected_skills, ["check"]);
+        assert!(matches!(prompt.parts.as_slice(), [PromptPart::Text(full)] if full == text));
+        assert!(Attachments::default().prompt(text, &[]).unwrap().selected_skills.is_empty());
     }
 
     #[test]
@@ -357,7 +378,7 @@ mod tests {
             .unwrap();
         draft.sync(remaining.tokens());
         assert_eq!(draft.problem(Some(true)), None);
-        let Prompt(parts) = draft.prompt(remaining.text(), remaining.tokens()).unwrap();
+        let parts = draft.prompt(remaining.text(), remaining.tokens()).unwrap().parts;
         assert!(
             matches!(parts.as_slice(), [PromptPart::Image { bytes, .. }] if Arc::ptr_eq(bytes, &image))
         );

@@ -1,3 +1,4 @@
+mod host;
 mod devices;
 mod navigation;
 mod picker;
@@ -22,6 +23,13 @@ use windows::{
     core::{Error, HSTRING, PCWSTR},
 };
 
+enum BrowserCommand {
+    Open(url::Url),
+    Back,
+    Forward,
+    Reload,
+}
+
 pub(crate) struct Browser {
     controller: OnceCell<ICoreWebView2Controller>,
     closed: Cell<bool>,
@@ -30,6 +38,11 @@ pub(crate) struct Browser {
     preview: devices::Preview,
     visible: Cell<bool>,
     address: Entity<InputState>,
+    // The field can contain an unsubmitted draft while the document changes URL.
+    address_baseline: RefCell<SharedString>,
+    current_url: RefCell<Option<SharedString>>,
+    pending: RefCell<Option<BrowserCommand>>,
+    input_error: Cell<Option<&'static str>>,
     error: RefCell<Option<&'static str>>,
     copy_toast: RefCell<Option<Task<()>>>,
     _enter: Subscription,
@@ -75,6 +88,10 @@ impl Browser {
             preview: devices::Preview::default(),
             visible: Cell::new(false),
             address,
+            address_baseline: RefCell::default(),
+            current_url: RefCell::default(),
+            pending: RefCell::default(),
+            input_error: Cell::default(),
             error: RefCell::default(),
             copy_toast: RefCell::default(),
             _enter: enter,
@@ -89,24 +106,26 @@ impl Browser {
                 let Some(browser) = session.upgrade().filter(|b| !b.closed.get()) else {
                     break;
                 };
-                let _ = owner.update_in(cx, |_, w, cx| {
+                let _ = owner.update_in(cx, |v, w, cx| {
+                    let show = v.active == tab || (matches!(&change, navigation::Change::Title(_))
+                        && v.tabs.iter().any(|t| t.id == tab));
                     match change {
+                        navigation::Change::Host(event) => {
+                            browser.handle_host(event, tab, v, w, cx);
+                            return;
+                        }
                         navigation::Change::Navigating => {
                             browser.selection.take();
                         }
                         navigation::Change::Address(url) => {
                             browser.error.replace(None);
-                            browser.address.update(cx, |s, cx| {
-                                s.set_value(
-                                    if url == "about:blank" {
-                                        String::new()
-                                    } else {
-                                        url
-                                    },
-                                    w,
-                                    cx,
-                                )
-                            });
+                            let url = navigation::allowed(&url).then(|| SharedString::from(url));
+                            let value = url.clone().unwrap_or_default();
+                            *browser.current_url.borrow_mut() = url;
+                            if browser.address.read(cx).value() == *browser.address_baseline.borrow() {
+                                browser.address.update(cx, |s, cx| s.set_value(value.clone(), w, cx));
+                                browser.address_baseline.replace(value);
+                            }
                         }
                         navigation::Change::Title(title) => {
                             let title = title.trim();
@@ -130,7 +149,7 @@ impl Browser {
                                 .replace(Some("Navegação bloqueada: use HTTP ou HTTPS."));
                         }
                     }
-                    cx.notify();
+                    if show { cx.notify(); }
                 });
             }
         })
@@ -198,8 +217,15 @@ impl Browser {
             (|| {
                 controller.SetIsVisible(false)?;
                 let web = controller.CoreWebView2()?;
+                Self::install_host(&controller, &web, events.clone())?;
                 navigation::secure(&web, events, self.document.clone())?;
-                web.NavigateToString(&HSTRING::from(include_str!("browser/start.html")))
+                if !self.preview.profile_pending()
+                    && let Some(BrowserCommand::Open(url)) = self.pending.take()
+                {
+                    web.Navigate(&HSTRING::from(url.as_str()))
+                } else {
+                    web.NavigateToString(&HSTRING::from(include_str!("browser/start.html")))
+                }
             })()
         };
         if let Err(error) = configured {
@@ -253,15 +279,41 @@ impl Browser {
         unsafe { self.controller.get()?.CoreWebView2().ok() }
     }
 
+    pub(crate) fn last_url(&self) -> Option<String> { self.current_url.borrow().as_ref().map(ToString::to_string) }
+
+    pub(crate) fn restore_url(&self, url: String) {
+        if let Ok(target) = url::Url::parse(&url) {
+            self.current_url.replace(Some(url.into()));
+            self.pending.replace(Some(BrowserCommand::Open(target)));
+        }
+    }
+
+    fn flush_navigation(&self) {
+        if self.preview.profile_pending() { return; }
+        let Some(web) = self.web() else { return };
+        let Some(command) = self.pending.take() else { return };
+        let result = unsafe {
+            match command {
+                BrowserCommand::Open(url) => web.Navigate(&HSTRING::from(url.as_str())),
+                BrowserCommand::Back => web.GoBack(),
+                BrowserCommand::Forward => web.GoForward(),
+                BrowserCommand::Reload => web.Reload(),
+            }
+        };
+        if result.is_err() { self.error.replace(Some("Não foi possível navegar.")); }
+    }
+
     fn navigate(&self, cx: &mut Context<crate::Phoenix>) {
         let raw = self.address.read(cx).value();
-        self.error.replace(match navigation::typed_url(&raw) {
-            None => Some("Endereço inválido. Use HTTP ou HTTPS."),
-            Some(url) if self.web().is_none_or(|web| unsafe {
-                web.Navigate(&HSTRING::from(url.as_str())).is_err()
-            }) => Some("Não foi possível navegar."),
-            Some(_) => None,
-        });
+        if let Some(url) = navigation::typed_url(&raw) {
+            self.address_baseline.replace(raw);
+            self.input_error.set(None);
+            self.error.take();
+            self.pending.replace(Some(BrowserCommand::Open(url)));
+            self.flush_navigation();
+        } else {
+            self.input_error.set(Some("Endereço inválido. Use HTTP ou HTTPS."));
+        }
         cx.notify();
     }
 
@@ -273,21 +325,17 @@ impl Browser {
             ("reload", "Recarregar", "↻"),
         ] {
             bar = bar.child(crate::chrome::tool_frame(id, label).child(glyph).on_click(
-                cx.listener(move |v, _, _, _| {
-                    if let Some(web) = v.browser.as_ref().and_then(|b| b.web()) {
-                        unsafe {
-                            match id {
-                                "back" => {
-                                    let _ = web.GoBack();
-                                }
-                                "forward" => {
-                                    let _ = web.GoForward();
-                                }
-                                _ => {
-                                    let _ = web.Reload();
-                                }
-                            }
-                        }
+                cx.listener(move |v, _, _, cx| {
+                    if let Some(browser) = &v.browser {
+                        if !browser.ready() { return; }
+                        browser.pending.replace(Some(match id {
+                            "back" => BrowserCommand::Back,
+                            "forward" => BrowserCommand::Forward,
+                            _ => BrowserCommand::Reload,
+                        }));
+                        browser.input_error.set(None);
+                        browser.flush_navigation();
+                        cx.notify();
                     }
                 }),
             ));
@@ -338,9 +386,10 @@ impl Browser {
             .flex()
             .flex_col()
             .child(bar)
-            .children(self.error.borrow().or(self.preview.error()).map(|s| {
+            .children([self.input_error.get(), *self.error.borrow(), self.preview.error()]
+                .into_iter().enumerate().filter_map(|(i, error)| error.map(|s| (i, s))).map(|(i, s)| {
                 div()
-                    .id("browser-alert")
+                    .id(("browser-alert", i))
                     .role(Role::Status)
                     .aria_label(s)
                     .child(s)
@@ -374,6 +423,7 @@ impl Browser {
                 if visible {
                     browser.sync_device(layout, w, cx);
                 }
+                let visible = visible && !browser.preview.profile_pending();
                 unsafe {
                     if visible
                         && browser.geometry.get() != Some(rect)
@@ -384,6 +434,7 @@ impl Browser {
                     if browser.visible.get() != visible && controller.SetIsVisible(visible).is_ok()
                     {
                         browser.visible.set(visible);
+                        if visible { browser.parent_moved(); }
                     }
                 }
             },

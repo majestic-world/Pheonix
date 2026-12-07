@@ -6,6 +6,10 @@ O **Navegador do projeto** abre uma aba para páginas HTTP(S), inclusive `localh
 
 A visualização padrão é **Desktop**, com o tamanho disponível na aba. Escolha iPhone, iPad ou MacBook para testar o layout com outra resolução e outro *user agent*. A emulação usa o mesmo motor Edge, não o Safari. O Phoenix cria o [WebView2 Evergreen do Windows](https://developer.microsoft.com/microsoft-edge/webview2/#download) sob demanda, sem distribuir Chromium; fechar a aba libera seu controlador. Sem esse runtime, as outras abas continuam disponíveis.
 
+Nos perfis iPhone e iPad, o mouse simula toque e a página detecta cinco pontos de contato. No MacBook, o mouse continua como mouse: o WebView2 não simula a ausência de uma tela sensível ao toque. Se o Windows informar pontos de contato físicos, a página continuará detectando esses pontos também no perfil MacBook. Voltar a **Desktop** restaura os valores nativos.
+
+Ao trocar de dispositivo, o layout CSS acompanha a nova orientação sem recarregar a página: iPhone e iPad ficam em retrato, e MacBook, em paisagem. No documento já aberto, porém, o WebView2 para Windows pode manter o valor anterior de `screen.orientation.type`. Para consultar essa propriedade no novo perfil, recarregue a página ou navegue para outro documento.
+
 ## Skills para agentes
 
 O Phoenix distribui cinco skills em `skills/`: `phoenix-start-repository`, `phoenix-create-plan`, `phoenix-implement-plan`, `phoenix-code-review` e `phoenix-clean-repository`. Elas são instaladas no agente, independentemente do aplicativo Windows.

@@ -1,4 +1,4 @@
-use crate::Phoenix;
+use crate::{Phoenix, paste::TerminalText};
 use gpui::{Bounds, Context, EntityInputHandler, Pixels, Point, UTF16Selection, Window};
 use std::ops::Range;
 
@@ -49,13 +49,13 @@ impl EntityInputHandler for Phoenix {
         &mut self,
         _: Option<Range<usize>>,
         text: &str,
-        _: &mut Window,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         let had_composition = !self.composing.is_empty();
         self.composing.clear();
-        if let Some(session) = self.session() {
-            session.send(text.as_bytes().to_vec());
+        if self.focus.is_focused(window) && let Some(session) = self.session() {
+            TerminalText::InputMethod(text).deliver(self, session, window, cx);
         }
         if had_composition {
             cx.notify();

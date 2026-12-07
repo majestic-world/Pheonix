@@ -9,10 +9,18 @@ import { pressButton } from './window-controls.mjs';
 async function serve(name, port = 0) {
   const server = createServer((req,res) => {
     if (req.url === '/redirect') { res.writeHead(302, {location:'/checkout'}); res.end(); return; }
+    if (req.url === '/large-path') { res.writeHead(302, {location:'/long'+'x'.repeat(8500)+'#target'}); res.end(); return; }
     res.setHeader('Content-Type','text/html; charset=utf-8');
     res.setHeader('Cache-Control','no-store');
     const long=req.url.startsWith('/long'), title=name+(long?'/long':req.url.split('?')[0]);
-    res.end(`<title>${title}</title><h1>${title}</h1><button>Outro</button><form id="target" action="/submitted" style="margin-top:${long?'150vh':0}"><label>Senha<input type=password value=private-form-value></label><button>Salvar</button></form><aside>Texto fora da seleção</aside><script>setInterval(()=>window.chrome?.webview?.postMessage({type:'selection',text:'unexpected-page-message'}),300)</script>`);
+    let target = '<button>Salvar</button>';
+    if (long) {
+      target = '<span id="verb" aria-hidden="true">Salvar</span><span style="display:none"><span id="object">alterações</span></span><span id="when" style="visibility:hidden">agora</span><span id="extra"><span contenteditable="true" aria-hidden="true">private-edit</span></span><input type="submit" value="private-submit" aria-label="wrong-fallback" aria-labelledby="verb object when extra">';
+    } else if (name === 'Checkout') {
+      const decoration = '<span aria-hidden="true" style="position:absolute;clip-path:inset(100%)"><img alt="private-icon"></span><span style="display:none"><img alt="private-display"></span><img style="position:absolute;visibility:hidden" alt="private-visibility">';
+      target = '<i hidden></i>'.repeat(2000) + `<button style="min-width:6em;min-height:2em">${decoration}<img alt="Salvar" style="position:absolute;width:1px;height:1px;clip-path:inset(100%);pointer-events:none"></button><i hidden></i>`;
+    }
+    res.end(`<title>${title}</title><h1>${title}</h1><button>Outro</button><form id="target" action="/submitted" style="margin-top:${long?'150vh':0}"><label>Senha<input type=password value=private-form-value></label>${target}</form><aside>Texto fora da seleção</aside><script>setInterval(()=>window.chrome?.webview?.postMessage({type:'selection',text:'unexpected-page-message'}),300)</script>`);
   });
   await new Promise((ok,fail) => { server.once('error',fail); server.listen(port,'127.0.0.1',ok); });
   return {port:server.address().port,close:()=>new Promise(ok=>{server.close(ok);server.closeAllConnections?.();})};
@@ -68,11 +76,21 @@ async function verifyCopyAndPaste(win,profile,long) {
   try {
     // No chat exists in Beta. Copy there, then choose the original project's chat manually.
     await pressButton(win,'Abrir: Beta');await pressButton(win,'Navegador do projeto');await waitFor(win,'Sobre o preview');
-    await go(win,base+(long?'/long'+'x'.repeat(8500)+'#target':'/checkout?token=private-query#secret'));
+    await go(win,base+(long?'/large-path':'/checkout?token=private-query#secret'));
     await waitFor(win,long?'Checkout/long':'Checkout/checkout');
     await pressButton(win,'Selecionar elemento');await waitFor(win,'Cancelar seleção');
     await clipboardFixture(['-Marker',base,'-SourcePid',String(win.pid)],async command=>{
-      await clickWeb(win,'Salvar');await waitFor(win,'Elemento copiado');
+      const target = long ? 'Salvar alterações agora' : 'Salvar';
+      if (!long) {
+        await command('lock','locked');
+        try {
+          await clickWeb(win,target);
+          const tree=await waitFor(win,'Não foi possível copiar');
+          assert.ok(!tree.includes('Elemento copiado'),'A locked clipboard must not produce a copy confirmation');
+        } finally { await command('unlock','unlocked'); }
+        await pressButton(win,'Selecionar elemento');await waitFor(win,'Cancelar seleção');
+      }
+      await clickWeb(win,target);await waitFor(win,'Elemento copiado');
       await command('copied','confirmed');
       const [toast]=await win.find({title:'Elemento copiado'}),[footer]=await win.find({title:'Status do projeto'});
       const t=await toast.bounds(),f=await footer.bounds();
@@ -88,10 +106,20 @@ async function verifyCopyAndPaste(win,profile,long) {
       await pressButton(win,'Enviar');
       const end=Date.now()+5000;let turns=await prompts();while(!turns.length && Date.now()<end){await delay(50);turns=await prompts();}
       assert.equal(turns.length,1);const [{text}]=turns[0].params.prompt;
-      assert.ok(text.includes(base));assert.doesNotMatch(text,/private-query|private-form-value|#secret|Texto fora da seleção|unexpected-page-message/);
-      assert.ok(Buffer.byteLength(text.replaceAll('\r\n','\n'))<=8192);
-      if(long)assert.ok(text.endsWith('[conteúdo truncado]'));
-      else{assert.ok(text.includes('<button>Salvar</button>'));assert.match(text,/Papel: button/);assert.match(text,/Seletor: .*button:nth-child\(2\)/);assert.match(text,/Estilos: /);}
+      assert.ok(text.includes(base));assert.doesNotMatch(text,/private-query|private-form-value|private-submit|private-edit|private-icon|private-display|private-visibility|wrong-fallback|#secret|Texto fora da seleção|unexpected-page-message/);
+      assert.ok(Buffer.byteLength(text)<=8192);
+      assert.match(text,/Papel: button/);assert.match(text,/Estilos: \{[^\r\n]*"display":/);
+      if(long){
+        assert.ok(text.includes(`Página: ${base}/long${'x'.repeat(128)}`),'Copy must describe the long redirect destination');
+        assert.ok(text.endsWith('[conteúdo truncado]'));
+        assert.match(text,/Elemento: input Salvar alterações agora\r?\n/);
+        assert.match(text,/Seletor: [^\r\n]*input:last-child\r?\n/);
+        assert.match(text,/HTML: <input>\r?\n/);
+      }else{
+        assert.match(text,/Elemento: button Salvar\r?\n/);
+        assert.ok(text.includes('<button>Salvar</button>'));
+        assert.match(text,/Seletor: [^\r\n]*button:nth-last-child\(2\)\r?\n/);
+      }
     });
   } finally {await server.close();}
 }

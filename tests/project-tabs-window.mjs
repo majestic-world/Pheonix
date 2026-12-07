@@ -1,11 +1,13 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
 import { link, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openPowerShellTab, pressButton } from './window-controls.mjs';
 import { gitEnvironment } from './git-environment.mjs';
+import { go, waitFor } from './browser-navigation.mjs';
 
 async function until(check, description) {
   const end = Date.now() + 12000;
@@ -48,6 +50,17 @@ export async function verifyProjectTabs(computer, executable) {
   }
 }
 
+async function centerOf(win, node) {
+  const shot = await win.screenshot({ silent: true });
+  assert.ok(!shot.covered, 'Uncover the isolated Phoenix window before this scenario');
+  const r = await node.bounds(), w = win.bounds;
+  assert.ok(r.width > 0 && r.height > 0, 'Control must be laid out');
+  return [
+    Math.round((r.x + r.width / 2 - w.x) * shot.width / w.width),
+    Math.round((r.y + r.height / 2 - w.y) * shot.height / w.height),
+  ];
+}
+
 async function fixtureControls(computer, pid) {
   let fixture;
   await until(async () => {
@@ -63,17 +76,7 @@ async function fixtureControls(computer, pid) {
     }, `Missing accessible control: ${title}`);
     return node;
   };
-  const center = async node => {
-    const shot = await win.screenshot({ silent: true });
-    assert.ok(!shot.covered, 'Uncover the isolated Phoenix window before this scenario');
-    const r = await node.bounds(), w = win.bounds;
-    assert.ok(r.width > 0 && r.height > 0, 'Control must be laid out');
-    return [
-      Math.round((r.x + r.width / 2 - w.x) * shot.width / w.width),
-      Math.round((r.y + r.height / 2 - w.y) * shot.height / w.height),
-    ];
-  };
-  return { win, get, center };
+  return { win, get, center: node => centerOf(win, node) };
 }
 
 async function closeFixture(app, profile) {
@@ -325,5 +328,117 @@ export async function verifySaveCopy(computer, executable) {
     return 'Missing parents export a copy without consuming the draft; missing files can be recreated without replacing a concurrent writer';
   } finally {
     await closeFixture(app, profile);
+  }
+}
+
+// Move the fixture's top-level window without changing the WebView's client-relative
+// bounds. A resize-only test cannot detect stale screen coordinates in the child HWND.
+function moveBrowserFixture(win, dx) {
+  const hwnd = Number(win.id);
+  assert.ok(Number.isSafeInteger(hwnd) && hwnd > 0);
+  const script = `Add-Type @'
+using System;
+using System.Runtime.InteropServices;
+public class BrowserMove {
+    [StructLayout(LayoutKind.Sequential)] public struct Rect { public int Left, Top, Right, Bottom; }
+    [DllImport("user32")] public static extern bool GetWindowRect(IntPtr h, out Rect r);
+    [DllImport("user32")] public static extern bool SetWindowPos(IntPtr h, IntPtr z, int x, int y, int w, int ht, uint flags);
+    [DllImport("user32")] public static extern bool IsZoomed(IntPtr h);
+    [DllImport("user32")] public static extern bool ShowWindow(IntPtr h, int command);
+}
+'@
+$h = [IntPtr]${hwnd}
+if ([BrowserMove]::IsZoomed($h)) { [void][BrowserMove]::ShowWindow($h, 9) }
+$r = New-Object BrowserMove+Rect
+if (![BrowserMove]::GetWindowRect($h, [ref]$r)) { throw 'Missing fixture window' }
+if (![BrowserMove]::SetWindowPos($h, [IntPtr]::Zero, $r.Left + (${dx}), $r.Top, 0, 0, 21)) { throw 'Fixture move failed' }`;
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', script], { windowsHide: true });
+}
+
+function terminateFixtureRuntime(win, profile) {
+  assert.ok(Number.isSafeInteger(win.pid) && win.pid > 0);
+  // Both parent PID and private profile must match. Refuse to terminate an ambiguous
+  // process or a renderer; this scenario needs the main browser process's exit.
+  const script = `$ErrorActionPreference='Stop'
+$p = @(Get-CimInstance Win32_Process -Filter "ParentProcessId=${win.pid} AND Name='msedgewebview2.exe'" | Where-Object {
+    $_.CommandLine -notmatch '(?:^|\\s)--type=' -and $_.CommandLine.IndexOf($env:PHOENIX_FIXTURE_DATA, [StringComparison]::OrdinalIgnoreCase) -ge 0
+})
+if ($p.Count -ne 1) { throw 'Could not identify a unique isolated browser process' }
+if ((Invoke-CimMethod -InputObject $p[0] -MethodName Terminate).ReturnValue -ne 0) { throw 'Could not terminate fixture browser process' }`;
+  execFileSync('powershell.exe', ['-NoProfile', '-Command', script], {
+    windowsHide: true, env: { ...process.env, PHOENIX_FIXTURE_DATA: join(profile, 'Phoenix IDE', 'WebView2') },
+  });
+}
+
+export async function verifyBrowserHost(win, profile) {
+  const server = createServer((req, res) => {
+    const name = req.url === '/alpha' ? 'alpha' : req.url === '/beta' ? 'beta' : null;
+    if (!name) { res.writeHead(404).end(); return; }
+    res.setHeader('Content-Type', 'text/html; charset=utf-8');
+    res.end(`<title>Host ${name}</title><style>button{position:fixed;inset:0;width:100%;height:100%}output{position:relative;pointer-events:none}</style>
+      <button>Native ${name}</button><output></output>
+      <script>let clicks=0,keys='';const button=document.querySelector('button'),out=document.querySelector('output');
+      function report(){out.textContent='Native ${name}: Clicks '+clicks+'; keys '+(keys||'none');out.setAttribute('aria-label',out.textContent)}
+      button.onclick=()=>{++clicks;report()};button.onkeydown=e=>{if(e.key==='g'){keys+=e.key;report()}};report()</script>`);
+  });
+  await new Promise((ok, fail) => { server.once('error', fail); server.listen(0, '127.0.0.1', ok); });
+  const base = `http://127.0.0.1:${server.address().port}`;
+  const field = async () => (await win.find({ role: 'textfield', title: 'Endereço do navegador' }))[0];
+  const native = async name => (await win.find({role:'button', title:`Native ${name}` }))[0];
+  const geometry = async () => ({ chrome: await (await field()).bounds(), web: await (await native('alpha')).bounds() });
+  const tracksMove = async (before, direction) => until(async () => {
+    const after = await geometry(), d = after.chrome.x - before.chrome.x;
+    return direction * d > 4 && Math.abs((after.web.x - before.web.x) - d) <= 2
+      && Math.abs(after.web.width - before.web.width) <= 2;
+  }, 'WebView accessibility bounds did not follow the top-level window move');
+  const title = name => `Navegador: Host ${name}`;
+  try {
+    await go(win, `${base}/alpha`); await waitFor(win, 'Native alpha: Clicks 0; keys none');
+    moveBrowserFixture(win, 0);
+    const before = await geometry();
+    moveBrowserFixture(win, 32); await tracksMove(before, 1);
+    const moved = await geometry();
+    await pressButton(win, 'Abrir: Beta');
+    moveBrowserFixture(win, -32);
+    await pressButton(win, 'Abrir: project'); await waitFor(win, 'Native alpha:');
+    await tracksMove(moved, -1);
+
+    // An outside click over the page dismisses the palette, not the HTML button.
+    const point = await centerOf(win, await native('alpha'));
+    await pressButton(win, 'Selecionar elemento'); await waitFor(win, 'Cancelar seleção');
+    const [palette] = await win.find({ title: 'Cor do projeto project' });
+    await palette.click(); await waitFor(win, 'HSLA');
+    const overlay = await win.ax();
+    assert.ok(!overlay.includes('Native alpha:') && !overlay.includes('Cancelar seleção'), 'Project palette must hide the page and disarm the picker');
+    await win.click(...point); await waitFor(win, 'Native alpha: Clicks 0; keys none');
+
+    for (const [index, chord] of ['ctrl+t', 'ctrl+shift+t'].entries()) {
+      await win.click(...await centerOf(win, await native('alpha')));
+      await win.press('g');
+      await waitFor(win, `Native alpha: Clicks ${index + 1}; keys ${'g'.repeat(index + 1)}`);
+      await win.press(chord); await waitFor(win, `Sessão ${3 + index}: PowerShell`);
+      await pressButton(win, title('alpha')); await waitFor(win, 'Native alpha:');
+    }
+    await win.click(...await centerOf(win, await native('alpha')));
+    await win.press('ctrl+,'); await until(async () => (await win.find({role:'group', title:'Preferências'})).length, 'Settings did not open from the page');
+    await pressButton(win, 'Preferências'); await waitFor(win, 'Native alpha:');
+    await win.click(...await centerOf(win, await native('alpha')));
+    await win.press('f1'); await waitFor(win, 'Nova configuração');
+    await win.press('ctrl+t'); await pressButton(win, 'Cancelar');
+    await waitFor(win, 'Native alpha:');
+    assert.ok(!(await win.ax()).includes('Sessão 5: PowerShell'), 'The run dialog must keep its shortcut guard');
+    await (await field()).click(); await win.press('ctrl+a'); await win.type(`${base}/unsubmitted`);
+    await pressButton(win, 'Abrir: Beta'); await pressButton(win, 'Navegador do projeto');
+    await waitFor(win, 'Sobre o preview'); await go(win, `${base}/beta`); await waitFor(win, 'Native beta:');
+    terminateFixtureRuntime(win, profile);
+    for (const name of ['beta', 'alpha']) {
+      if (name === 'alpha') await pressButton(win, 'Abrir: project');
+      await waitFor(win, 'O processo do navegador foi encerrado');
+      await pressButton(win, 'Tentar novamente');
+      await waitFor(win, `Native ${name}: Clicks 0; keys none`);
+      assert.equal(await (await field()).value(), `${base}/${name}`, 'Retry restores the committed URL of this tab, never a draft or another project');
+    }
+  } finally {
+    await new Promise(ok => { server.close(ok); server.closeAllConnections(); });
   }
 }

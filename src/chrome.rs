@@ -688,7 +688,8 @@ impl Phoenix {
             .bg(rgb(palette().panel))
             .overflow_hidden();
         let update_notice = self.render_update_notice(cx);
-        let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some() || update_notice.is_some();
+        let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some()
+            || update_notice.is_some() || (nav && self.browser.is_some() && self.project_palette_open(cx));
         if let Some(browser) = &self.browser {
             if self.settings || launchpad {
                 browser.hide();
@@ -711,8 +712,9 @@ impl Phoenix {
                         body.child(div().id("browser-loading").p_3().role(Role::Status).child("Iniciando navegador…"))
                     }
                 }
-                Err(message) => body.child(div().id("webview-error").p_3().flex().flex_col().items_start().gap_2()
-                    .child(div().id("browser-start-error").role(Role::Status).aria_label(message.clone()).child(message.clone()))
+                Err(failure) => body.child(div().id("webview-error").p_3().flex().flex_col().items_start().gap_2()
+                    .child(div().id("browser-start-error").role(Role::Status)
+                        .aria_label(failure.message.clone()).child(failure.message.clone()))
                     .child(tool_frame("retry-webview", "Tentar novamente").w_auto().px_2().child("Tentar novamente")
                         .on_click(cx.listener(|v, _, w, cx| v.retry_browser(w, cx))))
                     .child(tool_frame("get-webview", "Obter WebView2 da Microsoft").w_auto().px_2()

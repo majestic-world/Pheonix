@@ -755,6 +755,10 @@ impl Phoenix {
         self.prefs.project_colors.get(root).copied().unwrap_or_else(|| palette().accent)
     }
 
+    pub(crate) fn project_palette_open(&self, cx: &App) -> bool {
+        self.project_pickers.values().any(|picker| picker.read(cx).is_open())
+    }
+
     /// Keep one color picker per listed project, showing its current color. A theme change
     /// moves default colors, so pickers follow without recording a pick.
     pub(crate) fn sync_project_pickers(&mut self, w: &mut Window, cx: &mut Context<Self>) {
@@ -769,6 +773,16 @@ impl Phoenix {
                 continue;
             }
             let picker = cx.new(|cx| ColorPickerState::new(w, cx).default_value(rgb(color)));
+            // The picker notifies for both its trigger and its menu command. Hide the
+            // native page on open, before clicks in the popover can reach the child HWND.
+            let mut was_open = false;
+            cx.observe(&picker, move |v, picker, cx| {
+                let open = picker.read(cx).is_open();
+                if std::mem::replace(&mut was_open, open) != open && let Some(browser) = &v.browser {
+                    if open { browser.hide(); }
+                    cx.notify();
+                }
+            }).detach();
             let owner = root.clone();
             cx.subscribe_in(&picker, w, move |v, _, event: &ColorPickerEvent, _, cx| {
                 let ColorPickerEvent::Change(Some(color)) = event else { return };

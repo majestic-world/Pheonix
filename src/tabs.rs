@@ -44,11 +44,24 @@ pub(crate) enum Content {
 }
 
 /// The tab, not the currently rendered canvas or the project rail, owns the native session.
-pub(crate) struct BrowserTab(pub(crate) Result<Rc<Browser>, String>);
+pub(crate) struct BrowserTab(pub(crate) Result<Rc<Browser>, BrowserFailure>);
+
+pub(crate) struct BrowserFailure {
+    pub(crate) message: String,
+    url: Option<String>,
+}
 
 impl BrowserTab {
-    fn open(id: u64, w: &mut Window, cx: &mut Context<Phoenix>) -> Self {
-        Self(Browser::open(id, w, cx).map_err(|e| format!("Não foi possível iniciar o WebView2: {e}")))
+    fn open(id: u64, url: Option<String>, w: &mut Window, cx: &mut Context<Phoenix>) -> Self {
+        Self(match Browser::open(id, w, cx) {
+            Ok(browser) => {
+                if let Some(url) = url { browser.restore_url(url); }
+                Ok(browser)
+            }
+            Err(error) => Err(BrowserFailure {
+                message: format!("Não foi possível iniciar o WebView2: {error}"), url,
+            }),
+        })
     }
 }
 
@@ -224,7 +237,7 @@ impl Phoenix {
     pub(crate) fn open_browser(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.next += 1;
         let id = self.next;
-        let tab = BrowserTab::open(id, w, cx);
+        let tab = BrowserTab::open(id, None, w, cx);
         self.tabs.push(Tab { id, content: Content::Browser(tab) });
         self.activate_tab(id, w, cx);
     }
@@ -232,8 +245,8 @@ impl Phoenix {
     pub(crate) fn retry_browser(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter_mut().find(|t| t.id == self.active) else { return };
         let Content::Browser(previous) = &mut tab.content else { return };
-        if previous.0.is_err() {
-            *previous = BrowserTab::open(tab.id, w, cx);
+        if let Err(failure) = &mut previous.0 {
+            *previous = BrowserTab::open(tab.id, failure.url.take(), w, cx);
             self.activate_tab(self.active, w, cx);
         }
     }
@@ -243,7 +256,7 @@ impl Phoenix {
         if let Some(Tab { content: Content::Browser(tab), .. }) = tabs.find(|t| t.id == id)
             && tab.0.as_ref().is_ok_and(|session| Rc::ptr_eq(session, browser))
         {
-            *tab = BrowserTab(Err(error));
+            *tab = BrowserTab(Err(BrowserFailure { message: error, url: browser.last_url() }));
             if self.active == id { self.browser = None; }
         }
     }

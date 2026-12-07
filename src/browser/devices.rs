@@ -86,7 +86,7 @@ impl Layout {
                 call(web, "Emulation.setDeviceMetricsOverride", json!({
                     "width":p.width,"height":p.height,"screenWidth":p.width,"screenHeight":p.height,
                     "deviceScaleFactor":p.dpr,"mobile":p.touch,"scale":self.scale,
-                    "screenOrientation":{"type":if p.touch { "portraitPrimary" } else { "landscapePrimary" },"angle":if p.touch { 0 } else { 90 }},
+                    "screenOrientation":{"type":if p.width > p.height { "landscapePrimary" } else { "portraitPrimary" },"angle":0},
                     "dontSetVisibleSize":true
                 })).await?;
             } else {
@@ -102,6 +102,8 @@ impl Layout {
 
 pub(super) struct Preview {
     selected: Cell<Device>,
+    // None while CDP may have applied only part of a device change.
+    applied: Cell<Option<Layout>>,
     pub(super) menu_open: Cell<bool>,
     requested: Cell<Option<Layout>>,
     task: RefCell<Option<Task<()>>>,
@@ -111,13 +113,29 @@ pub(super) struct Preview {
 impl Default for Preview {
     fn default() -> Self {
         Self {
-            selected: Cell::default(), menu_open: Cell::default(),
+            selected: Cell::default(), applied: Cell::new(Some(Layout::NATIVE)), menu_open: Cell::default(),
             requested: Cell::new(Some(Layout::NATIVE)), task: RefCell::default(), failed: Cell::default(),
         }
     }
 }
 
 impl Preview {
+    pub(super) fn profile_pending(&self) -> bool {
+        self.applied.get().is_none_or(|layout| layout.device != self.selected.get())
+    }
+
+    fn begin_layout(&self, target: Layout) {
+        if self.applied.get().is_some_and(|layout| layout.device != target.device) {
+            self.applied.set(None);
+        }
+    }
+
+    fn finish_layout(&self, target: Layout) -> bool {
+        let was_pending = self.profile_pending();
+        self.applied.set(Some(target));
+        was_pending && !self.profile_pending()
+    }
+
     pub(super) fn error(&self) -> Option<&'static str> {
         self.failed.get().then_some("Não foi possível aplicar a prévia. Selecione o dispositivo novamente.")
     }
@@ -152,6 +170,9 @@ impl Browser {
                             if let Some(browser) = browser.upgrade() {
                                 browser.preview.selected.set(device);
                                 if browser.preview.failed.get() { browser.preview.requested.set(None); }
+                                if !browser.preview.profile_pending() {
+                                    browser.flush_navigation();
+                                }
                                 window.refresh();
                             }
                         }));
@@ -168,28 +189,61 @@ impl Browser {
     // The native child bounds and CDP's visual scale are independent of layout CSS pixels.
     // Serialize protocol work; during a window drag only the most recent pending size matters.
     pub(super) fn sync_device(self: &Rc<Self>, layout: Layout, window: &Window, cx: &App) {
-        let previous = self.preview.requested.replace(Some(layout));
-        if previous == Some(layout) || self.preview.task.borrow().is_some() { return; }
-        let Some(web) = self.web() else { self.preview.requested.set(previous); return };
+        let same_request = self.preview.requested.replace(Some(layout)) == Some(layout);
+        if self.preview.task.borrow().is_some() { return; }
+        let failed = self.preview.failed.get();
+        let mut previous = self.preview.applied.get().filter(|_| !failed);
+        if (failed && same_request) || previous == Some(layout) { return; }
+        let Some(web) = self.web() else { return };
         let browser = Rc::downgrade(self);
-        let mut previous = previous.filter(|_| !self.preview.failed.get());
+        self.preview.begin_layout(layout);
         let task = window.spawn(cx, async move |cx| {
             let mut target = layout;
             loop {
                 let ok = target.apply(&web, previous).await.is_ok();
                 let Some(browser) = browser.upgrade() else { break };
-                if browser.preview.requested.get() == Some(target) {
-                    browser.preview.task.take();
-                    if browser.preview.failed.replace(!ok) != !ok {
-                        let _ = cx.update(|window, _| window.refresh());
-                    }
-                    break;
+                let preview = &browser.preview;
+                let ready = ok && preview.finish_layout(target);
+                if ready { browser.flush_navigation(); }
+                // A newer menu choice can precede its canvas paint; never start an obsolete queued profile.
+                let next = preview.requested.get().filter(|next| *next != target && next.device == preview.selected.get());
+                let failed = !ok && next.is_none() && target.device == preview.selected.get();
+                let error_changed = preview.failed.replace(failed) != failed;
+                if error_changed || ready {
+                    let _ = cx.update(|window, _| window.refresh());
                 }
+                let Some(next) = next else { preview.task.take(); break };
+                preview.begin_layout(next);
                 previous = ok.then_some(target);
-                let Some(next) = browser.preview.requested.get() else { browser.preview.task.take(); break };
                 target = next;
             }
         });
         self.preview.task.replace(Some(task));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Device, Layout, Preview};
+
+    #[test]
+    fn returning_to_original_device_waits_for_in_flight_override_but_not_resize() {
+        let preview = Preview::default();
+        let phone = Layout { device: Device::IPhone, scale: 0.5, touch_mouse: true };
+        assert!(!preview.profile_pending());
+        preview.selected.set(Device::IPhone);
+        assert!(preview.profile_pending());
+        preview.begin_layout(phone);
+        preview.selected.set(Device::Desktop);
+        assert!(preview.profile_pending(), "the in-flight override may already have changed the HTTP user agent");
+        assert!(!preview.finish_layout(phone), "an obsolete profile must not release navigation");
+        preview.begin_layout(Layout::NATIVE);
+        assert!(preview.finish_layout(Layout::NATIVE));
+
+        preview.selected.set(Device::IPhone);
+        preview.begin_layout(phone);
+        assert!(preview.finish_layout(phone));
+        preview.begin_layout(Layout { scale: 0.75, ..phone });
+        assert!(!preview.profile_pending(), "changing visual scale must not block input or navigation");
     }
 }

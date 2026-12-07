@@ -1,0 +1,28 @@
+<!doctype html>
+<html lang="pt-BR">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Device fixture</title>
+<style>
+  body { margin: 0 }
+  button { position: fixed; inset: 0; width: 100%; height: 100%; border: 0; touch-action: manipulation }
+</style>
+<button>Área de teste</button>
+<script>
+  const id = crypto.randomUUID();
+  let last, hit, hits = 0;
+  document.title += ' ' + location.pathname;
+  function report() {
+    const value = JSON.stringify({id, path:location.pathname, width:innerWidth, height:innerHeight,
+      screen:[screen.width,screen.height], orientation:[screen.orientation.type,screen.orientation.angle],
+      portrait:matchMedia('(orientation: portrait)').matches,
+      dpr:devicePixelRatio, touch:navigator.maxTouchPoints, ua:navigator.userAgent, platform:navigator.platform, hit, hits});
+    if (value !== last) { last = value; fetch('/report', {method:'POST',body:value}); }
+  }
+  addEventListener('pointerdown', event => {
+    ++hits; hit = [event.clientX/innerWidth,event.clientY/innerHeight,event.pointerType]; report();
+  });
+  addEventListener('pageshow', () => { last = undefined; report(); });
+  setInterval(report,60);
+</script>
+</html>
