@@ -29,7 +29,8 @@ pub struct Tree {
     pub(crate) path: PathBuf,
     pub(crate) branch: Option<String>,
     pub(crate) primary: bool,
-    pub(crate) locked: bool,
+    /// Locked in Git (`git worktree lock`), with its reason, empty when none was given.
+    pub(crate) lock: Option<String>,
 }
 
 /// Keep the last known rows navigable, but use them for ownership only after a
@@ -69,13 +70,15 @@ pub fn list(root: &Path) -> Result<Vec<Tree>> {
                 path: path.replace('/', "\\").into(),
                 branch: None,
                 primary: trees.is_empty(),
-                locked: false,
+                lock: None,
             });
         } else if let Some(t) = trees.last_mut() {
             if let Some(b) = field.strip_prefix("branch refs/heads/") {
                 t.branch = Some(b.into())
-            } else if field == "locked" || field.starts_with("locked ") {
-                t.locked = true;
+            } else if field == "locked" {
+                t.lock = Some(String::new());
+            } else if let Some(reason) = field.strip_prefix("locked ") {
+                t.lock = Some(reason.to_owned());
             }
         }
     }
@@ -224,10 +227,7 @@ fn remove_checked(root: &Path, target: &Tree) -> Result<()> {
         .into_iter()
         .find(|t| t.path == target.path && t.branch == target.branch)
         .context("A worktree mudou. Atualize a lista antes de removê-la.")?;
-    ensure!(
-        !current.primary && !current.locked,
-        "A worktree principal ou bloqueada não pode ser removida."
-    );
+    ensure!(!current.primary, "A worktree principal não pode ser removida.");
     ensure!(
         run(
             &current.path,
@@ -243,15 +243,41 @@ fn remove_checked(root: &Path, target: &Tree) -> Result<()> {
             marker.display()
         );
     }
-    run(
-        root,
-        &[
-            "worktree",
-            "remove",
-            "--",
-            current.path.to_str().context("Caminho inválido.")?,
-        ],
-    )?;
+    let path = current.path.to_str().context("Caminho inválido.")?;
+    // The user confirmed removing a locked worktree; Git refuses it until it is unlocked.
+    if current.lock.is_some() {
+        run(root, &["worktree", "unlock", "--", path])?;
+    }
+    let removed = run(root, &["worktree", "remove", "--", path]);
+    if removed.is_err() && let Some(reason) = &current.lock {
+        let mut lock = vec!["worktree", "lock"];
+        if !reason.is_empty() {
+            lock.extend(["--reason", reason]);
+        }
+        lock.extend(["--", path]);
+        let _ = run(root, &lock);
+    }
+    removed.map(drop)
+}
+
+/// Drop Git's record of a linked worktree whose folder is gone; nothing else changes.
+fn forget_missing(root: &Path, target: &Tree) -> Result<()> {
+    let _guard = checkout_guard(root)?;
+    let current = list(root)?
+        .into_iter()
+        .find(|t| t.path == target.path)
+        .context("A worktree mudou. Atualize a lista antes de removê-la.")?;
+    ensure!(!current.primary, "A worktree principal não pode ser removida.");
+    ensure!(
+        fs::symlink_metadata(&current.path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound),
+        "A pasta da worktree existe de novo. Atualize a lista antes de removê-la."
+    );
+    if current.lock.is_some() {
+        let path = current.path.to_str().context("Caminho inválido.")?;
+        run(root, &["worktree", "unlock", "--", path])?;
+    }
+    // Prune only drops records whose folder is gone, as this one's is.
+    run(root, &["worktree", "prune"])?;
     Ok(())
 }
 
@@ -501,7 +527,8 @@ impl Phoenix {
         cx.notify();
     }
 
-    /// Ask, then remove a clean linked worktree; its branch stays.
+    /// Ask, then remove a clean linked worktree; its branch stays. A worktree whose
+    /// folder is gone only loses Git's record of it.
     pub fn remove_tree(&mut self, root: PathBuf, tree: Tree, w: &mut Window, cx: &mut Context<Self>) {
         // A parked session can be on a disconnected share. Never resolve its
         // directory in the window thread; an unknown/new session is not safe to stop.
@@ -510,9 +537,12 @@ impl Phoenix {
             .map(|(dir, _)| dir.to_owned()).collect();
         let path = tree.path.clone();
         let resolve = cx.background_spawn(async move {
+            if fs::symlink_metadata(&path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound) {
+                return Ok(None);
+            }
             let target = RemovalTarget::resolve(&path)?;
             let outside = sessions.into_iter().filter(|dir| target.excludes_folder(dir)).collect();
-            Ok::<_, io::Error>((target, outside))
+            Ok::<_, io::Error>(Some((target, outside)))
         });
         let current = self.directory.clone();
         cx.spawn_in(w, async move |this, cx| {
@@ -520,7 +550,8 @@ impl Phoenix {
             let _ = this.update_in(cx, |view, w, cx| {
                 if view.directory != current || !view.prefs.folders.contains(&root) { return; }
                 match result {
-                    Ok((target, outside)) => view.confirm_tree_removal(root, tree, target, outside, w, cx),
+                    Ok(Some((target, outside))) => view.confirm_tree_removal(root, tree, target, outside, w, cx),
+                    Ok(None) => view.confirm_missing_removal(root, tree, w, cx),
                     Err(e) => {
                         view.notice = format!("Não foi possível conferir a worktree: {e}");
                         cx.notify();
@@ -530,6 +561,30 @@ impl Phoenix {
         }).detach();
     }
 
+    fn confirm_missing_removal(&mut self, root: PathBuf, tree: Tree, w: &mut Window, cx: &mut Context<Self>) {
+        let detail = format!(
+            "{}\nA pasta não existe mais. Só o registro dela no Git será apagado.",
+            tree.path.display()
+        );
+        confirm("Remover worktree?", &detail, "Remover", true, w, cx, move |_, w, cx| {
+            let task = cx.background_spawn({
+                let root = root.clone();
+                async move { forget_missing(&root, &tree) }
+            });
+            cx.spawn_in(w, async move |this, cx| {
+                let result = task.await;
+                let _ = this.update(cx, |v, cx| {
+                    if let Err(e) = result {
+                        v.notice = format!("Não foi possível remover a worktree: {e:#}");
+                    }
+                    v.reload_trees_holding(&root, cx);
+                    cx.notify();
+                });
+            })
+            .detach();
+        });
+    }
+
     fn confirm_tree_removal(&mut self, root: PathBuf, tree: Tree, target: RemovalTarget, outside: HashSet<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
         if self.worktree_removal_plan(&target, &outside, cx).is_none() {
             return;
@@ -537,6 +592,13 @@ impl Phoenix {
         let mut detail = tree.path.display().to_string();
         if let Some(branch) = &tree.branch {
             detail.push_str(&format!("\nA branch {branch} será mantida."));
+        }
+        if let Some(reason) = &tree.lock {
+            detail.push_str("\nEla está bloqueada no Git");
+            if !reason.is_empty() {
+                detail.push_str(&format!(" ({reason})"));
+            }
+            detail.push_str(". Outro programa, como o Orca, pode estar usando-a.");
         }
         confirm(
             "Remover worktree?",
@@ -750,7 +812,45 @@ impl Phoenix {
 
 #[cfg(test)]
 mod tests {
-    use super::names;
+    use super::{forget_missing, list, names, remove, run};
+    use anyhow::Result;
+    use std::fs;
+
+    fn repository() -> Result<tempfile::TempDir> {
+        let repo = tempfile::tempdir()?;
+        crate::repository::init(repo.path())?;
+        run(repo.path(), &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "--allow-empty", "-m", "x"])?;
+        Ok(repo)
+    }
+
+    #[test]
+    fn a_locked_worktree_is_removed_and_keeps_its_branch() -> Result<()> {
+        let (repo, place) = (repository()?, tempfile::tempdir()?);
+        let (root, folder) = (repo.path(), place.path().join("locked"));
+        run(root, &["worktree", "add", "-b", "kept", "--", folder.to_str().unwrap(), "HEAD"])?;
+        run(root, &["worktree", "lock", "--reason", "outro programa", "--", folder.to_str().unwrap()])?;
+        let tree = list(root)?.into_iter().find(|t| !t.primary).unwrap();
+        assert_eq!(tree.lock.as_deref(), Some("outro programa"));
+        remove(root, &tree)?;
+        assert!(!folder.exists());
+        assert_eq!(list(root)?.len(), 1);
+        run(root, &["show-ref", "--verify", "--quiet", "refs/heads/kept"])?;
+        Ok(())
+    }
+
+    #[test]
+    fn a_worktree_whose_folder_is_gone_loses_only_its_record() -> Result<()> {
+        let (repo, place) = (repository()?, tempfile::tempdir()?);
+        let (root, folder) = (repo.path(), place.path().join("preparing"));
+        run(root, &["worktree", "add", "--detach", "--", folder.to_str().unwrap(), "HEAD"])?;
+        run(root, &["worktree", "lock", "--reason", "orca-create-preparation", "--", folder.to_str().unwrap()])?;
+        let tree = list(root)?.into_iter().find(|t| !t.primary).unwrap();
+        assert!(forget_missing(root, &tree).is_err(), "a folder that still exists is not forgotten");
+        fs::remove_dir_all(&folder)?;
+        forget_missing(root, &tree)?;
+        assert_eq!(list(root)?.len(), 1);
+        Ok(())
+    }
 
     #[test]
     fn names_become_folders_and_branches_like_orca() {

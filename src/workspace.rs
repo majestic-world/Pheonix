@@ -1236,7 +1236,7 @@ impl Phoenix {
                 running,
                 cx,
             );
-            if let Some(tree) = tree.filter(|t| !t.primary && !t.locked) {
+            if let Some(tree) = tree.filter(|t| !t.primary) {
                 let (root, tree) = (root.to_path_buf(), tree.clone());
                 row = row.child(
                     small_button(
@@ -1481,7 +1481,7 @@ mod tests {
         let b = repo.join("b");
         let child = a.join("child");
         let trees = vec![Tree {
-            path: repo.into(), branch: Some("main".into()), primary: true, locked: false,
+            path: repo.into(), branch: Some("main".into()), primary: true, lock: None,
         }];
         let rows: Vec<_> = project_places(&a, Some(&trees)).map(|(p, _)| p).collect();
         assert_eq!(rows, [a.as_path(), repo]);
@@ -1503,7 +1503,7 @@ mod tests {
         let a = repo.join("a");
         let b = repo.join("b");
         let folders = [a.clone(), b.clone()];
-        let tree = Tree { path: repo.clone(), branch: None, primary: true, locked: false };
+        let tree = Tree { path: repo.clone(), branch: None, primary: true, lock: None };
         let mut listings = HashMap::<_, ProjectListing>::new();
         listings.entry(a.clone()).or_default().finish(Some(vec![tree.clone()]));
         assert!(exclusive_contexts(&a, &folders, &listings).is_empty());
