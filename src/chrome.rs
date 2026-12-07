@@ -147,7 +147,11 @@ fn workspace_tab(
                 SharedString::from(*tool),
                 format!("Sessão {id}: {tool}"),
                 format!("{tool} #{id} · {state}"),
-                agent_logo(tool, 14., scale).into_any_element(),
+                if *tool == crate::run::TAB {
+                    icon("icons/bug.svg", palette().muted, 14.).into_any_element()
+                } else {
+                    agent_logo(tool, 14., scale).into_any_element()
+                },
                 true,
                 exited,
             )
@@ -573,6 +577,7 @@ impl Phoenix {
                 .aria_description("Atalho: Ctrl+T")
                 .on_click(cx.listener(|v, _, w, cx| v.launch(0, w, cx))),
             )
+            .child(self.run_button(cx))
             .child(
                 tool_button(
                     "session-chooser",

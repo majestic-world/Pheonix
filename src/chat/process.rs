@@ -10,10 +10,10 @@ use std::{
     process::{self, Command, Output, Stdio},
     sync::Mutex,
 };
-use windows::core::{PCWSTR, PWSTR};
+use windows::core::{BOOL, PCWSTR, PWSTR};
 use windows::Win32::{
-    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT,
-        INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT},
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT, HWND,
+        INVALID_HANDLE_VALUE, LPARAM, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
         Console::HPCON,
         JobObjects::{
@@ -33,6 +33,7 @@ use windows::Win32::{
             ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
         },
     },
+    UI::WindowsAndMessaging::{EnumWindows, GW_OWNER, GetWindow, GetWindowThreadProcessId, IsWindowVisible},
 };
 
 // HANDLE_LIST constrains our child, not a concurrent std::Command (which inherits broadly).
@@ -195,6 +196,29 @@ impl Job {
                 Err(error) => return Err(error.into()),
             }
         }
+    }
+
+    /// Whether a process of this job shows a top-level window: a launched app is up.
+    pub(crate) fn has_visible_window(&self) -> Result<bool> {
+        struct Search {
+            pids: Vec<u32>,
+            found: bool,
+        }
+        unsafe extern "system" fn visit(window: HWND, data: LPARAM) -> BOOL {
+            // SAFETY: `data` is the `Search` borrowed for the duration of EnumWindows.
+            let search = unsafe { &mut *(data.0 as *mut Search) };
+            let mut pid = 0;
+            unsafe { GetWindowThreadProcessId(window, Some(&mut pid)) };
+            let owned = unsafe { GetWindow(window, GW_OWNER) }.is_ok_and(|owner| !owner.is_invalid());
+            search.found = search.pids.contains(&pid) && !owned && unsafe { IsWindowVisible(window) }.as_bool();
+            (!search.found).into()
+        }
+        let mut buffer = Vec::new();
+        let pids = self.member_pids(&mut buffer)?.iter().filter_map(|&pid| u32::try_from(pid).ok()).collect();
+        let mut search = Search { pids, found: false };
+        // Stopping early reports an error without one; the flag carries the answer.
+        let _ = unsafe { EnumWindows(Some(visit), LPARAM((&raw mut search) as isize)) };
+        Ok(search.found)
     }
 
     pub(crate) fn stop(&self) {

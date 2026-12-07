@@ -28,6 +28,7 @@ mod theme;
 mod update_notice;
 mod updater;
 mod usage;
+mod run;
 mod workspace;
 mod worktrees;
 #[cfg(windows)]
@@ -40,7 +41,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
 };
-actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab, ToggleSettings]);
+actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab, ToggleSettings, RunProject]);
 
 const TOOLS: &[(&str, &str)] = &[
     ("PowerShell", "pwsh"),
@@ -108,6 +109,8 @@ struct Phoenix {
     /// Whether the terminal held keyboard focus when the window was last deactivated.
     terminal_focus_on_return: bool,
     removing: Option<PathBuf>,
+    /// The last run of a project's run configuration, by the folder it ran in.
+    runs: HashMap<PathBuf, run::Run>,
 }
 impl Phoenix {
     fn launch(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -190,43 +193,52 @@ impl Phoenix {
                 self.next += 1;
                 let id = self.next;
                 self.active = id;
-                let updates = session.updates.clone();
-                let exit = session.exit.clone();
-                let bell = session.bell.clone();
+                self.watch_terminal(id, name, &session, true, w, cx);
                 self.tabs.push(tabs::Tab::terminal(id, name, session));
                 w.focus(&self.focus, cx);
                 self.sync_terminal_focus(w);
-                cx.spawn_in(w, async move |this, cx| {
-                    let mut announced_exit = false;
-                    while updates.recv().await.is_ok() {
-                        if this
-                            .update_in(cx, |v, window, cx| {
-                                let visible = v.active == id && !v.settings && !v.launcher_open;
-                                let just_exited = !announced_exit && exit.lock().unwrap().is_some();
-                                announced_exit |= just_exited;
-                                let rang = bell.swap(false, std::sync::atomic::Ordering::Relaxed);
-                                if (just_exited || rang) && v.tab_groups().any(|(_, tabs)| tabs.iter().any(|tab| tab.id == id)) {
-                                    // Closing a tab stops its process; that is not an unattended exit.
-                                    let event = if just_exited { attention::Attention::Exited } else { attention::Attention::Bell };
-                                    attention::notify(window, name, event);
-                                }
-                                if visible || just_exited {
-                                    cx.notify();
-                                }
-                            })
-                            .is_err()
-                        {
-                            break;
-                        }
-                    }
-                })
-                .detach();
             }
             Err(error) => {
                 self.notice = format!("{name}: {error:#}. Check CLI paths or the project folder.")
             }
         }
         cx.notify();
+    }
+
+    /// Repaint tab `id` as its terminal changes. With `alert`, an unattended exit or a
+    /// bell asks for the user's attention.
+    pub(crate) fn watch_terminal(
+        &self, id: u64, name: &'static str, session: &Session, alert: bool,
+        w: &mut Window, cx: &mut Context<Self>,
+    ) {
+        let updates = session.updates.clone();
+        let exit = session.exit.clone();
+        let bell = session.bell.clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let mut announced_exit = false;
+            while updates.recv().await.is_ok() {
+                if this
+                    .update_in(cx, |v, window, cx| {
+                        let visible = v.active == id && !v.settings && !v.launcher_open;
+                        let just_exited = !announced_exit && exit.lock().unwrap().is_some();
+                        announced_exit |= just_exited;
+                        let rang = bell.swap(false, std::sync::atomic::Ordering::Relaxed);
+                        if alert && (just_exited || rang) && v.tab_groups().any(|(_, tabs)| tabs.iter().any(|tab| tab.id == id)) {
+                            // Closing a tab stops its process; that is not an unattended exit.
+                            let event = if just_exited { attention::Attention::Exited } else { attention::Attention::Bell };
+                            attention::notify(window, name, event);
+                        }
+                        if visible || just_exited {
+                            cx.notify();
+                        }
+                    })
+                    .is_err()
+                {
+                    break;
+                }
+            }
+        })
+        .detach();
     }
     fn key(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
         if !self.focus.is_focused(window) {
@@ -325,6 +337,12 @@ impl Render for Phoenix {
                     v.toggle_settings(w, cx);
                 }
             }))
+            .capture_action(cx.listener(|v, _: &RunProject, w, cx| {
+                if !modal::is_open(cx) && v.creator.is_none() && v.resources.is_none() {
+                    v.run_project(w, cx);
+                }
+                cx.stop_propagation();
+            }))
             .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {
                 if modal::is_open(cx) || v.creator.is_some() || v.resources.is_some() {
                     cx.stop_propagation();
@@ -354,6 +372,7 @@ fn main() {
                 KeyBinding::new("ctrl-t", NewPowerShellTab, Some("!PhoenixTerminal")),
                 KeyBinding::new("ctrl-shift-t", NewPowerShellTab, None),
                 KeyBinding::new("ctrl-,", ToggleSettings, None),
+                KeyBinding::new("f1", RunProject, None),
                 KeyBinding::new("ctrl-s", document::SaveDocument, Some("PhoenixDocument")),
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
                 KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),
@@ -404,6 +423,7 @@ fn main() {
                         terminal_focus_on_return: false,
                         workspace_focus,
                         removing: None,
+                        runs: HashMap::new(),
                         directory: prefs
                             .current
                             .clone()

@@ -57,6 +57,9 @@ pub struct Preferences {
     /// The workspace each grouped project is in; the rest show at the rail's root.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub project_workspaces: BTreeMap<PathBuf, String>,
+    /// Run configurations per project, for the run button and F1.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub run_configs: BTreeMap<PathBuf, crate::run::RunConfigs>,
 }
 
 impl Default for Preferences {
@@ -78,6 +81,7 @@ impl Default for Preferences {
             project_names: BTreeMap::new(),
             workspaces: Vec::new(),
             project_workspaces: BTreeMap::new(),
+            run_configs: BTreeMap::new(),
         }
     }
 }
@@ -217,6 +221,7 @@ impl Preferences {
             project_names,
             workspaces,
             project_workspaces,
+            run_configs,
         } = self;
         list(folders, &base.folders, &mut latest.folders);
         field(current, &base.current, &mut latest.current);
@@ -241,6 +246,7 @@ impl Preferences {
         entries(project_names, &base.project_names, &mut latest.project_names);
         list(workspaces, &base.workspaces, &mut latest.workspaces);
         entries(project_workspaces, &base.project_workspaces, &mut latest.project_workspaces);
+        entries(run_configs, &base.run_configs, &mut latest.run_configs);
     }
 }
 
@@ -699,6 +705,7 @@ impl Phoenix {
         self.prefs.project_colors.remove(root);
         self.prefs.project_names.remove(root);
         self.prefs.project_workspaces.remove(root);
+        self.prefs.run_configs.remove(root);
         self.project_pickers.remove(root);
         self.parked.retain(|dir, _| !inside(dir));
         if inside(&self.directory) {
@@ -959,6 +966,16 @@ impl Phoenix {
             ));
         }
         projects
+    }
+
+    /// The registered project whose rail lists `dir`, else `dir` itself.
+    pub(crate) fn project_of(&self, dir: &Path) -> PathBuf {
+        self.prefs
+            .folders
+            .iter()
+            .find(|root| project_places(root, self.known_trees(root)).any(|(place, _)| place == dir))
+            .cloned()
+            .unwrap_or_else(|| dir.to_owned())
     }
 
     /// A project's worktrees as last listed; `None` for a folder without Git.

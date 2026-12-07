@@ -11,7 +11,7 @@ use std::ffi::OsStr;
 use std::io::{Read, Write};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex, mpsc};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread;
 
 use alacritty_terminal::Term;
@@ -60,6 +60,8 @@ pub struct Session {
     pub(crate) job: Arc<Job>,
     pub grid: Arc<Mutex<Term<Replies>>>,
     pub exit: Arc<Mutex<Option<String>>>,
+    /// The program's exit code, once it exits.
+    pub(crate) exit_code: Arc<OnceLock<u32>>,
     repaint: async_channel::WeakSender<()>,
     pub updates: async_channel::Receiver<()>,
     pub bell: Arc<AtomicBool>,
@@ -72,6 +74,14 @@ impl Session {
         self.exit.lock().unwrap().is_none()
     }
     pub fn open(program: &OsStr, directory: &Path, size: Size, full_agent: Option<Agent>) -> Result<Self> {
+        let args = full_agent.map_or(&[][..], Agent::full_terminal_args).iter().map(OsStr::new);
+        Self::start(program, args, directory, size)
+    }
+    /// Run `program` with `args`, as a project's run configuration does.
+    pub(crate) fn run(program: &OsStr, args: &[&OsStr], directory: &Path, size: Size) -> Result<Self> {
+        Self::start(program, args.iter().copied(), directory, size)
+    }
+    fn start<'a>(program: &OsStr, args: impl Iterator<Item = &'a OsStr>, directory: &Path, size: Size) -> Result<Self> {
         anyhow::ensure!(
             directory.is_dir(),
             "Pasta indisponível: {}",
@@ -80,7 +90,6 @@ impl Session {
         let (exe, vars) = environment::prepare(program)?;
         let job = Arc::new(Job::new()?);
         let (master, mut read, mut write) = conpty::Console::open(size)?;
-        let args = full_agent.map_or(&[][..], Agent::full_terminal_args).iter().map(OsStr::new);
         let child = master.spawn(&exe, args, directory, &job, vars)?;
         let (input, rx) = mpsc::channel();
         let bell = Arc::new(AtomicBool::new(false));
@@ -120,9 +129,14 @@ impl Session {
             }
         });
         let status = exit.clone();
+        let exit_code = Arc::new(OnceLock::new());
+        let code = exit_code.clone();
         thread::spawn(move || {
             *status.lock().unwrap() = Some(match child.wait() {
-                Ok(code) => format!("Código de saída: {code}"),
+                Ok(value) => {
+                    let _ = code.set(value);
+                    format!("Código de saída: {value}")
+                }
                 Err(e) => format!("Falha ao aguardar o processo: {e}"),
             });
             let _ = wake.try_send(());
@@ -131,6 +145,7 @@ impl Session {
             job,
             grid,
             exit,
+            exit_code,
             updates,
             repaint,
             bell,
