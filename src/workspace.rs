@@ -917,7 +917,7 @@ impl Phoenix {
         .into();
         let glyph = match place {
             Place::Folder | Place::Root => "icons/folder-closed.svg",
-            Place::Primary => "icons/folder-git-2.svg",
+            Place::Primary => "icons/git-branch.svg",
             Place::Linked => "icons/git-fork.svg",
         };
         let (title, label) = match branch {
