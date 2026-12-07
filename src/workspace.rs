@@ -2,6 +2,8 @@ use crate::{Phoenix, TOOLS, modal::confirm, theme::*, worktrees::ProjectListing}
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
+    Sizable,
+    color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
 };
@@ -10,7 +12,7 @@ use serde::{Deserialize, Serialize};
 #[cfg(windows)]
 use std::os::windows::fs::OpenOptionsExt;
 use std::{
-    collections::{BTreeSet, HashMap, HashSet},
+    collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -41,6 +43,9 @@ pub struct Preferences {
     pub worktree_root: Option<PathBuf>,
     /// The PowerShell family PowerShell tabs start; `None` prefers 7 when installed.
     pub powershell: Option<crate::shell::Family>,
+    /// Colors the user picked for projects, as `0xRRGGBB`; others take one by position.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_colors: BTreeMap<PathBuf, u32>,
 }
 
 impl Default for Preferences {
@@ -59,6 +64,7 @@ impl Default for Preferences {
             programs: Default::default(),
             worktree_root: None,
             powershell: None,
+            project_colors: BTreeMap::new(),
         }
     }
 }
@@ -378,6 +384,13 @@ fn project_tint(index: usize) -> u32 {
     inks[index % inks.len()]
 }
 
+/// An opaque `0xRRGGBB` for a picked color.
+fn hex_color(color: Hsla) -> u32 {
+    let c: Rgba = color.into();
+    let byte = |n: f32| (n.clamp(0., 1.) * 255.).round() as u32;
+    byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b)
+}
+
 fn described(path: &str, sessions: usize) -> String {
     match sessions {
         0 => path.to_owned(),
@@ -513,6 +526,8 @@ impl Phoenix {
         self.prefs.folders.retain(|f| f != root);
         self.project_trees.remove(root);
         self.collapsed_projects.remove(root);
+        self.prefs.project_colors.remove(root);
+        self.project_pickers.remove(root);
         self.parked.retain(|dir, _| !inside(dir));
         if inside(&self.directory) {
             // The tabs go with the project; choosing another folder must not park them.
@@ -535,6 +550,38 @@ impl Phoenix {
     pub(crate) fn persist(&mut self) {
         if let Err(e) = self.prefs.save() {
             self.notice = format!("Não foi possível salvar as preferências: {e:#}");
+        }
+    }
+
+    /// The color the rail shows for the project at `index`: the user's pick, else the
+    /// theme ink for its position.
+    fn project_color(&self, index: usize, root: &Path) -> u32 {
+        self.prefs.project_colors.get(root).copied().unwrap_or_else(|| project_tint(index))
+    }
+
+    /// Keep one color picker per listed project, showing its current color. A theme change
+    /// moves default colors, so pickers follow without recording a pick.
+    pub(crate) fn sync_project_pickers(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let folders = &self.prefs.folders;
+        self.project_pickers.retain(|root, _| folders.contains(root));
+        for (i, root) in self.prefs.folders.clone().into_iter().enumerate() {
+            let color = self.project_color(i, &root);
+            if let Some(picker) = self.project_pickers.get(&root) {
+                if picker.read(cx).value().map(hex_color) != Some(color) {
+                    picker.update(cx, |p, cx| p.set_value(rgb(color), w, cx));
+                }
+                continue;
+            }
+            let picker = cx.new(|cx| ColorPickerState::new(w, cx).default_value(rgb(color)));
+            let owner = root.clone();
+            cx.subscribe_in(&picker, w, move |v, _, event: &ColorPickerEvent, _, cx| {
+                let ColorPickerEvent::Change(Some(color)) = event else { return };
+                v.prefs.project_colors.insert(owner.clone(), hex_color(*color));
+                v.persist();
+                cx.notify();
+            })
+            .detach();
+            self.project_pickers.insert(root, picker);
         }
     }
     pub fn choose(&mut self, folder: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
@@ -724,7 +771,7 @@ impl Phoenix {
         let name = folder_name(root);
         let open = !self.collapsed_projects.contains(root);
         let trees = self.project_trees.get(root).map(|listing| &listing.trees).filter(|trees| !trees.is_empty());
-        let tint = project_tint(i);
+        let tint = self.project_color(i, root);
         // The project holds the open folder, and how many sessions run in its folders.
         let (mut active, mut live) = (false, 0);
         for (path, _) in project_places(root, trees.map(Vec::as_slice)) {
@@ -750,8 +797,22 @@ impl Phoenix {
                 }
                 cx.notify();
             }))
-            // A colored swatch names the group; the project holding the open folder reads brighter.
-            .child(div().flex_none().size(px(8.)).rounded(px(2.5)).bg(rgb(tint)))
+            // A colored swatch names the group and picks its color; the project holding the
+            // open folder reads brighter.
+            .children(self.project_pickers.get(root).map(|picker| {
+                div()
+                    .id(format!("project-color-{i}"))
+                    .flex_none()
+                    .flex()
+                    .items_center()
+                    // Choosing a color must not also fold the project.
+                    .on_click(|_, _, cx| cx.stop_propagation())
+                    .child(
+                        ColorPicker::new(picker)
+                            .xsmall()
+                            .accessibility_label(format!("Cor do projeto {name}")),
+                    )
+            }))
             .child(
                 div()
                     .flex_1()
@@ -798,6 +859,7 @@ impl Phoenix {
             );
         let header = header.context_menu({
             let (this, root, git) = (cx.weak_entity(), root.to_path_buf(), trees.is_some());
+            let custom = self.prefs.project_colors.contains_key(root.as_path());
             move |menu: PopupMenu, _, _| {
                 let item = |label: &'static str,
                             glyph: &'static str,
@@ -839,6 +901,19 @@ impl Phoenix {
                         cx.write_to_clipboard(ClipboardItem::new_string(root.display().to_string()))
                     }),
                 ))
+                .when(custom, |menu| {
+                    menu.item(item(
+                        "Restaurar cor padrão",
+                        "icons/rotate-ccw.svg",
+                        Entry::Normal,
+                        Box::new(|v, root, _, cx| {
+                            if v.prefs.project_colors.remove(root).is_some() {
+                                v.persist();
+                                cx.notify();
+                            }
+                        }),
+                    ))
+                })
                 .separator()
                 .item(item(
                     "Remover da lista",

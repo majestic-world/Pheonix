@@ -79,6 +79,8 @@ struct Phoenix {
     settings: bool,
     font_picker: settings::fonts::FontPicker,
     accent_pickers: Option<[Entity<ColorPickerState>; 2]>,
+    /// One color picker per listed project, behind its swatch in the rail.
+    project_pickers: HashMap<PathBuf, Entity<ColorPickerState>>,
     resources: Option<resources::ResourcePopover>,
     /// Installed PowerShell families, read while the preferences page is open.
     shells: Option<Vec<shell::Installed>>,
@@ -298,6 +300,7 @@ impl Phoenix {
 impl Render for Phoenix {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hover_link(window.mouse_position(), window.modifiers().control, cx);
+        self.sync_project_pickers(window, cx);
         self.render_workspace(window, cx)
             .track_focus(&self.workspace_focus)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
@@ -438,6 +441,7 @@ fn main() {
                         size: Size(80, 24),
                         composing: String::new(),
                         origin: Point::default(),
+                        project_pickers: HashMap::new(),
                         advance: 8.,
                         terminal_links: surface::TerminalLinks::default(),
                         wheel: Default::default(),
