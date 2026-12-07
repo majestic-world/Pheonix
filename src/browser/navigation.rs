@@ -23,6 +23,42 @@ pub(super) fn allowed(s: &str) -> bool {
     Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
 }
 
+// Only the address bar supplies a default scheme. Page navigations remain HTTP(S)-only.
+pub(super) fn typed_url(input: &str) -> Option<Url> {
+    let input = input.trim();
+    let authority = input.split(['/', '?', '#']).next()?;
+    let url = if authority.eq_ignore_ascii_case("http:") || authority.eq_ignore_ascii_case("https:") {
+        Url::parse(input).ok()?
+    } else {
+        if authority.is_empty() || authority.ends_with(':') || authority.contains(['@', '\\']) {
+            return None;
+        }
+        Url::parse(&format!("http://{input}")).ok()?
+    };
+    url.has_host().then_some(url)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::typed_url;
+
+    #[test]
+    fn address_bar_defaults_to_http_and_preserves_explicit_schemes() {
+        for (input, expected) in [
+            (" google.com ", "http://google.com/"),
+            ("localhost:5173/app?q=1#top", "http://localhost:5173/app?q=1#top"),
+            ("[::1]:8000", "http://[::1]:8000/"),
+            ("http://dev.local", "http://dev.local/"),
+            ("HTTPS://example.org/path", "https://example.org/path"),
+        ] {
+            assert_eq!(typed_url(input).unwrap().as_str(), expected);
+        }
+        for input in ["", "file:///C:/Windows", "javascript:alert(1)", "about:blank", "/path"] {
+            assert!(typed_url(input).is_none(), "{input}");
+        }
+    }
+}
+
 pub(super) fn secure(
     web: &ICoreWebView2,
     tx: Sender<Change>,

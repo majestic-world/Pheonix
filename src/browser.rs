@@ -253,16 +253,12 @@ impl Browser {
 
     fn navigate(&self, cx: &mut Context<crate::Phoenix>) {
         let raw = self.address.read(cx).value();
-        let value = raw.trim();
-        self.error.replace(if !navigation::allowed(value) {
-            Some("Endereço inválido. Use HTTP ou HTTPS.")
-        } else if self
-            .web()
-            .is_none_or(|w| unsafe { w.Navigate(&HSTRING::from(value)) }.is_err())
-        {
-            Some("Não foi possível navegar.")
-        } else {
-            None
+        self.error.replace(match navigation::typed_url(&raw) {
+            None => Some("Endereço inválido. Use HTTP ou HTTPS."),
+            Some(url) if self.web().is_none_or(|web| unsafe {
+                web.Navigate(&HSTRING::from(url.as_str())).is_err()
+            }) => Some("Não foi possível navegar."),
+            Some(_) => None,
         });
         cx.notify();
     }

@@ -34,7 +34,7 @@ export async function verifyNavigation(win) {
   const base=`http://127.0.0.1:${a.port}`,port=a.port;
   try {
     await go(win,'file:///C:/Windows');await waitFor(win,'Endereço inválido');
-    await go(win,base+'/first');await waitFor(win,'Alpha/first');
+    await go(win,`127.0.0.1:${port}/first`);await waitFor(win,'Alpha/first');
     await go(win,base+'/redirect');await waitFor(win,'Alpha/checkout');
     await pressButton(win,'Voltar');await waitFor(win,'Alpha/first');
     await pressButton(win,'Avançar');await waitFor(win,'Alpha/checkout');
