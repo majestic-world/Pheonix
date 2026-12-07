@@ -617,6 +617,17 @@ fn viewport_cell(p: Point<Pixels>, origin: Point<Pixels>, advance: f32, columns:
     CellPoint::new(row, Column(column))
 }
 
+/// Scrollback worth a scrollbar: the history without the blank rows at its oldest end,
+/// which a shell's startup can push off screen before printing anything.
+fn content_history<T>(t: &Term<T>) -> usize {
+    let history = t.grid().history_size();
+    let blank = (1..=history)
+        .rev()
+        .take_while(|&back| t.grid()[Line(-(back as i32))].is_clear())
+        .count();
+    history - blank
+}
+
 impl Phoenix {
     fn cell_at(&self, p: Point<Pixels>, t: &Term<crate::session::Replies>) -> CellPoint {
         alacritty_terminal::term::viewport_to_point(
@@ -840,7 +851,7 @@ impl Phoenix {
                                     content.mode.contains(TermMode::SHOW_CURSOR).then_some(content.cursor.point),
                                     *content.colors,
                                     t.screen_lines(),
-                                    t.grid().history_size(),
+                                    content_history(&t),
                                 );
                                 frame.extend(content.display_iter.map(|it| Indexed { point: it.point, cell: it.cell.clone() }));
                                 state
@@ -1020,8 +1031,8 @@ impl Phoenix {
 #[cfg(test)]
 mod tests {
     use super::{CellPoint, Color, Colors, Column, Line, Link, LinkCell, LinkRow, NamedColor, Path, Resolution,
-        Rgb, Side, Size, Term, TerminalLinks, cell_colors, color, local_drive, resolve_at, select_link};
-    use alacritty_terminal::{event::VoidListener, grid::Scroll, term::{Config, viewport_to_point}};
+        Rgb, Side, Size, Term, TerminalLinks, cell_colors, color, content_history, local_drive, resolve_at, select_link};
+    use alacritty_terminal::{event::VoidListener, grid::{Dimensions, Scroll}, term::{Config, viewport_to_point}};
     use crate::theme::AppearanceTheme;
 
     #[test]
@@ -1175,5 +1186,18 @@ mod tests {
         t.grid_mut()[point].c = 'x';
         assert!(result.apply_click(&cell, 4, &mut t).is_none());
         assert!(t.selection.is_none());
+    }
+
+    #[test]
+    fn blank_rows_a_shell_pushes_off_screen_at_startup_need_no_scrollbar() {
+        let mut t = Term::new(Config::default(), &Size(2, 3), VoidListener);
+        let all = Line(0)..Line(3);
+        t.grid_mut().scroll_up(&all, 2);
+        assert_eq!((t.grid().history_size(), content_history(&t)), (2, 0));
+        t.grid_mut()[Line(0)][Column(0)].c = 'a';
+        t.grid_mut().scroll_up(&all, 1);
+        t.grid_mut().scroll_up(&all, 1);
+        // Blank rows after real output still count: the user may scroll back to them.
+        assert_eq!((t.grid().history_size(), content_history(&t)), (4, 2));
     }
 }
