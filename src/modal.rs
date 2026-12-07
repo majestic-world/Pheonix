@@ -97,9 +97,9 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
                     .text_color(rgb(0xffffff))
                     .hover(|s| s.bg(rgb(palette().danger_hover)))
             } else {
-                b.bg(rgb(palette().accent))
-                    .text_color(rgb(palette().panel))
-                    .hover(|s| s.bg(rgb(palette().accent_hover)))
+                b.bg(rgb(palette().primary))
+                    .text_color(rgb(palette().button_text()))
+                    .hover(|s| s.bg(rgb(palette().primary_hover)))
             }
         });
     let cancel = button("modal-cancel", "Cancelar".into())

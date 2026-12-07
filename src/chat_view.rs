@@ -25,7 +25,7 @@ use controls::{ModelPicker, Options};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     Disableable, Icon, Sizable,
-    button::{Button, ButtonVariants},
+    button::{Button, ButtonCustomVariant, ButtonVariants},
     input::{InputEvent, InputState, Textarea, TextareaState},
     scroll::Scrollbar,
 };
@@ -555,6 +555,13 @@ impl Render for ChatView {
         let label = if self.awaiting_send { "Cancelar envio" } else if self.busy { "Interromper" } else { "Enviar" };
         let command = Button::new("chat-submit")
             .ghost()
+            .when(enabled && !stop, |b| {
+                let p = palette();
+                b.custom(ButtonCustomVariant::new(cx)
+                    .foreground(rgb(p.button_text()).into())
+                    .hover(rgb(p.primary_hover).into())
+                    .active(rgb(p.primary_hover).into()))
+            })
             .small()
             .rounded_full()
             .size(px(32.))
@@ -573,14 +580,14 @@ impl Render for ChatView {
             .bg(rgb(if stop {
                 palette().selected
             } else if enabled {
-                palette().accent
+                palette().primary
             } else {
                 palette().line
             }))
             .text_color(rgb(if stop {
                 palette().text
             } else if enabled {
-                palette().panel
+                palette().button_text()
             } else {
                 palette().faint
             }))

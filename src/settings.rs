@@ -5,14 +5,18 @@ use crate::{
     Phoenix, TOOLS,
     shell::{self, Family},
     theme::*,
-    workspace::action,
+    workspace::{action, primary_action},
 };
 use gpui::{prelude::*, *};
+use gpui_kit::component::color_picker::{ColorPickerState, ColorSelect};
 use rfd::AsyncFileDialog;
 
 const INSTALL_URL: &str =
     "https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows";
 const WINGET: &str = "winget install --id Microsoft.PowerShell --source winget";
+
+#[derive(Clone, Copy, PartialEq)]
+enum AccentPart { Fill, Label }
 
 fn card(title: &'static str, description: &'static str) -> Div {
     div()
@@ -112,6 +116,7 @@ impl Phoenix {
         self.launcher_open = false;
         w.focus(&self.workspace_focus, cx);
         self.prepare_font_picker(w, cx);
+        self.sync_accent_picker(w, cx);
         self.shells = None;
         let task = cx.background_spawn(async { shell::survey() });
         cx.spawn(async move |this, cx| {
@@ -363,6 +368,75 @@ impl Phoenix {
         )
     }
 
+    fn sync_accent_picker(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let colors = [
+            self.prefs.primary_color.unwrap_or_else(|| rgb(self.prefs.theme.colors().primary)),
+            self.prefs.primary_button_text.unwrap_or_else(|| rgb(palette().button_text())),
+        ];
+        if let Some(pickers) = &self.accent_pickers {
+            for (picker, color) in pickers.iter().zip(colors) {
+                picker.update(cx, |picker, cx| {
+                    picker.set_open(false, cx);
+                    picker.set_value(color, window, cx);
+                });
+            }
+        } else {
+            self.accent_pickers = Some(colors.map(|color| cx.new(|cx| {
+                ColorPickerState::new(window, cx).default_value(color)
+            })));
+        }
+    }
+
+    fn set_accent_part(&mut self, part: AccentPart, value: Option<Rgba>, window: &mut Window, cx: &mut Context<Self>) {
+        let old_auto: Hsla = rgb(palette().primary_foreground).into();
+        let slot = match part {
+            AccentPart::Fill => &mut self.prefs.primary_color,
+            AccentPart::Label => &mut self.prefs.primary_button_text,
+        };
+        if *slot != value {
+            *slot = value;
+            self.prefs.apply_appearance(cx);
+            self.persist();
+        }
+        if let Some([fill, label]) = &self.accent_pickers {
+            let update = |picker: &Entity<ColorPickerState>, color, w: &mut Window, cx: &mut Context<Self>| {
+                picker.update(cx, |s, cx| s.set_value(color, w, cx));
+            };
+            if part == AccentPart::Fill {
+                update(fill, value.unwrap_or_else(|| rgb(palette().primary)), window, cx);
+            }
+            // A fill change updates the automatic swatch, but never overwrites
+            // a different label color the user has picked and not yet applied.
+            if part == AccentPart::Label || (self.prefs.primary_button_text.is_none()
+                && label.read(cx).value() == Some(old_auto)) {
+                update(label, self.prefs.primary_button_text.unwrap_or_else(|| rgb(palette().button_text())), window, cx);
+            }
+        }
+        cx.notify();
+    }
+
+    fn accent_settings(&self, pickers: &[Entity<ColorPickerState>; 2], cx: &Context<Self>) -> Div {
+        let row = |part, picker: &Entity<ColorPickerState>, name, apply_id, apply_label, reset_id, reset_label| {
+            let picker = picker.clone();
+            div().flex().flex_wrap().items_center().gap(px(8.))
+                .child(div().flex_1().min_w(px(130.)).child(
+                    ColorSelect::new(&picker).accessibility_label(name)))
+                .child(primary_action(apply_id, apply_label, cx.listener(move |v, _, w, cx| {
+                    if let Some(color) = picker.read(cx).value() {
+                        v.set_accent_part(part, Some(color.into()), w, cx);
+                    }
+                })))
+                .child(action(reset_id, reset_label, cx.listener(move |v, _, w, cx| {
+                    v.set_accent_part(part, None, w, cx);
+                })))
+        };
+        card("Cor primária", "Personalize os botões e destaques. A cor escolhida acompanha você ao trocar de tema.")
+            .child(row(AccentPart::Fill, &pickers[0], "Escolher cor primária", "apply-accent", "Aplicar cor", "reset-accent", "Restaurar original"))
+            .child(div().pt(px(10.)).border_t_1().border_color(rgb(palette().line))
+                .text_size(px(13.)).child("Texto dos botões primários"))
+            .child(row(AccentPart::Label, &pickers[1], "Escolher cor do texto dos botões primários", "apply-button-text", "Aplicar ao texto", "reset-button-text", "Usar automático"))
+    }
+
     fn theme_card(&self, cx: &Context<Self>) -> Div {
         let tiles = AppearanceTheme::ALL.into_iter().enumerate().map(|(index, theme)| {
             let selected = theme == self.prefs.theme;
@@ -389,10 +463,11 @@ impl Phoenix {
                     .child(theme.name())
                     .when(selected, |d| d.child(svg().path("icons/check.svg")
                         .size(px(14.)).flex_none().text_color(rgb(palette().accent)))))
-                .on_click(cx.listener(move |view, _, _, cx| {
+                .on_click(cx.listener(move |view, _, w, cx| {
                     if view.prefs.theme != theme {
                         view.prefs.theme = theme;
-                        theme.apply(cx);
+                        view.prefs.apply_appearance(cx);
+                        view.sync_accent_picker(w, cx);
                         view.persist();
                         cx.notify();
                     }
@@ -452,6 +527,7 @@ impl Phoenix {
                         .child(self.cli_paths(cx)),
                     )
                     .child(self.theme_card(cx))
+                    .when_some(self.accent_pickers.as_ref(), |d, pickers| d.child(self.accent_settings(pickers, cx)))
                     .child(self.font_settings(cx)),
             )
     }

@@ -3,7 +3,7 @@
 use gpui::{App, SharedString, px, rgb, rgba};
 use gpui_kit::component::{Theme, ThemeMode};
 use serde::{Deserialize, Serialize};
-use std::{cell::Cell, sync::Arc};
+use std::{cell::RefCell, rc::Rc, sync::Arc};
 
 /// GPUI's editor and diff views use the mono slot, independent of the UI slot.
 pub(crate) fn set_app_font(theme: &mut Theme, family: SharedString) {
@@ -23,6 +23,7 @@ pub enum AppearanceTheme {
     Ember,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Palette {
     pub frame: u32,
     pub panel: u32,
@@ -33,6 +34,12 @@ pub struct Palette {
     pub text: u32,
     pub muted: u32,
     pub faint: u32,
+    /// Solid primary control surface, hover surface and their shared label color.
+    pub primary: u32,
+    pub primary_hover: u32,
+    pub primary_foreground: u32,
+    button_text_override: Option<u32>,
+    /// Accent ink for text and icons on the theme's surfaces (not a button fill).
     pub accent: u32,
     pub accent_hover: u32,
     pub accent_soft: u32,
@@ -74,6 +81,8 @@ pub struct Palette {
 const DARK: Palette = Palette {
     frame: 0x0c0c0f, panel: 0x141519, raised: 0x1b1c21, selected: 0x26272e,
     line: 0x232429, focus: 0x353049, text: 0xededf1, muted: 0x9d9eaa, faint: 0x6c6d78,
+    primary: 0xb8aaef, primary_hover: 0xcbbff7, primary_foreground: 0x141519,
+    button_text_override: None,
     accent: 0xb8aaef, accent_hover: 0xcbbff7, accent_soft: 0x2a2639,
     git_added: 0x7fc99a, git_modified: 0xe2c08d, git_deleted: 0xf0857a,
     git_renamed: 0x7fb6f0, git_conflict: 0xd78bdf,
@@ -137,6 +146,9 @@ const fn blend(a: u32, b: u32, percent: u32) -> u32 {
 
 /// Derive the subsidiary control, status and terminal colors once at compile time.
 const fn harmonize(mut p: Palette) -> Palette {
+    p.primary = p.accent;
+    p.primary_hover = p.accent_hover;
+    p.primary_foreground = p.panel;
     p.warning = p.git_modified;
     p.warning_fill = blend(p.panel, p.warning, 9);
     p.warning_border = blend(p.panel, p.warning, 42);
@@ -176,10 +188,81 @@ const fn harmonize(mut p: Palette) -> Palette {
     p
 }
 
-thread_local! { static ACTIVE: Cell<&'static Palette> = const { Cell::new(&DARK) }; }
+fn luminance(rgb: u32) -> f64 {
+    let channel = |shift: u32| {
+        let v = f64::from(rgb >> shift & 255) / 255.;
+        if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+    };
+    0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+}
 
-pub fn palette() -> &'static Palette {
-    ACTIVE.get()
+fn contrast_ratio(a: f64, b: f64) -> f64 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+impl Palette {
+    pub fn button_text(&self) -> u32 {
+        self.button_text_override.unwrap_or(self.primary_foreground)
+    }
+
+    fn set_primary(&mut self, primary: u32) {
+        const WHITE: u32 = 0xffffff;
+        const MIN_CONTRAST: f64 = 4.5;
+
+        self.primary = primary;
+        let lum = luminance(primary);
+        self.primary_foreground = if contrast_ratio(lum, 0.) >= contrast_ratio(lum, 1.) { 0 } else { WHITE };
+        // Prefer a visible hover change even at pure white or black. If that
+        // would hurt label contrast, move away from the label color instead.
+        let hover = blend(primary, if lum > 0.5 { 0 } else { WHITE }, 15);
+        self.primary_hover = if contrast_ratio(luminance(hover), luminance(self.primary_foreground)) >= MIN_CONTRAST {
+            hover
+        } else {
+            blend(primary, WHITE ^ self.primary_foreground, 15)
+        };
+
+        self.accent_soft = blend(self.panel, primary, 10);
+        self.focus = blend(self.panel, primary, 16);
+        self.selected_hover = self.focus;
+        // The selected surface or tinted focus background is the toughest
+        // case on each theme. Keep the exact ink when it already works;
+        // otherwise find the smallest mix toward black/white that passes.
+        let (extreme, surface) = if self.light {
+            (0, luminance(self.selected).min(luminance(self.focus)).min(luminance(self.accent_soft)))
+        } else {
+            (WHITE, luminance(self.selected).max(luminance(self.focus)).max(luminance(self.accent_soft)))
+        };
+        self.accent = if contrast_ratio(lum, surface) >= MIN_CONTRAST {
+            primary
+        } else {
+            let (mut low, mut high) = (0, 100);
+            while high - low > 1 {
+                let mid = (low + high) / 2;
+                if contrast_ratio(luminance(blend(primary, extreme, mid)), surface) >= MIN_CONTRAST {
+                    high = mid;
+                } else {
+                    low = mid;
+                }
+            }
+            blend(primary, extreme, high)
+        };
+        self.accent_hover = if contrast_ratio(luminance(self.primary_hover), surface) >= MIN_CONTRAST {
+            self.primary_hover
+        } else {
+            blend(self.accent, extreme, 18)
+        };
+        self.ring = self.accent;
+        self.composer_focus = self.accent;
+        self.cursor = self.accent;
+        self.cursor_text = self.panel;
+        self.selection = blend(self.panel, self.accent, 22);
+    }
+}
+
+thread_local! { static ACTIVE: RefCell<Rc<Palette>> = RefCell::new(Rc::new(DARK)); }
+
+pub fn palette() -> Rc<Palette> {
+    ACTIVE.with_borrow(Rc::clone)
 }
 
 impl AppearanceTheme {
@@ -215,9 +298,20 @@ impl AppearanceTheme {
         [p.frame, p.panel, p.accent, p.muted]
     }
 
-    pub fn apply(self, cx: &mut App) {
-        let p = self.colors();
-        ACTIVE.set(p);
+    fn activate(self, accent: Option<u32>, button_text: Option<u32>) -> Rc<Palette> {
+        ACTIVE.with_borrow_mut(|active| {
+            let p = Rc::make_mut(active);
+            p.clone_from(self.colors());
+            if let Some(primary) = accent {
+                p.set_primary(primary);
+            }
+            p.button_text_override = button_text;
+            Rc::clone(active)
+        })
+    }
+
+    pub fn apply(self, accent: Option<u32>, button_text: Option<u32>, cx: &mut App) {
+        let p = self.activate(accent, button_text);
         let font = Theme::global(cx).font_family.clone();
         Theme::change(if p.light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
         Theme::update(cx, |t| {
@@ -235,30 +329,44 @@ impl AppearanceTheme {
             t.popover = rgb(p.raised).into();
             t.popover_foreground = rgb(p.text).into();
             t.list_hover = rgb(p.raised).into();
-            t.primary = rgb(p.accent).into();
-            t.primary_foreground = rgb(p.panel).into();
-            // The original graphite theme uses the kit's stock dark syntax and controls.
-            if self != Self::PhoenixDark {
+            t.primary = rgb(p.primary).into();
+            t.primary_foreground = rgb(p.primary_foreground).into();
+            // With no override, graphite keeps the kit's stock dark controls.
+            if self != Self::PhoenixDark || accent.is_some() {
                 t.accent = rgb(p.accent_soft).into();
                 t.accent_foreground = rgb(p.accent).into();
-                t.button = rgb(p.raised).into();
-                t.button_hover = rgb(p.selected).into();
-                t.button_active = rgb(p.focus).into();
-                t.button_foreground = rgb(p.text).into();
-                t.primary_active = rgb(p.accent_hover).into();
-                t.primary_hover = rgb(p.accent_hover).into();
-                t.button_primary = rgb(p.accent).into();
-                t.button_primary_foreground = rgb(p.panel).into();
-                t.button_primary_hover = rgb(p.accent_hover).into();
-                t.button_primary_active = rgb(p.accent_hover).into();
-                t.colors.list = rgb(p.panel).into();
-                t.list_active = rgb(p.selected).into();
+                t.primary_active = rgb(p.primary_hover).into();
+                t.primary_hover = rgb(p.primary_hover).into();
+                t.button_primary = rgb(p.primary).into();
+                t.button_primary_hover = rgb(p.primary_hover).into();
+                t.button_primary_active = rgb(p.primary_hover).into();
                 t.list_active_border = rgb(p.accent).into();
                 t.list_highlight_foreground = rgb(p.accent).into();
                 t.caret = rgb(p.cursor).into();
                 t.link = rgb(p.accent).into();
                 t.link_hover = rgb(p.accent_hover).into();
                 t.link_active = rgb(p.accent_hover).into();
+                let highlight = Arc::make_mut(&mut t.highlight_theme);
+                highlight.style.editor_active_line_number = Some(rgb(p.accent).into());
+            }
+            if self != Self::PhoenixDark || accent.is_some() || button_text.is_some() {
+                t.button_primary_foreground = rgb(p.button_text()).into();
+            }
+            if accent.is_some() {
+                t.progress_bar = rgb(p.primary).into();
+                t.slider_bar = rgb(p.primary).into();
+                t.sidebar_primary = rgb(p.primary).into();
+                t.sidebar_primary_foreground = rgb(p.primary_foreground).into();
+                t.drag_border = rgb(p.accent).into();
+                t.table_active_border = rgb(p.accent).into();
+            }
+            if self != Self::PhoenixDark {
+                t.button = rgb(p.raised).into();
+                t.button_hover = rgb(p.selected).into();
+                t.button_active = rgb(p.focus).into();
+                t.button_foreground = rgb(p.text).into();
+                t.colors.list = rgb(p.panel).into();
+                t.list_active = rgb(p.selected).into();
                 t.success = rgb(p.git_added).into();
                 t.danger = rgb(p.git_deleted).into();
                 t.warning = rgb(p.warning).into();
@@ -269,7 +377,6 @@ impl AppearanceTheme {
                 highlight.style.editor_foreground = Some(rgb(p.text).into());
                 highlight.style.editor_active_line = Some(rgb(p.raised).into());
                 highlight.style.editor_line_number = Some(rgb(p.faint).into());
-                highlight.style.editor_active_line_number = Some(rgb(p.accent).into());
             }
         });
     }
@@ -291,18 +398,11 @@ pub fn git_status(code: char) -> (u32, char) {
 
 #[cfg(test)]
 mod tests {
-    use super::AppearanceTheme;
+    use super::{AppearanceTheme, contrast_ratio, luminance, palette};
+    use std::rc::Rc;
 
     fn contrast(a: u32, b: u32) -> f64 {
-        let luminance = |rgb: u32| {
-            let channel = |shift: u32| {
-                let v = f64::from(rgb >> shift & 255) / 255.;
-                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
-            };
-            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
-        };
-        let (a, b) = (luminance(a), luminance(b));
-        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+        contrast_ratio(luminance(a), luminance(b))
     }
 
     #[test]
@@ -316,6 +416,57 @@ mod tests {
             ] {
                 assert!(contrast(fg, bg) >= 4.5, "{theme:?}: #{fg:06x} on #{bg:06x}");
             }
+        }
+    }
+
+    #[test]
+    fn custom_primary_keeps_exact_fill_and_readable_controls() {
+        for theme in AppearanceTheme::ALL {
+            for primary in [0, 0xffffff, 0x777777, 0x0000ff, 0xff0000, 0x00ff00] {
+                let mut p = theme.colors().clone();
+                p.set_primary(primary);
+                assert_eq!(p.primary, primary);
+                assert_ne!(p.primary_hover, primary);
+                for bg in [primary, p.primary_hover] {
+                    assert!(contrast(p.primary_foreground, bg) >= 4.5);
+                }
+                for bg in [p.frame, p.panel, p.raised, p.selected, p.focus, p.accent_soft] {
+                    assert!(contrast(p.accent, bg) >= 4.5, "{theme:?}: #{primary:06x} on #{bg:06x}");
+                    assert!(contrast(p.accent_hover, bg) >= 4.5);
+                }
+                assert!(contrast(p.terminal_text, p.selection) >= 4.5);
+                assert!(contrast(p.cursor_text, p.cursor) >= 4.5);
+                assert_eq!(p.ansi, theme.colors().ansi);
+                assert_eq!(p.danger_fill, theme.colors().danger_fill);
+            }
+        }
+    }
+
+    #[test]
+    fn white_on_orange_only_overrides_primary_button_labels() {
+        let theme = AppearanceTheme::PhoenixLight;
+        let orange = Some(0xee743d);
+        let automatic = theme.activate(orange, None);
+        let custom = theme.activate(orange, Some(0xffffff));
+        assert_eq!(automatic.button_text(), 0);
+        assert_eq!(custom.button_text(), 0xffffff);
+        let mut expected = automatic.as_ref().clone();
+        expected.button_text_override = Some(0xffffff);
+        assert_eq!(custom.as_ref(), &expected);
+        assert_eq!(theme.activate(orange, None), automatic);
+    }
+
+    #[test]
+    fn reset_restores_the_selected_theme_without_retaining_custom_snapshots() {
+        for theme in AppearanceTheme::ALL {
+            theme.activate(Some(0x123456), None);
+            let previous = palette();
+            let weak = Rc::downgrade(&previous);
+            theme.activate(None, None);
+            assert_eq!(palette().as_ref(), theme.colors());
+            assert_eq!(previous.primary, 0x123456);
+            drop(previous);
+            assert!(weak.upgrade().is_none());
         }
     }
 }

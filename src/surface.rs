@@ -379,7 +379,7 @@ impl Phoenix {
                             };
                             let content = t.renderable_content();
                             let p = palette();
-                            let resolve = |c| color(c, p, content.colors);
+                            let resolve = |c| color(c, &p, content.colors);
                             let offset = content.display_offset as i32;
                             let selection = content.selection;
                             let cursor = content
@@ -392,7 +392,7 @@ impl Phoenix {
                                 } else {
                                     (it.cell.fg, it.cell.bg)
                                 };
-                                let (mut fg, mut bg) = cell_colors(fg, bg, p, content.colors);
+                                let (mut fg, mut bg) = cell_colors(fg, bg, &p, content.colors);
                                 if it.cell.flags.contains(Flags::DIM) {
                                     fg = faint(fg, bg);
                                 }

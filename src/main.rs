@@ -31,6 +31,7 @@ mod title_bar;
 use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
+use gpui_kit::component::color_picker::ColorPickerState;
 use session::{Session, Size};
 use std::{
     collections::{BTreeMap, HashMap, HashSet},
@@ -75,6 +76,7 @@ struct Phoenix {
     /// The preferences page replaces the center panel's content while open.
     settings: bool,
     font_picker: settings::fonts::FontPicker,
+    accent_pickers: Option<[Entity<ColorPickerState>; 2]>,
     resources: Option<resources::ResourcePopover>,
     /// Installed PowerShell families, read while the preferences page is open.
     shells: Option<Vec<shell::Installed>>,
@@ -314,7 +316,7 @@ fn main() {
                 .map(|error| format!("Preferences unavailable: {error}"))
                 .unwrap_or_default();
             let prefs = loaded.unwrap_or_default();
-            prefs.theme.apply(cx);
+            prefs.apply_appearance(cx);
             let font_picker = settings::fonts::init(&prefs.ui_font, cx);
             cx.bind_keys([
                 // Inside the terminal Ctrl+T belongs to the program; Ctrl+Shift+T works anywhere.
@@ -383,6 +385,7 @@ fn main() {
                         next: 0,
                         settings: false,
                         font_picker,
+                        accent_pickers: None,
                         resources: None,
                         shells: None,
                         notice,

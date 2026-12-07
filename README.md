@@ -25,6 +25,8 @@ O Rustup usa a versão indicada em `rust-toolchain.toml`. Git for Windows é nec
   - **Worktrees**: a pasta das novas worktrees (`%USERPROFILE%\phoenix` por padrão).
   - **Caminhos CLI**: o executável de cada ferramenta, ou `PATH`.
   - **Tema**: escolha entre seis paletas para a janela, os painéis e o terminal. **Phoenix Escuro** continua sendo o padrão.
+  - **Cor primária**: escolha uma amostra, ajuste a cor ou digite um hexadecimal e clique em **Aplicar cor**. A escolha vale para todos os temas e fica salva ao reabrir. **Restaurar original** recupera o destaque do tema atual (roxo no Phoenix Escuro e no Phoenix Claro).
+    Em **Texto dos botões primários**, escolha uma cor e clique em **Aplicar ao texto**. Isso muda apenas o texto e os ícones desses botões. **Usar automático** recupera o contraste padrão sem mudar a cor de fundo.
   - **Fonte do app**: **Inter** (padrão) e **JetBrains Mono** acompanham o Phoenix. Também é possível escolher uma família instalada no sistema. A escolha vale para a interface e o código, inclusive em arquivos já abertos; só o terminal mantém a fonte fixa para preservar a grade.
 
   As preferências ficam em `%LOCALAPPDATA%\Phoenix IDE\projects.json`. Reabrir o Phoenix não relança processos.

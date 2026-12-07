@@ -26,6 +26,10 @@ pub struct Preferences {
     pub agent_chat: bool,
     pub(super) inspector_mode: crate::InspectorMode,
     pub theme: AppearanceTheme,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_color: Option<Rgba>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub primary_button_text: Option<Rgba>,
     pub ui_font: String,
     /// CLI identifiers, independent of display names and executable paths.
     pub full_access_agents: BTreeSet<String>,
@@ -46,12 +50,30 @@ impl Default for Preferences {
             agent_chat: false,
             inspector_mode: Default::default(),
             theme: Default::default(),
+            primary_color: None,
+            primary_button_text: None,
             ui_font: crate::settings::fonts::DEFAULT_FAMILY.into(),
             full_access_agents: BTreeSet::new(),
             programs: Default::default(),
             worktree_root: None,
             powershell: None,
         }
+    }
+}
+
+impl Preferences {
+    pub fn apply_appearance(&self, cx: &mut App) {
+        // Flatten translucent accents onto the current panel, not the panel of the
+        // theme on which the color was originally picked.
+        let flatten = |color: Rgba, background: u32| {
+            let c = rgb(background).blend(color);
+            let byte = |n: f32| (n * 255.).round() as u32;
+            byte(c.r) << 16 | byte(c.g) << 8 | byte(c.b)
+        };
+        let base = self.theme.colors();
+        let accent = self.primary_color.map(|c| flatten(c, base.panel));
+        let ink = self.primary_button_text.map(|c| flatten(c, accent.unwrap_or(base.primary)));
+        self.theme.apply(accent, ink, cx);
     }
 }
 
@@ -237,7 +259,6 @@ fn action_button(
         .py(px(4.))
         .rounded(px(7.))
         .text_size(px(13.))
-        .border_color(rgb(palette().line))
         .bg(rgb(fill))
         .text_color(rgb(text))
         .on_click(on_click)
@@ -250,6 +271,7 @@ pub fn action(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
     action_button(id, label, on_click, (palette().raised, palette().text, palette().selected))
+        .border_color(rgb(palette().line))
 }
 
 pub fn primary_action(
@@ -257,7 +279,8 @@ pub fn primary_action(
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    action_button(id, label, on_click, (palette().accent, palette().panel, palette().accent_hover))
+    let p = palette();
+    action_button(id, label, on_click, (p.primary, p.button_text(), p.primary_hover))
 }
 
 fn nav_row(
@@ -1062,12 +1085,18 @@ mod tests {
         let mut prefs: Preferences = serde_json::from_str(r#"{"agent_chat":true}"#).unwrap();
         assert_eq!(prefs.theme.name(), "Phoenix Escuro");
         assert_eq!(prefs.ui_font, "Inter");
+        assert!(prefs.primary_color.is_none());
+        assert!(prefs.primary_button_text.is_none());
+        prefs.primary_button_text = Some(gpui::rgb(0xffffff));
+        prefs.primary_color = Some(gpui::rgba(0xf6802acc));
         for theme in crate::theme::AppearanceTheme::ALL {
             prefs.theme = theme;
             prefs.ui_font = "JetBrains Mono".into();
             let saved = serde_json::to_vec(&prefs).unwrap();
             let reopened: Preferences = serde_json::from_slice(&saved).unwrap();
             assert_eq!(reopened.theme, theme);
+            assert_eq!(reopened.primary_color, prefs.primary_color);
+            assert_eq!(reopened.primary_button_text, prefs.primary_button_text);
             assert_eq!(reopened.ui_font, "JetBrains Mono");
             assert!(reopened.agent_chat);
         }
