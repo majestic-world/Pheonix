@@ -21,6 +21,7 @@ use gpui_kit::component::{
     menu::DropdownMenu,
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
+    scroll::ScrollableElement,
     tooltip::Tooltip,
 };
 use std::{
@@ -203,6 +204,9 @@ pub struct Review {
     new_branch: Option<Entity<InputState>>,
     /// The branch name was just copied; its check is showing.
     copied: bool,
+    /// Scroll positions of the Changes and Commits lists.
+    changes_scroll: UniformListScrollHandle,
+    history_scroll: UniformListScrollHandle,
 }
 
 impl Review {
@@ -277,6 +281,8 @@ impl Review {
             fresh: false,
             new_branch: None,
             copied: false,
+            changes_scroll: UniformListScrollHandle::new(),
+            history_scroll: UniformListScrollHandle::new(),
         }
     }
 
@@ -1782,7 +1788,7 @@ impl Render for Review {
                     .role(Role::Status)
                     .aria_label(self.info.clone())
                     .max_h(px(84.))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .flex_shrink_0()
                     .px(px(12.))
                     .pb(px(8.))
@@ -1832,18 +1838,26 @@ impl Render for Review {
                 .child(div().text_size(px(12.)).text_color(rgb(p.faint)).child(detail))
                 .into_any_element()
         } else {
-            uniform_list(
-                "git-changes",
-                count,
-                cx.processor(|v, range, _, cx| v.list_rows(range, cx)),
-            )
-            .w_full()
-            .border_t_1()
-            .border_color(rgb(palette().line))
-            .min_w_0()
-            .min_h(px(90.))
-            .flex_1()
-            .into_any_element()
+            div()
+                .relative()
+                .flex()
+                .w_full()
+                .border_t_1()
+                .border_color(rgb(palette().line))
+                .min_w_0()
+                .min_h(px(90.))
+                .flex_1()
+                .child(
+                    uniform_list(
+                        "git-changes",
+                        count,
+                        cx.processor(|v, range, _, cx| v.list_rows(range, cx)),
+                    )
+                    .track_scroll(&self.changes_scroll)
+                    .size_full(),
+                )
+                .vertical_scrollbar(&self.changes_scroll)
+                .into_any_element()
         };
         panel.child(changes).children(history)
     }

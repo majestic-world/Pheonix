@@ -4,6 +4,7 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::{
     Icon, Sizable,
     button::{Button, ButtonVariants},
+    scroll::ScrollableElement,
 };
 use image::{
     DynamicImage, ImageDecoder, ImageFormat as Codec, ImageReader,
@@ -107,7 +108,7 @@ pub(crate) fn strip<'a>(
             .flex()
             .items_center()
             .gap(px(7.))
-            .overflow_x_scroll()
+            .overflow_x_scrollbar()
             .py(px(4.))
             .children(images.map(|(id, image)| {
                 let label = format!("Imagem #{id}");

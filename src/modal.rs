@@ -12,7 +12,7 @@ struct Pending {
 
 enum Content {
     Confirm(Question),
-    Form { title: SharedString, view: AnyView },
+    Form { title: SharedString, width: Pixels, view: AnyView },
 }
 
 struct Question {
@@ -51,10 +51,10 @@ pub fn confirm<T: 'static>(
 }
 
 pub(crate) fn form(
-    title: &'static str, view: AnyView, initial: &FocusHandle, return_to: &FocusHandle,
+    title: &'static str, width: Pixels, view: AnyView, initial: &FocusHandle, return_to: &FocusHandle,
     window: &mut Window, cx: &mut App,
 ) {
-    open(Content::Form { title: title.into(), view }, Some(return_to.clone()), Some(initial), window, cx);
+    open(Content::Form { title: title.into(), width, view }, Some(return_to.clone()), Some(initial), window, cx);
 }
 
 fn open(content: Content, previous: Option<FocusHandle>, initial: Option<&FocusHandle>, window: &mut Window, cx: &mut App) {
@@ -210,7 +210,7 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
     let p = palette();
     let dialog = match &pending.content {
         Content::Confirm(question) => confirmation(question, &pending.focus).into_any_element(),
-        Content::Form { title, view } => div()
+        Content::Form { title, width, view } => div()
             .id("modal-form").role(Role::Dialog).aria_label(title.clone())
             .tab_group()
             .on_key_down(|event: &KeyDownEvent, w, cx| {
@@ -219,7 +219,7 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
                     cx.stop_propagation();
                 }
             })
-            .w_full().max_w(px(420.)).rounded(px(12.)).border_1()
+            .w_full().max_w(*width).rounded(px(12.)).border_1()
             .border_color(rgb(if p.light { p.line } else { p.faint }))
             .bg(rgb(if p.light { p.panel } else { p.selected })).shadow_lg()
             .child(view.clone())

@@ -17,6 +17,7 @@ use gpui_kit::component::{
     list::{ListEvent, ListState},
     menu::{DropdownMenu, PopupMenuItem},
     popover::Popover,
+    scroll::ScrollableElement,
 };
 
 use std::rc::Rc;
@@ -522,7 +523,7 @@ impl ChatView {
                 div()
                     .id("chat-setting-fields")
                     .max_h(px(176.))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .px(px(16.))
                     .py(px(6.))
                     .flex()
@@ -604,7 +605,8 @@ impl ChatView {
                 .min_w_0()
                 .max_h(px(60.))
                 .flex_1()
-                .overflow_y_scroll()
+                .overflow_y_scrollbar()
+                .id(("chat-question-heading-scroll", serial as usize))
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette().text))
@@ -655,7 +657,8 @@ impl ChatView {
                                         .id(("chat-question-actions", serial as usize))
                                         .w_full()
                                         .max_h(px(90.))
-                                        .overflow_y_scroll()
+                                        .overflow_y_scrollbar()
+                                        .id(("chat-question-actions-scroll", serial as usize))
                                         .child(actions),
                                 ),
                         ),

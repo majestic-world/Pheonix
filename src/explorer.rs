@@ -14,6 +14,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
+    scroll::ScrollableElement,
     tooltip::Tooltip,
 };
 use std::{
@@ -250,6 +251,7 @@ pub struct Explorer {
     /// The entry last clicked, marked in the tree.
     selected: Option<PathBuf>,
     owner: WeakEntity<crate::Phoenix>,
+    scroll: UniformListScrollHandle,
 }
 
 impl Explorer {
@@ -287,6 +289,7 @@ impl Explorer {
             git: HashMap::new(),
             branch: None,
             copied: false,
+            scroll: UniformListScrollHandle::new(),
             selected: None,
             owner,
         };
@@ -994,6 +997,7 @@ impl Render for Explorer {
                     .collect()
             }),
         )
+        .track_scroll(&self.scroll)
         .size_full();
         div()
             .h_full()
@@ -1041,12 +1045,14 @@ impl Render for Explorer {
             .child(
                 div()
                     .id("explorer-area")
+                    .relative()
                     .flex_1()
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
                     .pt(px(2.))
                     .child(list)
+                    .vertical_scrollbar(&self.scroll)
                     .context_menu(Self::menu(cx.weak_entity(), self.root.clone(), None)),
             )
     }

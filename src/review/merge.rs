@@ -5,6 +5,7 @@ use gpui_kit::component::{
     Disableable,
     button::{Button, ButtonVariants},
     menu::DropdownMenu,
+    scroll::ScrollableElement,
 };
 use std::sync::Arc;
 
@@ -120,7 +121,7 @@ impl Review {
                 picker_focus: picker_focus.clone(), cancel_focus: cancel_focus.clone(),
             }
         });
-        modal::form("Merge local", view.into(), initial, &self.more_focus, window, cx);
+        modal::form("Merge local", px(420.), view.into(), initial, &self.more_focus, window, cx);
     }
 }
 
@@ -166,7 +167,7 @@ impl Render for MergeForm {
                 .child(div().p(px(20.)).flex().flex_col().gap(px(12.))
                     .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Merge local"))
                     .child(div().id("merge-result").role(Role::Status).aria_label(status.clone())
-                        .max_h(px(220.)).overflow_y_scroll().child(status.clone())))
+                        .max_h(px(220.)).overflow_y_scrollbar().child(status.clone())))
                 .child(div().border_t_1().border_color(rgb(p.line)).px(px(20.)).py(px(12.)).flex().justify_end()
                     .child(Button::new("close-merge").primary().label("Fechar").accessibility_label("Fechar resultado do merge")
                         .cursor_pointer().track_focus(&self.cancel_focus).on_click(|_, w, cx| modal::cancel(w, cx))));

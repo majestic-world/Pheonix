@@ -13,6 +13,7 @@ use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Rope, ThemeMode,
     highlighter::{HighlightTheme, Language, SyntaxHighlighter},
     input::{Editor, EditorState, InputEvent},
+    scroll::{ScrollableElement, ScrollbarAxis},
     text::TextView,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
@@ -632,36 +633,43 @@ impl Document {
                 highlights,
                 ..
             } => div()
-                .id("document-content")
-                .track_scroll(&self.scroll)
-                .overflow_scroll()
+                .relative()
                 .flex_1()
                 .min_h_0()
                 .min_w_0()
                 .flex()
-                .items_start()
-                .py_2()
-                .text_size(px(14.))
-                .line_height(px(21.))
-                .whitespace_nowrap()
                 .child(
                     div()
-                        .flex_none()
-                        .min_w(px(44.))
-                        .px_2()
-                        .border_r_1()
-                        .border_color(rgb(palette().line))
-                        .text_color(rgb(palette().faint))
-                        .text_right()
-                        .child(numbers.clone()),
+                        .id("document-content")
+                        .track_scroll(&self.scroll)
+                        .overflow_scroll()
+                        .size_full()
+                        .flex()
+                        .items_start()
+                        .py_2()
+                        .text_size(px(14.))
+                        .line_height(px(21.))
+                        .whitespace_nowrap()
+                        .child(
+                            div()
+                                .flex_none()
+                                .min_w(px(44.))
+                                .px_2()
+                                .border_r_1()
+                                .border_color(rgb(palette().line))
+                                .text_color(rgb(palette().faint))
+                                .text_right()
+                                .child(numbers.clone()),
+                        )
+                        .child(div().flex_none().px_3().child(if highlights.is_empty() {
+                            text.clone().into_any_element()
+                        } else {
+                            StyledText::new(text.clone())
+                                .with_highlights(highlights.iter().cloned())
+                                .into_any_element()
+                        })),
                 )
-                .child(div().flex_none().px_3().child(if highlights.is_empty() {
-                    text.clone().into_any_element()
-                } else {
-                    StyledText::new(text.clone())
-                        .with_highlights(highlights.iter().cloned())
-                        .into_any_element()
-                }))
+                .scrollbar(&self.scroll, ScrollbarAxis::Both)
                 .into_any_element(),
         }
     }

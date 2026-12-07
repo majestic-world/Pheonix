@@ -3,6 +3,7 @@ use crate::{chat::ChatCommand, theme::palette};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     input::{Enter, Escape, IndentInline, InlineToken, InlineTokenContext, InlineTokenSpan, InputToken, MoveDown, MoveUp, Rope},
+    scroll::ScrollableElement,
     tooltip::Tooltip,
 };
 use std::{collections::HashSet, ops::Range, sync::Arc, time::{Duration, Instant}};
@@ -410,9 +411,11 @@ impl ChatView {
                 .text_size(px(11.)).text_color(rgb(palette().muted)).child(title)
                 .child(div().text_color(rgb(palette().faint)).child("↑ ↓ navegar · Tab inserir · Esc fechar")))
             .when(count == 0, |d| d.child(div().px(px(6.)).py(px(4.)).text_size(px(12.)).text_color(rgb(palette().muted)).child(empty)))
-            .when(count > 0, |d| d.child(uniform_list("composer-matches", count,
-                cx.processor(|v, range: Range<usize>, _, cx| range.filter_map(|ix| v.completion_row(ix, cx)).collect()))
-                .w_full().h(height).track_scroll(&self.completion.scroll))))
+            .when(count > 0, |d| d.child(div().relative().w_full().h(height)
+                .child(uniform_list("composer-matches", count,
+                    cx.processor(|v, range: Range<usize>, _, cx| range.filter_map(|ix| v.completion_row(ix, cx)).collect()))
+                    .size_full().track_scroll(&self.completion.scroll))
+                .vertical_scrollbar(&self.completion.scroll))))
     }
 
     fn completion_row(&self, ix: usize, cx: &Context<Self>) -> Option<Stateful<Div>> {

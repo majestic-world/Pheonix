@@ -7,6 +7,7 @@ use gpui_kit::component::{
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     searchable_list::SearchableVec,
+    scroll::ScrollableElement,
     select::{Select, SelectState},
     tooltip::Tooltip,
 };
@@ -201,7 +202,7 @@ impl Render for BatchForm {
                     .flex_col()
                     .gap(px(8.))
                     .max_h(px(240.))
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .py(px(4.));
                 for (ix, candidate) in all.iter().enumerate() {
                     rows = rows.child(
@@ -329,7 +330,7 @@ impl Phoenix {
             choose_focus: choose_focus.clone(),
             _load: None,
         });
-        modal::form("Adicionar vários projetos", form.into(), &choose_focus, &self.workspace_focus, w, cx);
+        modal::form("Adicionar vários projetos", px(560.), form.into(), &choose_focus, &self.workspace_focus, w, cx);
     }
 
     /// Register `roots` as projects, in `workspace` if it still exists; the open folder stays.

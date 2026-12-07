@@ -9,6 +9,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     menu::{ContextMenuExt, PopupMenu},
+    scroll::ScrollableElement,
     tooltip::Tooltip,
 };
 use std::cell::{Cell, RefCell};
@@ -551,7 +552,17 @@ impl Phoenix {
                     cx.notify()
                 })),
             )
-            .child(strip)
+            // The strip scrolls its own content; the scrollbar overlays it from outside.
+            .child(
+                div()
+                    .relative()
+                    .h_full()
+                    .min_w_0()
+                    .flex_1()
+                    .flex()
+                    .child(strip)
+                    .horizontal_scrollbar(scroll),
+            )
             .child(
                 tool_button(
                     "new-terminal",

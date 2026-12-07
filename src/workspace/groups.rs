@@ -209,7 +209,7 @@ impl Phoenix {
             submit: Box::new(submit),
         });
         let initial = input.focus_handle(cx);
-        modal::form(ask.title, form.into(), &initial, &self.workspace_focus, w, cx);
+        modal::form(ask.title, px(420.), form.into(), &initial, &self.workspace_focus, w, cx);
         input.update(cx, |s, cx| {
             s.focus(w, cx);
             s.select_all(w, cx);

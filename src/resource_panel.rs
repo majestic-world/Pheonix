@@ -5,6 +5,7 @@ use crate::{
     workspace::folder_name,
 };
 use gpui::{prelude::*, *};
+use gpui_kit::component::scroll::ScrollableElement;
 use std::{collections::BTreeMap, path::Path};
 
 fn memory(bytes: u64) -> String {
@@ -103,7 +104,7 @@ impl Render for ResourceManager {
         panel = panel.child(memory_summary(snapshot)).child(columns().h(px(28.)).bg(rgb(palette().raised))
             .border_b_1().border_color(rgb(palette().line)).text_size(px(11.)).text_color(rgb(palette().muted))
             .child(name_cell().child("Processo / sessão")).child(number_cell(51.).child("CPU")).child(number_cell(87.).child("Memória (WS)")));
-        let mut rows = div().id("resources-list").min_h_0().overflow_y_scroll()
+        let mut rows = div().id("resources-list").min_h_0().overflow_y_scrollbar()
             .child(usage_row(div().flex().gap(px(8.)).items_center()
                 .child(glyph("icons/cpu.svg", palette().accent, 14.)).child("Phoenix IDE"), snapshot.app));
         let mut groups: BTreeMap<&Path, Vec<&(TerminalRoot, Usage)>> = BTreeMap::new();

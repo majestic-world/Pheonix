@@ -1,7 +1,7 @@
 //! Application appearance. Render helpers read immutable palettes on GPUI's UI thread;
 //! a terminal paint takes one reference for the whole grid.
 use gpui::{App, SharedString, px, rgb, rgba};
-use gpui_kit::component::{Theme, ThemeMode};
+use gpui_kit::component::{Theme, ThemeMode, scroll::ScrollbarMode};
 use serde::{Deserialize, Serialize};
 use std::{cell::RefCell, rc::Rc, sync::Arc};
 
@@ -322,6 +322,8 @@ impl AppearanceTheme {
             set_app_font(t, font);
             t.radius = px(7.);
             t.focus_ring = false;
+            // Scroll areas show their bar even while Windows hides scrollbars until hovered.
+            t.scrollbar_mode = ScrollbarMode::Always;
             t.background = rgb(p.panel).into();
             t.foreground = rgb(p.text).into();
             t.muted = rgb(p.raised).into();

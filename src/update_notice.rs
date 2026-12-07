@@ -1,5 +1,6 @@
 use crate::{Phoenix, installer, modal, theme::palette, updater::{self, Update}};
 use gpui::{prelude::*, *};
+use gpui_kit::component::scroll::ScrollableElement;
 use std::{path::PathBuf, time::{Duration, Instant}};
 
 #[derive(Default)]
@@ -165,7 +166,7 @@ fn card(version: &str, total: u64, phase: &Phase,
                 .text_size(px(12.)).text_color(rgb(p.muted)).child(status)));
     }
     if let Phase::Failed { reason, .. } = phase {
-        panel = panel.child(div().id("update-error").max_h(px(84.)).overflow_y_scroll()
+        panel = panel.child(div().id("update-error").max_h(px(84.)).overflow_y_scrollbar()
             .text_size(px(12.)).line_height(px(17.)).text_color(rgb(p.danger_ink)).child(reason.clone()));
     }
     panel = panel.child(div().text_size(px(12.)).line_height(px(18.)).text_color(rgb(p.muted))

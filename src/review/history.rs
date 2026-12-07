@@ -10,6 +10,7 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::{
     Icon, IconName,
     menu::{ContextMenuExt, PopupMenu},
+    scroll::ScrollableElement,
     tooltip::Tooltip,
 };
 use std::ops::Range;
@@ -333,14 +334,22 @@ impl Review {
         let count = self.history_rows().len();
         Some(
             pane.flex_1().child(
-                uniform_list(
-                    "git-history-list",
-                    count,
-                    cx.processor(|v, range, _, cx| v.history_list_rows(range, cx)),
-                )
-                .w_full()
-                .min_h_0()
-                .flex_1(),
+                div()
+                    .relative()
+                    .flex()
+                    .w_full()
+                    .min_h_0()
+                    .flex_1()
+                    .child(
+                        uniform_list(
+                            "git-history-list",
+                            count,
+                            cx.processor(|v, range, _, cx| v.history_list_rows(range, cx)),
+                        )
+                        .track_scroll(&self.history_scroll)
+                        .size_full(),
+                    )
+                    .vertical_scrollbar(&self.history_scroll),
             ),
         )
     }

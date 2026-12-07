@@ -5,6 +5,7 @@ use gpui_kit::component::{
     Icon,
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    scroll::ScrollableElement,
     tooltip::Tooltip,
 };
 use rfd::AsyncFileDialog;
@@ -1395,7 +1396,7 @@ impl Phoenix {
                     .tab_group()
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
+                    .overflow_y_scrollbar()
                     .px(px(4.))
                     .py(px(8.))
                     .child(self.projects(cx)),

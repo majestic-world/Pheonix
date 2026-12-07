@@ -9,7 +9,10 @@ use crate::{
     workspace::{self, action, primary_action},
 };
 use gpui::{prelude::*, *};
-use gpui_kit::component::color_picker::{ColorPickerState, ColorSelect};
+use gpui_kit::component::{
+    color_picker::{ColorPickerState, ColorSelect},
+    scroll::{Scrollable, ScrollableElement},
+};
 use rfd::AsyncFileDialog;
 
 const INSTALL_URL: &str =
@@ -472,14 +475,14 @@ impl Phoenix {
         )
     }
 
-    pub fn settings_page(&mut self, scale: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub fn settings_page(&mut self, scale: f32, cx: &mut Context<Self>) -> Scrollable<Stateful<Div>> {
         div()
             .id("settings-page")
             .role(Role::Group)
             .aria_label("Preferências")
             .flex_1()
             .min_h_0()
-            .overflow_y_scroll()
+            .overflow_y_scrollbar()
             .child(
                 div()
                     .w_full()
