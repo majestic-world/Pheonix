@@ -244,6 +244,7 @@ pub struct Explorer {
     error: Option<SharedString>,
     /// Git status code per changed file, and the strongest code below each changed folder.
     git: HashMap<PathBuf, char>,
+    ignored: Arc<HashSet<PathBuf>>,
     /// The checked-out branch, once Git was read; the header copies it.
     branch: Option<String>,
     /// The name was just copied; its check is showing.
@@ -287,6 +288,7 @@ impl Explorer {
             edit: None,
             error: None,
             git: HashMap::new(),
+            ignored: Arc::default(),
             branch: None,
             copied: false,
             scroll: UniformListScrollHandle::new(),
@@ -325,8 +327,9 @@ impl Explorer {
     }
 
     pub(crate) fn sync_without_git(&mut self, cx: &mut Context<Self>) {
-        if self.branch.take().is_some() || !self.git.is_empty() {
+        if self.branch.take().is_some() || !self.git.is_empty() || !self.ignored.is_empty() {
             self.git.clear();
+            self.ignored = Arc::default();
             cx.notify();
         }
         self.reload(cx);
@@ -394,6 +397,10 @@ impl Explorer {
         }
         if git != self.git {
             self.git = git;
+            cx.notify();
+        }
+        if self.ignored != repo.ignored {
+            self.ignored = repo.ignored.clone();
             cx.notify();
         }
         self.reload(cx);
@@ -803,6 +810,10 @@ impl Explorer {
         }
         let target = entry.clone();
         let status = self.git.get(&entry.path).map(|&code| git_status(code));
+        // Git reports the root of an ignored directory without listing its descendants.
+        let ignored = status.is_none()
+            && !self.ignored.is_empty()
+            && entry.path.ancestors().any(|path| self.ignored.contains(path));
         let selected = self.selected.as_ref() == Some(&entry.path);
         let indent = 4. + depth.min(10) as f32 * 12.;
         // One guide per ancestor folder, under the center of its chevron.
@@ -855,7 +866,7 @@ impl Explorer {
                     .w(px(12.))
                     .flex()
                     .items_center()
-                    .text_color(rgb(palette().muted))
+                    .text_color(rgb(if ignored { palette().faint } else { palette().muted }))
                     .when(entry.kind == Kind::Folder, |s| {
                         s.child(
                             Icon::new(if open {
@@ -870,7 +881,9 @@ impl Explorer {
             .child(
                 Icon::new(icon)
                     .size(px(15.))
-                    .text_color(rgb(if entry.kind == Kind::Folder {
+                    .text_color(rgb(if ignored {
+                        palette().faint
+                    } else if entry.kind == Kind::Folder {
                         palette().accent
                     } else if selected {
                         palette().text
@@ -884,7 +897,9 @@ impl Explorer {
                     .min_w_0()
                     .truncate()
                     .when(entry.kind != Kind::Folder, |d| d.text_size(px(12.)))
-                    .when_some(status, |d, (tint, _)| d.text_color(rgb(tint)))
+                    .when_some(status.map(|(tint, _)| tint).or_else(|| ignored.then(|| palette().muted)), |d, tint| {
+                        d.text_color(rgb(tint))
+                    })
                     .child(entry.name.clone()),
             )
             .when_some(status, |d, (tint, letter)| {
@@ -986,7 +1001,14 @@ impl Render for Explorer {
                     .icon(IconName::RefreshCw)
                     .tooltip("Atualizar árvore")
                     .cursor_pointer()
-                    .on_click(cx.listener(|view, _, _, cx| view.refresh(cx))),
+                    .on_click(cx.listener(|view, _, _, cx| {
+                        view.refresh(cx);
+                        let _ = view.owner.update(cx, |owner, cx| {
+                            if let Some(review) = &owner.review {
+                                review.update(cx, |r, cx| r.refresh(cx));
+                            }
+                        });
+                    })),
             );
         let list = uniform_list(
             "explorer-files",

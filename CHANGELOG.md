@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.6
+
+### Interface
+- Arquivos e pastas ignorados pelo Git, como `target` e `dist` quando estão no `.gitignore`, aparecem em tom mais discreto na árvore sem deixar de ser navegáveis.
+
 ## 0.5
 
 ### Interface

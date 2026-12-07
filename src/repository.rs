@@ -229,6 +229,8 @@ pub struct Snapshot {
     pub remote: Option<String>,
     /// Index changes first, then working-tree changes, each in Git's path order.
     pub files: Vec<Change>,
+    /// Ignored files and directory roots, kept out of the list of actionable changes.
+    pub(crate) ignored: Arc<HashSet<PathBuf>>,
     pub can_discard_all: bool,
     pub base: Option<Base>,
     pub committed: Vec<Change>,
@@ -256,16 +258,18 @@ pub struct Snapshot {
 struct Status {
     info: BranchInfo,
     files: Vec<Change>,
+    ignored: HashSet<PathBuf>,
     index: IndexEntries,
 }
 
 /// Both the staged rows and their commit signature come from the very same Git index
 /// read. Worktree-only fields must not invalidate a partially staged file's signature.
-fn status_changes(raw: &[u8], stamp: impl Fn(&str) -> Option<DiskVersion>) -> Result<Status> {
+fn status_changes(root: &Path, raw: &[u8], stamp: impl Fn(&str) -> Option<DiskVersion>) -> Result<Status> {
     let mut info = BranchInfo::default();
     let mut records = raw.split(|&c| c == 0);
     let mut index = Vec::new();
     let mut worktree = Vec::new();
+    let mut ignored = HashSet::new();
     let mut signature = IndexEntries::new();
     while let Some(record) = records.next().filter(|r| !r.is_empty()) {
         let record = std::str::from_utf8(record)?;
@@ -336,11 +340,14 @@ fn status_changes(raw: &[u8], stamp: impl Fn(&str) -> Option<DiskVersion>) -> Re
                 }
                 worktree.push(row);
             }
+            b'!' => {
+                ignored.insert(root.join(&record[2..]));
+            }
             _ => {}
         }
     }
     index.append(&mut worktree);
-    Ok(Status { info, files: index, index: signature })
+    Ok(Status { info, files: index, ignored, index: signature })
 }
 
 #[derive(Default)]
@@ -619,7 +626,7 @@ impl Snapshot {
             let remotes = s.spawn(|| text(&root, &["remote"]));
             let raw = run(
                 &root,
-                &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all"],
+                &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=all", "--ignored=matching"],
             );
             (
                 raw,
@@ -627,8 +634,8 @@ impl Snapshot {
                 remotes.join().expect("git reader panicked"),
             )
         });
-        let Status { info, mut files, index } =
-            status_changes(&raw?, |path| DiskVersion::read(&root.join(path)).ok())?;
+        let Status { info, mut files, ignored, index } =
+            status_changes(&root, &raw?, |path| DiskVersion::read(&root.join(path)).ok())?;
         let (refs, remotes) = (refs?, remotes?);
         let remotes: Vec<&str> = remotes.lines().collect();
         let tracked = |side: Side| files.iter().any(|c| c.side == side && c.code != '?');
@@ -745,6 +752,7 @@ impl Snapshot {
             remote,
             can_discard_all: can_discard_all(&files),
             files,
+            ignored: Arc::new(ignored),
             base,
             committed,
             history,
@@ -858,6 +866,7 @@ impl Snapshot {
             remote: self.remote.clone(),
             can_discard_all: can_discard_all(&index),
             files: index,
+            ignored: self.ignored.clone(),
             base: self.base.clone(),
             committed: self.committed.clone(),
             history: self.history.clone(),
@@ -998,6 +1007,7 @@ impl Preparation {
 
 fn read_index(dir: &Path) -> Result<Status> {
     status_changes(
+        dir,
         &run(dir, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=no"])?,
         |_| None,
     )
@@ -1164,6 +1174,7 @@ pub fn discard_all(dir: &Path, changes: &[Change]) -> Result<()> {
     );
     let expected: HashMap<_, _> = changes.iter().map(|c| (c.path.as_str(), c)).collect();
     let Status { files, .. } = status_changes(
+        dir,
         &run(dir, &["status", "--porcelain=v2", "-z", "--untracked-files=all"])?,
         |p| expected.contains_key(p).then(|| DiskVersion::read(&dir.join(p)).ok()).flatten(),
     )?;
@@ -1227,7 +1238,7 @@ pub fn fetch(dir: &Path) -> Result<()> {
 pub fn commit(dir: &Path, guard: CommitGuard, message: &str, amend: bool) -> Result<CommitResult> {
     let message = message.trim();
     ensure!(amend || !message.is_empty(), "Escreva uma mensagem para criar o commit.");
-    let Status { info, files, index } = read_index(dir)?;
+    let Status { info, files, index, .. } = read_index(dir)?;
     let expected = guard.index.entries().context(
         "Não foi possível confirmar o conteúdo preparado. Revise as alterações antes de commitar."
     )?;
@@ -1427,6 +1438,38 @@ mod tests {
         // Unchanged HEAD and base reuse the branch comparison.
         let again = Snapshot::load(root, Some(&snapshot), false)?;
         assert_eq!(again.committed, snapshot.committed);
+        Ok(())
+    }
+
+    #[test]
+    fn snapshot_reports_ignore_matches_separately_and_refreshes_them() -> Result<()> {
+        let repo = tempdir()?;
+        let root = repo.path();
+        init(root)?;
+        fs::create_dir(root.join("target"))?;
+        fs::create_dir_all(root.join("dist/subdir"))?;
+        fs::create_dir_all(root.join("src/target"))?;
+        for path in ["dist/subdir/output", "src/target/input", "rascunho.tmp", "manter.tmp", "rastreado.tmp"] {
+            fs::write(root.join(path), "content")?;
+        }
+        run(root, &["add", "rastreado.tmp"])?;
+        let rules = root.join(".gitignore");
+        fs::write(&rules, "/target/\n/dist/\n*.tmp\n!manter.tmp\n")?;
+
+        let snapshot = Snapshot::load(root, None, false)?;
+        assert_eq!(
+            *snapshot.ignored,
+            ["target", "dist", "rascunho.tmp"].map(|path| root.join(path)).into_iter().collect(),
+        );
+        for (path, code) in [("manter.tmp", '?'), ("src/target/input", '?'), ("rastreado.tmp", 'A')] {
+            assert!(snapshot.files.iter().any(|change| change.path == path && change.code == code));
+        }
+        assert!(!snapshot.files.iter().any(|change| change.path == "rascunho.tmp" || change.path.starts_with("dist/")));
+
+        fs::write(&rules, "/target/\n/dist/\n")?;
+        let refreshed = Snapshot::load(root, Some(&snapshot), false)?;
+        assert!(!refreshed.ignored.contains(&root.join("rascunho.tmp")));
+        assert!(refreshed.files.iter().any(|change| change.path == "rascunho.tmp" && change.code == '?'));
         Ok(())
     }
 
