@@ -19,7 +19,8 @@ pub enum AppearanceTheme {
     PhoenixLight,
     HighContrast,
     Atlantic,
-    Grove,
+    #[serde(alias = "grove")]
+    Graphite,
     #[serde(alias = "ember")]
     DeepBlue,
 }
@@ -123,12 +124,13 @@ const ATLANTIC: Palette = harmonize(Palette {
     git_added: 0x8ad7a6, git_modified: 0xf2c682, git_deleted: 0xff9a96,
     git_renamed: 0x8fcaf9, git_conflict: 0xe8a7e4, ..DARK
 });
-const GROVE: Palette = harmonize(Palette {
-    frame: 0xe3eadf, panel: 0xf7faf3, raised: 0xeef3e9, selected: 0xd7e4d1,
-    line: 0xbdcbb8, focus: 0xc9dfcc, text: 0x1e3225, muted: 0x455b4a, faint: 0x556953,
-    accent: 0x256744, accent_hover: 0x194f32, accent_soft: 0xe1efdc,
-    git_added: 0x246739, git_modified: 0x78560b, git_deleted: 0xa03b37,
-    git_renamed: 0x28647e, git_conflict: 0x853e73, light: true, ..DARK
+// Neutral graphite: a #2a2a2a frame around #171717 panels, with a soft white accent.
+const GRAPHITE: Palette = harmonize(Palette {
+    frame: 0x2a2a2a, panel: 0x171717, raised: 0x222222, selected: 0x333333,
+    line: 0x333333, focus: 0x3a3a3a, text: 0xe6e6e6, muted: 0xb3b3b3, faint: 0x8c8c8c,
+    accent: 0xd9d9d9, accent_hover: 0xf2f2f2, accent_soft: 0x2c2c2c,
+    git_added: 0x82d99f, git_modified: 0xded47e, git_deleted: 0xf29d79,
+    git_renamed: 0x80bbff, git_conflict: 0xb38cff, ..DARK
 });
 // Workbench colors from the Deep Blue variant of yanfeixin.trae-themes.
 const DEEP_BLUE: Palette = harmonize(Palette {
@@ -270,7 +272,7 @@ pub fn palette() -> Rc<Palette> {
 impl AppearanceTheme {
     pub const ALL: [Self; 6] = [
         Self::PhoenixDark, Self::PhoenixLight, Self::HighContrast,
-        Self::Atlantic, Self::Grove, Self::DeepBlue,
+        Self::Atlantic, Self::Graphite, Self::DeepBlue,
     ];
 
     pub fn name(self) -> &'static str {
@@ -279,7 +281,7 @@ impl AppearanceTheme {
             Self::PhoenixLight => "Phoenix Claro",
             Self::HighContrast => "Alto contraste",
             Self::Atlantic => "Atlântico",
-            Self::Grove => "Bosque",
+            Self::Graphite => "Grafite",
             Self::DeepBlue => "Deep Blue",
         }
     }
@@ -290,7 +292,7 @@ impl AppearanceTheme {
             Self::PhoenixLight => &LIGHT,
             Self::HighContrast => &CONTRAST,
             Self::Atlantic => &ATLANTIC,
-            Self::Grove => &GROVE,
+            Self::Graphite => &GRAPHITE,
             Self::DeepBlue => &DEEP_BLUE,
         }
     }
