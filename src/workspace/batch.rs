@@ -1,9 +1,14 @@
 //! "Adicionar vários projetos": pick a parent folder and register the subfolders the user
 //! checks as projects, at the rail's root or in a workspace.
-use crate::{Phoenix, modal, theme::palette};
+use crate::{
+    Phoenix,
+    dialog::{self, Tone},
+    modal,
+    theme::palette,
+};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    Disableable, IndexPath,
+    Disableable, IndexPath, Sizable,
     button::{Button, ButtonVariants},
     checkbox::Checkbox,
     searchable_list::SearchableVec,
@@ -135,12 +140,15 @@ impl BatchForm {
 impl Render for BatchForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let label = |text: &'static str| div().text_size(px(12.)).text_color(rgb(p.muted)).child(text);
-        let note = |text: String| div().py(px(6.)).text_size(px(12.)).text_color(rgb(p.faint)).child(text);
-        let folder = div()
+        let note = |text: String| dialog::hint(text).py(px(4.));
+        let folder = dialog::well(div())
             .flex()
             .items_center()
-            .gap(px(8.))
+            .gap(px(10.))
+            .h(px(40.))
+            .pl(px(12.))
+            .pr(px(5.))
+            .child(svg().path("icons/folder.svg").size(px(15.)).flex_none().text_color(rgb(p.muted)))
             .child(match &self.parent {
                 Some(parent) => {
                     let path: SharedString = parent.display().to_string().into();
@@ -149,8 +157,7 @@ impl Render for BatchForm {
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .text_size(px(13.))
-                        .font_weight(FontWeight::SEMIBOLD)
+                        .font_weight(FontWeight::MEDIUM)
                         .child(super::folder_name(parent))
                         .tooltip(move |w, cx| Tooltip::new(path.clone()).build(w, cx))
                 }
@@ -158,13 +165,13 @@ impl Render for BatchForm {
                     .id("batch-parent")
                     .flex_1()
                     .min_w_0()
-                    .text_size(px(13.))
                     .text_color(rgb(p.faint))
                     .child("Nenhuma pasta escolhida"),
             })
             .child(
                 Button::new("batch-choose")
-                    .outline()
+                    .ghost()
+                    .small()
                     .label("Escolher…")
                     .cursor_pointer()
                     .track_focus(&self.choose_focus)
@@ -173,12 +180,7 @@ impl Render for BatchForm {
         let list = match &self.listing {
             Listing::Unchosen => note("Escolha a pasta para ver as subpastas dela.".into()).into_any_element(),
             Listing::Loading => note("Lendo subpastas…".into()).into_any_element(),
-            Listing::Failed(error) => div()
-                .py(px(6.))
-                .text_size(px(12.))
-                .text_color(rgb(p.git_deleted))
-                .child(error.clone())
-                .into_any_element(),
+            Listing::Failed(error) => dialog::error(error.clone()).into_any_element(),
             Listing::Ready(all) if all.is_empty() => note("Nenhuma subpasta encontrada.".into()).into_any_element(),
             Listing::Ready(all) => {
                 let open = all.iter().filter(|c| !c.listed).count();
@@ -227,16 +229,15 @@ impl Render for BatchForm {
                             }),
                     );
                 }
-                // The modal's fill hides unchecked boxes; the panel fill shows them.
+                // On the dialog's own fill: unchecked boxes keep a visible edge.
                 div()
                     .flex()
                     .flex_col()
                     .gap(px(8.))
-                    .p(px(10.))
+                    .p(px(12.))
                     .rounded(px(8.))
                     .border_1()
                     .border_color(rgb(p.line))
-                    .bg(rgb(p.panel))
                     .child(toggle_all)
                     .child(div().h(px(1.)).bg(rgb(p.line)))
                     .child(rows)
@@ -252,47 +253,24 @@ impl Render for BatchForm {
         div()
             .flex()
             .flex_col()
-            .text_color(rgb(p.text))
+            .child(dialog::header(
+                "icons/folders.svg",
+                Tone::Accent,
+                "Adicionar vários projetos",
+                "Cada subpasta marcada vira um projeto.",
+                Some(Box::new(|_, w, cx| modal::cancel(w, cx))),
+            ))
             .child(
-                div()
-                    .p(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Adicionar vários projetos"))
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(rgb(p.muted))
-                            .child("Cada subpasta marcada vira um projeto."),
-                    ),
+                dialog::body()
+                    .child(dialog::field("Pasta principal", folder))
+                    .child(dialog::field(
+                        "Workspace",
+                        dialog::well(Select::new(&self.workspace)).menu_max_h(px(240.)).accessibility_label("Workspace"),
+                    ))
+                    .child(dialog::field("Subpastas", list)),
             )
             .child(
-                div()
-                    .px(px(20.))
-                    .pb(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(label("Pasta principal"))
-                    .child(folder)
-                    .child(div().h(px(8.)))
-                    .child(label("Workspace"))
-                    .child(Select::new(&self.workspace).menu_max_h(px(240.)).accessibility_label("Workspace"))
-                    .child(div().h(px(8.)))
-                    .child(label("Subpastas"))
-                    .child(list),
-            )
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(rgb(p.line))
-                    .px(px(20.))
-                    .py(px(12.))
-                    .flex()
-                    .justify_end()
-                    .items_center()
-                    .gap(px(8.))
+                dialog::footer()
                     .child(
                         Button::new("batch-cancel")
                             .ghost()

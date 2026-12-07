@@ -3,16 +3,18 @@
 //! branch starts from a base that defaults to the remote's default branch.
 use crate::{
     Phoenix,
+    dialog::{self, Tone},
     modal::confirm,
     repository::{checkout_guard, run, text},
     tabs::{Content, RemovalPlan, RemovalTarget},
     theme::*,
-    workspace::{action, folder_name, primary_action},
+    workspace::folder_name,
 };
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    IndexPath,
+    Disableable, IndexPath,
+    button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     searchable_list::SearchableVec,
     select::{Select, SelectState},
@@ -648,57 +650,7 @@ impl Phoenix {
     /// The scrim and "Criar worktree" dialog while it is open.
     pub fn creator_overlay(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let c = self.creator.as_ref()?;
-        let field = |label: &'static str, control: AnyElement| {
-            div()
-                .flex()
-                .flex_col()
-                .gap(px(6.))
-                .child(
-                    div()
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(palette().muted))
-                        .child(label),
-                )
-                .child(control)
-        };
-        let close = div()
-            .id("worktree-dialog-close")
-            .role(Role::Button)
-            .aria_label("Fechar")
-            .size(px(28.))
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(7.))
-            .cursor_pointer()
-            .hover(|s| s.bg(rgb(palette().selected)))
-            .on_click(cx.listener(|v, _, w, cx| v.close_creator(w, cx)))
-            .child(svg().path("icons/x.svg").size(px(16.)).text_color(rgb(palette().muted)));
-        let header = div()
-            .flex()
-            .items_start()
-            .justify_between()
-            .child(
-                div()
-                    .flex()
-                    .flex_col()
-                    .gap(px(4.))
-                    .child(
-                        div()
-                            .text_size(px(16.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .child("Criar worktree"),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(12.))
-                            .text_color(rgb(palette().faint))
-                            .child(format!("Projeto: {}", self.prefs.project_name(&c.project))),
-                    ),
-            )
-            .child(close);
-        let base = Select::new(&c.base)
+        let base = dialog::well(Select::new(&c.base))
             .placeholder(if c.loading {
                 "Carregando branches…"
             } else {
@@ -707,18 +659,15 @@ impl Phoenix {
             .search_placeholder("Filtrar branches")
             .menu_max_h(px(260.))
             .accessibility_label("Branch base");
-        let pick = div()
+        let pick = dialog::well(div())
             .id("worktree-location-pick")
             .role(Role::Button)
             .aria_label("Escolher pasta")
-            .size(px(34.))
+            .size(px(36.))
             .flex_none()
             .flex()
             .items_center()
             .justify_center()
-            .rounded(px(7.))
-            .border_1()
-            .border_color(rgb(palette().line))
             .cursor_pointer()
             .hover(|s| s.bg(rgb(palette().selected)))
             .on_click(cx.listener(|v, _, w, cx| v.pick_location(w, cx)))
@@ -732,27 +681,9 @@ impl Phoenix {
             .flex()
             .items_center()
             .gap(px(8.))
-            .child(div().flex_1().min_w_0().child(Input::new(&c.location)))
+            .child(div().flex_1().min_w_0().child(dialog::well(Input::new(&c.location))))
             .child(pick);
-        let footer = div()
-            .flex()
-            .items_center()
-            .justify_end()
-            .gap(px(8.))
-            .child(action(
-                "worktree-cancel",
-                "Cancelar",
-                cx.listener(|v, _, w, cx| v.close_creator(w, cx)),
-            ))
-            .child(
-                primary_action(
-                    "worktree-create",
-                    if c.busy { "Criando…" } else { "Criar" },
-                    cx.listener(|v, _, w, cx| v.create_tree(w, cx)),
-                )
-                .aria_description("Atalho: Ctrl+Enter"),
-            );
-        let dialog = div()
+        let panel = div()
             .id("worktree-dialog")
             .role(Role::Dialog)
             .aria_label("Criar worktree")
@@ -769,31 +700,43 @@ impl Phoenix {
                 cx.stop_propagation();
             }))
             .w_full()
-            .max_w(px(480.))
-            .flex()
-            .flex_col()
-            .gap(px(16.))
-            .p(px(20.))
-            .rounded(px(14.))
-            .border_1()
-            .border_color(rgb(palette().line))
-            .bg(rgb(palette().raised))
-            .shadow_lg()
-            .text_size(px(13.))
-            .child(header)
-            .child(field("Nome", Input::new(&c.name).into_any_element()))
-            .child(field("Criar a partir de", base.into_any_element()))
-            .child(field("Local", location.into_any_element()))
-            .when_some(c.error.clone(), |d, error| {
-                d.child(
-                    div()
-                        .text_size(px(12.))
-                        .line_height(px(18.))
-                        .text_color(rgb(palette().git_deleted))
-                        .child(error),
-                )
-            })
-            .child(footer);
+            .max_w(px(500.))
+            .child(
+                dialog::surface(px(500.))
+                    .child(dialog::header(
+                        "icons/git-branch-plus.svg",
+                        Tone::Accent,
+                        "Criar worktree",
+                        format!("Uma nova branch em outra pasta de {}.", self.prefs.project_name(&c.project)),
+                        Some(Box::new(cx.listener(|v, _, w, cx| v.close_creator(w, cx)))),
+                    ))
+                    .child(
+                        dialog::body()
+                            .child(dialog::field("Nome", dialog::well(Input::new(&c.name))))
+                            .child(dialog::field("Criar a partir de", base))
+                            .child(dialog::field("Local", location))
+                            .when_some(c.error.clone(), |d, error| d.child(dialog::error(error))),
+                    )
+                    .child(
+                        dialog::footer()
+                            .child(
+                                Button::new("worktree-cancel")
+                                    .ghost()
+                                    .label("Cancelar")
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|v, _, w, cx| v.close_creator(w, cx))),
+                            )
+                            .child(
+                                Button::new("worktree-create")
+                                    .primary()
+                                    .label(if c.busy { "Criando…" } else { "Criar" })
+                                    .accessibility_label("Criar worktree (Ctrl+Enter)")
+                                    .disabled(c.busy)
+                                    .cursor_pointer()
+                                    .on_click(cx.listener(|v, _, w, cx| v.create_tree(w, cx))),
+                            ),
+                    ),
+            );
         Some(
             div()
                 .id("worktree-scrim")
@@ -805,7 +748,7 @@ impl Phoenix {
                 .justify_center()
                 .p_4()
                 .bg(rgba(palette().scrim))
-                .child(dialog),
+                .child(panel),
         )
     }
 }

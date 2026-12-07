@@ -1,5 +1,8 @@
 //! In-app modal dialogs share a scrim and restore focus to the workspace on close.
-use crate::theme::*;
+use crate::{
+    dialog::{self, Tone},
+    theme::*,
+};
 use gpui::{prelude::*, *};
 use gpui_kit::component::FocusTrapElement;
 
@@ -102,31 +105,30 @@ fn button(id: &'static str, label: SharedString) -> Stateful<Div> {
 }
 
 fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
-    let (badge, glyph, tint) = if pending.destructive {
-        (palette().danger_badge, "icons/triangle-alert.svg", palette().danger_ink)
+    let p = palette();
+    let (glyph, tone) = if pending.destructive {
+        ("icons/triangle-alert.svg", Tone::Danger)
     } else {
-        (palette().accent_soft, "icons/info.svg", palette().accent)
+        ("icons/info.svg", Tone::Accent)
     };
     let confirm = button("modal-confirm", pending.action.clone())
         .on_click(|_, w, cx| close(true, w, cx))
         .map(|b| {
             if pending.destructive {
-                b.bg(rgb(palette().danger_fill))
+                b.bg(rgb(p.danger_fill))
                     .text_color(rgb(0xffffff))
                     .hover(|s| s.bg(rgb(palette().danger_hover)))
             } else {
-                b.bg(rgb(palette().primary))
-                    .text_color(rgb(palette().button_text()))
+                b.bg(rgb(p.primary))
+                    .text_color(rgb(p.button_text()))
                     .hover(|s| s.bg(rgb(palette().primary_hover)))
             }
         });
     let cancel = button("modal-cancel", "Cancelar".into())
-        .border_1()
-        .border_color(rgb(palette().line))
-        .bg(rgb(palette().selected))
-        .text_color(rgb(palette().text))
-        .hover(|s| s.bg(rgb(palette().selected_hover)))
+        .text_color(rgb(p.text))
+        .hover(|s| s.bg(rgb(palette().raised)))
         .on_click(|_, w, cx| close(false, w, cx));
+    let close_button: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Box::new(|_, w, cx| close(false, w, cx));
     div()
         .id("modal")
         .role(Role::AlertDialog)
@@ -147,67 +149,15 @@ fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
         })
         .w_full()
         .max_w(px(440.))
-        .flex()
-        .flex_col()
-        .rounded(px(14.))
-        .border_1()
-        .border_color(rgb(palette().line))
-        .bg(rgb(palette().raised))
-        .shadow_lg()
         .child(
-            div()
-                .flex()
-                .gap(px(14.))
-                .p(px(20.))
-                .child(
-                    div()
-                        .size(px(36.))
-                        .flex_none()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .rounded(px(10.))
-                        .bg(rgb(badge))
-                        .child(svg().path(glyph).size(px(18.)).text_color(rgb(tint))),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(6.))
-                        .child(
-                            div()
-                                .text_size(px(16.))
-                                .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(palette().text))
-                                .child(pending.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.))
-                                .line_height(px(20.))
-                                .text_color(rgb(palette().muted))
-                                .child(pending.detail.clone()),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .flex()
-                .justify_end()
-                .gap(px(8.))
-                .px(px(20.))
-                .pb(px(20.))
-                .child(cancel)
-                .child(confirm),
+            dialog::surface(px(440.))
+                .child(dialog::header(glyph, tone, pending.title.clone(), pending.detail.clone(), Some(close_button)))
+                .child(dialog::footer().child(cancel).child(confirm)),
         )
 }
 
 pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
     let pending = cx.global::<Modal>().0.as_ref()?;
-    let p = palette();
     let dialog = match &pending.content {
         Content::Confirm(question) => confirmation(question, &pending.focus).into_any_element(),
         Content::Form { title, width, view } => div()
@@ -219,10 +169,8 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
                     cx.stop_propagation();
                 }
             })
-            .w_full().max_w(*width).rounded(px(12.)).border_1()
-            .border_color(rgb(if p.light { p.line } else { p.faint }))
-            .bg(rgb(if p.light { p.panel } else { p.selected })).shadow_lg()
-            .child(view.clone())
+            .w_full().max_w(*width)
+            .child(dialog::surface(*width).child(view.clone()))
             .focus_trap("modal-form-scope", &pending.focus)
             .into_any_element(),
     };

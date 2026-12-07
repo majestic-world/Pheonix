@@ -5,6 +5,7 @@
 use crate::{
     Phoenix, Session,
     chat::process::Job,
+    dialog::{self, Tone},
     modal, shell,
     tabs::{Content, Tab},
     theme::palette,
@@ -676,7 +677,6 @@ impl Render for RunForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
         let config = self.config(cx);
-        let label = |text: &'static str| div().text_size(px(12.)).text_color(rgb(p.muted)).child(text);
         let suggestions = self.detected.tasks(config.tool);
         let chips = div().flex().flex_wrap().gap(px(6.)).children(suggestions.into_iter().enumerate().map(|(ix, task)| {
             let chosen = task == config.task;
@@ -684,16 +684,16 @@ impl Render for RunForm {
                 .id(("run-task", ix))
                 .role(Role::Button)
                 .aria_label(format!("Usar a tarefa {task}"))
-                .px(px(8.))
-                .py(px(2.))
+                .px(px(9.))
+                .py(px(3.))
                 .rounded(px(6.))
                 .border_1()
-                .bg(rgb(p.panel))
-                .border_color(if chosen { rgb(p.accent).into() } else { transparent_black() })
+                .bg(rgb(if chosen { p.accent_soft } else { p.raised }))
+                .border_color(rgb(if chosen { p.accent } else { p.line }))
                 .text_size(px(12.))
-                .text_color(rgb(if chosen { p.text } else { p.muted }))
+                .text_color(rgb(if chosen { p.accent } else { p.muted }))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(p.line)))
+                .hover(|s| s.bg(rgb(palette().selected)))
                 .child(task.clone())
                 .on_click(cx.listener(move |form, _, w, cx| {
                     form.task.update(cx, |s, cx| s.set_value(task.clone(), w, cx));
@@ -705,63 +705,45 @@ impl Render for RunForm {
         div()
             .flex()
             .flex_col()
-            .text_color(rgb(p.text))
+            .child(dialog::header(
+                "icons/bug.svg",
+                Tone::Accent,
+                title,
+                "F1 executa a configuração ativa do projeto na pasta aberta.",
+                Some(Box::new(|_, w, cx| modal::cancel(w, cx))),
+            ))
             .child(
-                div()
-                    .p(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(title))
-                    .child(
+                dialog::body()
+                    .child(dialog::field(
+                        "Ferramenta",
+                        dialog::well(Select::new(&self.tool)).menu_max_h(px(260.)).accessibility_label("Ferramenta"),
+                    ))
+                    .child(dialog::field(
+                        "Tarefa",
                         div()
-                            .text_size(px(13.))
-                            .text_color(rgb(p.muted))
-                            .child("F1 executa a configuração ativa do projeto na pasta aberta."),
-                    ),
-            )
-            .child(
-                div()
-                    .px(px(20.))
-                    .pb(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(label("Ferramenta"))
-                    .child(Select::new(&self.tool).menu_max_h(px(260.)).accessibility_label("Ferramenta"))
-                    .child(div().h(px(8.)))
-                    .child(label("Tarefa"))
-                    // The modal's fill hides the fields' borders; the panel fill shows them.
-                    .child(Input::new(&self.task).bg(rgb(p.panel)).aria_label("Tarefa"))
-                    .child(chips)
-                    .child(div().h(px(8.)))
-                    .child(label("Nome"))
-                    .child(Input::new(&self.name).bg(rgb(p.panel)).aria_label("Nome"))
-                    .child(
+                            .flex()
+                            .flex_col()
+                            .gap(px(8.))
+                            .child(dialog::well(Input::new(&self.task)).aria_label("Tarefa"))
+                            .child(chips),
+                    ))
+                    .child(dialog::field(
+                        "Nome",
                         div()
-                            .pt(px(6.))
-                            .text_size(px(12.))
-                            .text_color(rgb(p.faint))
-                            .child(if line.is_empty() {
+                            .flex()
+                            .flex_col()
+                            .gap(px(6.))
+                            .child(dialog::well(Input::new(&self.name)).aria_label("Nome"))
+                            .child(dialog::hint(if line.is_empty() {
                                 config.tool.placeholder().to_owned()
                             } else {
                                 format!("Executa: {line}")
-                            }),
-                    )
-                    .when_some(self.error, |d, error| {
-                        d.child(div().text_size(px(12.)).text_color(rgb(p.git_deleted)).child(error))
-                    }),
+                            })),
+                    ))
+                    .when_some(self.error, |d, error| d.child(dialog::error(error))),
             )
             .child(
-                div()
-                    .border_t_1()
-                    .border_color(rgb(p.line))
-                    .px(px(20.))
-                    .py(px(12.))
-                    .flex()
-                    .justify_end()
-                    .items_center()
-                    .gap(px(8.))
+                dialog::footer()
                     .child(
                         Button::new("run-cancel")
                             .ghost()

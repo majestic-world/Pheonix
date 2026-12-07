@@ -1,5 +1,5 @@
 use super::Review;
-use crate::{modal, repository::{self, Snapshot}, theme::palette, workspace::{Entry, menu_entry}};
+use crate::{dialog::{self, Tone}, modal, repository::{self, Snapshot}, theme::palette, workspace::{Entry, menu_entry}};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     Disableable,
@@ -162,28 +162,28 @@ impl MergeForm {
 impl Render for MergeForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
+        let close: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Box::new(|_, w, cx| modal::cancel(w, cx));
         if let Some(status) = &self.status {
-            return div().flex().flex_col().text_color(rgb(p.text))
-                .child(div().p(px(20.)).flex().flex_col().gap(px(12.))
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Merge local"))
+            return div().flex().flex_col()
+                .child(dialog::header("icons/git-merge.svg", Tone::Accent, "Merge local",
+                    "Resultado da verificação e do merge.", Some(close)))
+                .child(dialog::body()
                     .child(div().id("merge-result").role(Role::Status).aria_label(status.clone())
-                        .max_h(px(220.)).overflow_y_scrollbar().child(status.clone())))
-                .child(div().border_t_1().border_color(rgb(p.line)).px(px(20.)).py(px(12.)).flex().justify_end()
+                        .max_h(px(220.)).overflow_y_scrollbar().line_height(px(19.)).child(status.clone())))
+                .child(dialog::footer()
                     .child(Button::new("close-merge").primary().label("Fechar").accessibility_label("Fechar resultado do merge")
                         .cursor_pointer().track_focus(&self.cancel_focus).on_click(|_, w, cx| modal::cancel(w, cx))));
         }
         let available = choices(&self.source, self.review.read(cx), cx);
         let source = self.source.current_branch();
         let picker_enabled = can_pick(available);
-        let label = |text: &'static str| div().text_size(px(12.))
-            .text_color(rgb(p.muted)).child(text);
         let target = self.target.validate(available);
         let can_submit = target.is_some();
-        let picker = Button::new("git-merge-target").w_full().min_w_0()
+        let picker = dialog::well(Button::new("git-merge-target").w_full().min_w_0()
             .label(target.unwrap_or("Escolher branch").to_owned()).dropdown_caret(true)
             .accessibility_label(format!("Destino: {}", target.unwrap_or("Escolher branch")))
             .track_focus(&self.picker_focus)
-            .disabled(!picker_enabled);
+            .disabled(!picker_enabled));
         let picker = if picker_enabled || self.picker_open {
             let view = cx.weak_entity();
             let on_change = view.clone();
@@ -228,23 +228,19 @@ impl Render for MergeForm {
             .disabled(!can_submit)
             .when(can_submit, |button| button.cursor_pointer())
             .on_click(cx.listener(|form, _, w, cx| form.submit(w, cx)));
-        div().flex().flex_col().text_color(rgb(p.text))
-            .child(div().p(px(20.)).flex().flex_col().gap(px(6.))
-                .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Merge local"))
-                .child(div().text_size(px(13.)).text_color(rgb(p.muted))
-                    .child("Integre os commits da origem sem trocar de branch ou fazer push.")))
-            .child(div().px(px(20.)).pb(px(20.)).flex().flex_col().gap(px(6.))
-                .child(label("Origem"))
-                .child(div().flex().items_center().gap(px(8.)).min_w_0().pb(px(8.))
-                    .child(svg().path("icons/git-branch.svg").size(px(15.)).flex_none().text_color(rgb(p.muted)))
-                    .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
-                        .child(source.unwrap_or("HEAD desconectado").to_owned())))
-                .child(label("Destino"))
-                .child(picker)
-                .child(div().text_size(px(12.)).text_color(rgb(p.muted))
-                    .child(self.target.hint(available))))
-            .child(div().border_t_1().border_color(rgb(p.line)).px(px(20.)).py(px(12.))
-                .flex().justify_end().items_center().gap(px(8.))
+        let origin = dialog::well(div()).flex().items_center().gap(px(9.)).h(px(36.)).px(px(12.)).min_w_0()
+            .child(svg().path("icons/git-branch.svg").size(px(15.)).flex_none().text_color(rgb(p.muted)))
+            .child(div().min_w_0().truncate().font_weight(FontWeight::MEDIUM)
+                .child(source.unwrap_or("HEAD desconectado").to_owned()));
+        div().flex().flex_col()
+            .child(dialog::header("icons/git-merge.svg", Tone::Accent, "Merge local",
+                "Integre os commits da origem sem trocar de branch ou fazer push.", Some(close)))
+            .child(dialog::body()
+                .child(dialog::field("Origem", origin))
+                .child(dialog::field("Destino", div().flex().flex_col().gap(px(7.))
+                    .child(picker)
+                    .child(dialog::hint(self.target.hint(available))))))
+            .child(dialog::footer()
                 .child(Button::new("cancel-merge").ghost().label("Cancelar").cursor_pointer().track_focus(&self.cancel_focus)
                     .on_click(|_, w, cx| modal::cancel(w, cx)))
                 .child(submit))

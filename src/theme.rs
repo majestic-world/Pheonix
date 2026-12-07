@@ -330,7 +330,8 @@ impl AppearanceTheme {
             t.muted_foreground = rgb(p.muted).into();
             t.border = rgb(p.line).into();
             t.input = rgb(p.input).into();
-            t.ring = rgb(p.ring).into();
+            // A translucent ring: still clear on focus, never a hard white edge on light accents.
+            t.ring = rgba(p.ring << 8 | 0x8c).into();
             t.selection = rgba(p.accent << 8 | 0x38).into();
             t.popover = rgb(p.raised).into();
             t.popover_foreground = rgb(p.text).into();

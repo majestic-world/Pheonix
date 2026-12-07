@@ -3,7 +3,12 @@
 use super::{
     Entry, Preferences, button, folder_name, live_count, menu_entry, project_places, small_button, wash,
 };
-use crate::{Phoenix, modal, theme::palette};
+use crate::{
+    Phoenix,
+    dialog::{self, Tone},
+    modal,
+    theme::palette,
+};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
@@ -93,6 +98,7 @@ type Submit = Box<dyn Fn(&mut Phoenix, &str, &mut Window, &mut Context<Phoenix>)
 struct NameForm {
     owner: WeakEntity<Phoenix>,
     title: &'static str,
+    glyph: &'static str,
     detail: SharedString,
     action: &'static str,
     input: Entity<InputState>,
@@ -117,42 +123,23 @@ impl NameForm {
 
 impl Render for NameForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let p = palette();
         div()
             .flex()
             .flex_col()
-            .text_color(rgb(p.text))
+            .child(dialog::header(
+                self.glyph,
+                Tone::Accent,
+                self.title,
+                self.detail.clone(),
+                Some(Box::new(|_, w, cx| modal::cancel(w, cx))),
+            ))
             .child(
-                div()
-                    .p(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.))
-                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child(self.title))
-                    .child(div().text_size(px(13.)).text_color(rgb(p.muted)).child(self.detail.clone())),
+                dialog::body()
+                    .child(dialog::field("Nome", dialog::well(Input::new(&self.input)).aria_label("Nome")))
+                    .when_some(self.error, |d, error| d.child(dialog::error(error))),
             )
             .child(
-                div()
-                    .px(px(20.))
-                    .pb(px(20.))
-                    .flex()
-                    .flex_col()
-                    .gap(px(8.))
-                    .child(Input::new(&self.input).aria_label("Nome"))
-                    .when_some(self.error, |d, error| {
-                        d.child(div().text_size(px(12.)).text_color(rgb(p.git_deleted)).child(error))
-                    }),
-            )
-            .child(
-                div()
-                    .border_t_1()
-                    .border_color(rgb(p.line))
-                    .px(px(20.))
-                    .py(px(12.))
-                    .flex()
-                    .justify_end()
-                    .items_center()
-                    .gap(px(8.))
+                dialog::footer()
                     .child(
                         Button::new("name-cancel")
                             .ghost()
@@ -174,6 +161,7 @@ impl Render for NameForm {
 /// What a name dialog shows before the user types.
 struct Ask {
     title: &'static str,
+    glyph: &'static str,
     detail: String,
     placeholder: String,
     value: String,
@@ -197,6 +185,7 @@ impl Phoenix {
         let form = cx.new(|cx| NameForm {
             owner,
             title: ask.title,
+            glyph: ask.glyph,
             detail: ask.detail.into(),
             action: ask.action,
             _enter: cx.subscribe_in(&input, w, |form: &mut NameForm, _, e: &InputEvent, w, cx| {
@@ -219,6 +208,7 @@ impl Phoenix {
     pub(super) fn ask_project_name(&mut self, root: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         let ask = Ask {
             title: "Renomear projeto",
+            glyph: "icons/pencil.svg",
             detail: format!("Só o nome no painel muda; a pasta {} continua a mesma.", folder_name(&root)),
             placeholder: folder_name(&root),
             value: self.prefs.project_name(&root),
@@ -247,6 +237,7 @@ impl Phoenix {
         };
         let ask = Ask {
             title: "Novo workspace",
+            glyph: "icons/layers-plus.svg",
             detail,
             placeholder: "Nome do workspace".into(),
             value: String::new(),
@@ -266,6 +257,7 @@ impl Phoenix {
     fn ask_workspace_name(&mut self, old: String, w: &mut Window, cx: &mut Context<Self>) {
         let ask = Ask {
             title: "Renomear workspace",
+            glyph: "icons/layers.svg",
             detail: "Os projetos continuam nele.".into(),
             placeholder: "Nome do workspace".into(),
             value: old.clone(),

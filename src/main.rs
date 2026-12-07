@@ -5,6 +5,7 @@ mod changes;
 mod chat;
 mod chat_image;
 mod chat_view;
+mod dialog;
 mod document;
 mod chrome;
 mod explorer;
