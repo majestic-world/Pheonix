@@ -68,6 +68,8 @@ struct Phoenix {
     terminal_links: surface::TerminalLinks,
     wheel: surface::WheelAccumulator,
     scrollbar: surface::TerminalScrollbar,
+    /// Visible terminal cells copied each frame, kept to reuse the allocation.
+    terminal_frame: Vec<alacritty_terminal::grid::Indexed<alacritty_terminal::term::cell::Cell>>,
     prefs: workspace::Preferences,
     tabs: Vec<tabs::Tab>,
     parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
@@ -434,6 +436,7 @@ fn main() {
                         terminal_links: surface::TerminalLinks::default(),
                         wheel: Default::default(),
                         scrollbar: Default::default(),
+                        terminal_frame: Vec::new(),
                     };
                     phoenix.load_all_trees(cx);
                     phoenix

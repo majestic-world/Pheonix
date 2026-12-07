@@ -823,8 +823,28 @@ impl Phoenix {
                                 }
                                 v.size = size;
                             }
-                            let Some(s) = v.session() else { return };
-                            let t = s.grid.lock().unwrap();
+                            let mut frame = std::mem::take(&mut v.terminal_frame);
+                            frame.clear();
+                            let Some(s) = v.session() else {
+                                v.terminal_frame = frame;
+                                return;
+                            };
+                            // Copy the visible cells and release the grid at once: the reader
+                            // thread parses program output under the same lock.
+                            let (offset, selection, cursor, term_colors, screen, history) = {
+                                let t = s.grid.lock().unwrap();
+                                let content = t.renderable_content();
+                                let state = (
+                                    content.display_offset,
+                                    content.selection,
+                                    content.mode.contains(TermMode::SHOW_CURSOR).then_some(content.cursor.point),
+                                    *content.colors,
+                                    t.screen_lines(),
+                                    t.grid().history_size(),
+                                );
+                                frame.extend(content.display_iter.map(|it| Indexed { point: it.point, cell: it.cell.clone() }));
+                                state
+                            };
                             let scale = w.scale_factor();
                             let snap = |p: Pixels| px((f32::from(p) * scale).round() / scale);
                             // Adjacent rectangles must share a physical pixel edge, even at
@@ -838,22 +858,16 @@ impl Phoenix {
                             let at = |col: usize, row: i32| {
                                 b.origin + point(cw * col as f32, px(HEIGHT) * row as f32)
                             };
-                            let content = t.renderable_content();
                             let p = palette();
-                            let resolve = |c| color(c, &p, content.colors);
-                            let offset = content.display_offset as i32;
-                            let selection = content.selection;
-                            let cursor = content
-                                .mode
-                                .contains(TermMode::SHOW_CURSOR)
-                                .then_some(content.cursor.point);
-                            let colors = |it: &Indexed<&Cell>| {
+                            let resolve = |c| color(c, &p, &term_colors);
+                            let offset = offset as i32;
+                            let colors = |it: &Indexed<Cell>| {
                                 let (fg, bg) = if it.cell.flags.contains(Flags::INVERSE) {
                                     (it.cell.bg, it.cell.fg)
                                 } else {
                                     (it.cell.fg, it.cell.bg)
                                 };
-                                let (mut fg, mut bg) = cell_colors(fg, bg, &p, content.colors);
+                                let (mut fg, mut bg) = cell_colors(fg, bg, &p, &term_colors);
                                 if it.cell.flags.contains(Flags::DIM) {
                                     fg = faint(fg, bg);
                                 }
@@ -879,10 +893,10 @@ impl Phoenix {
                                     rgb(bg),
                                 ))
                             };
-                            for it in content.display_iter {
+                            for it in &frame {
                                 let row = it.point.line.0 + offset;
                                 let col = it.point.column.0;
-                                let (_, bg) = colors(&it);
+                                let (_, bg) = colors(it);
                                 if let Some((r, _, end, c)) = &mut band
                                     && (*r, *end, *c) == (row, col, bg)
                                 {
@@ -913,11 +927,11 @@ impl Phoenix {
                                 )
                             };
                             let highlighted = v.terminal_links.highlighted();
-                            for it in t.renderable_content().display_iter {
-                                let cell = it.cell;
+                            for it in &frame {
+                                let cell = &it.cell;
                                 let col = it.point.column.0;
                                 let row = it.point.line.0 + offset;
-                                let (fg, _) = colors(&it);
+                                let (fg, _) = colors(it);
                                 if let Some((line, link)) = highlighted
                                     && line == it.point.line
                                     && link.columns.contains(&col)
@@ -993,8 +1007,7 @@ impl Phoenix {
                             if let Some(done) = batch {
                                 flush(done, w, cx);
                             }
-                            let (screen, history) = (t.screen_lines(), t.grid().history_size());
-                            drop(t);
+                            v.terminal_frame = frame;
                             v.scrollbar.paint(b, screen, history, offset as usize, p.ring, w);
                         });
                     },

@@ -47,3 +47,8 @@ embed-resource = "3"
 
 [profile.dev]
 debug = 0
+
+# Runtime speed and memory over build time and binary size.
+[profile.release]
+lto = "fat"
+codegen-units = 1
