@@ -552,11 +552,11 @@ impl Phoenix {
         let p = palette();
         let glyph = |color: u32| svg().path("icons/play.svg").size(px(15.)).flex_none().text_color(rgb(color));
         let icon = match run.map(|run| (run.state, &run.spinner)) {
-            Some((state @ (RunState::Starting | RunState::Running), spinner)) => {
-                let color = if state == RunState::Running { p.git_added } else { p.accent };
-                div().size(px(15.)).flex_none().text_color(rgb(color))
+            Some((RunState::Starting, spinner)) => {
+                div().size(px(15.)).flex_none().text_color(rgb(p.accent))
                     .child(spinner.clone().cached(StyleRefinement::default().size_full())).into_any_element()
             }
+            Some((RunState::Running | RunState::Finished, _)) => glyph(p.git_added).into_any_element(),
             Some((RunState::Failed(_), _)) => glyph(p.git_deleted).into_any_element(),
             _ => glyph(p.faint).into_any_element(),
         };
