@@ -2,7 +2,7 @@ use crate::{Phoenix, TOOLS, modal::confirm, theme::*, worktrees::ProjectListing}
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    Sizable,
+    Icon,
     color_picker::{ColorPicker, ColorPickerEvent, ColorPickerState},
     menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
     tooltip::Tooltip,
@@ -376,12 +376,11 @@ fn small_button(id: String, label: String, glyph: &'static str) -> Stateful<Div>
         .child(svg().path(glyph).size(px(14.)).text_color(rgb(palette().muted)))
 }
 
-/// A color per project from the theme's status inks, in list order, so neighboring groups
-/// never share one and each is recognizable at a glance.
-fn project_tint(index: usize) -> u32 {
-    let p = palette();
-    let inks = [p.git_renamed, p.git_added, p.git_conflict, p.git_modified, p.git_deleted];
-    inks[index % inks.len()]
+/// Ink for a project's initial on its tile: dark on light colors, white on dark ones.
+fn tile_ink(color: u32) -> u32 {
+    let channel = |shift: u32| f32::from((color >> shift & 255) as u8);
+    let brightness = 0.299 * channel(16) + 0.587 * channel(8) + 0.114 * channel(0);
+    if brightness > 150. { 0x1a1a1a } else { 0xffffff }
 }
 
 /// An opaque `0xRRGGBB` for a picked color.
@@ -553,10 +552,10 @@ impl Phoenix {
         }
     }
 
-    /// The color the rail shows for the project at `index`: the user's pick, else the
-    /// theme ink for its position.
-    fn project_color(&self, index: usize, root: &Path) -> u32 {
-        self.prefs.project_colors.get(root).copied().unwrap_or_else(|| project_tint(index))
+    /// The color the rail shows for a project: the user's pick, else the theme's accent,
+    /// the same for every project until the user picks one.
+    fn project_color(&self, root: &Path) -> u32 {
+        self.prefs.project_colors.get(root).copied().unwrap_or_else(|| palette().accent)
     }
 
     /// Keep one color picker per listed project, showing its current color. A theme change
@@ -564,8 +563,8 @@ impl Phoenix {
     pub(crate) fn sync_project_pickers(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let folders = &self.prefs.folders;
         self.project_pickers.retain(|root, _| folders.contains(root));
-        for (i, root) in self.prefs.folders.clone().into_iter().enumerate() {
-            let color = self.project_color(i, &root);
+        for root in self.prefs.folders.clone() {
+            let color = self.project_color(&root);
             if let Some(picker) = self.project_pickers.get(&root) {
                 if picker.read(cx).value().map(hex_color) != Some(color) {
                     picker.update(cx, |p, cx| p.set_value(rgb(color), w, cx));
@@ -751,7 +750,7 @@ impl Phoenix {
                 folder_name(path),
                 None,
                 Place::Folder,
-                project_tint(self.prefs.folders.len() + j),
+                palette().accent,
                 &running,
                 cx,
             ));
@@ -771,7 +770,7 @@ impl Phoenix {
         let name = folder_name(root);
         let open = !self.collapsed_projects.contains(root);
         let trees = self.project_trees.get(root).map(|listing| &listing.trees).filter(|trees| !trees.is_empty());
-        let tint = self.project_color(i, root);
+        let tint = self.project_color(root);
         // The project holds the open folder, and how many sessions run in its folders.
         let (mut active, mut live) = (false, 0);
         for (path, _) in project_places(root, trees.map(Vec::as_slice)) {
@@ -797,20 +796,43 @@ impl Phoenix {
                 }
                 cx.notify();
             }))
-            // A colored swatch names the group and picks its color; the project holding the
-            // open folder reads brighter.
+            // The project's initial on a tile of its color; clicking it picks another color.
             .children(self.project_pickers.get(root).map(|picker| {
+                let initial: String = name
+                    .chars()
+                    .find(|c| c.is_alphanumeric())
+                    .into_iter()
+                    .flat_map(char::to_uppercase)
+                    .collect();
                 div()
                     .id(format!("project-color-{i}"))
+                    .relative()
                     .flex_none()
-                    .flex()
-                    .items_center()
+                    .size(px(16.))
                     // Choosing a color must not also fold the project.
                     .on_click(|_, _, cx| cx.stop_propagation())
+                    // The picker's own trigger stays invisible underneath and takes the clicks;
+                    // the tile drawn over it has no hitbox of its own.
                     .child(
-                        ColorPicker::new(picker)
-                            .xsmall()
-                            .accessibility_label(format!("Cor do projeto {name}")),
+                        div().absolute().inset_0().child(
+                            ColorPicker::new(picker)
+                                .icon(Icon::empty().size(px(16.)))
+                                .accessibility_label(format!("Cor do projeto {name}")),
+                        ),
+                    )
+                    .child(
+                        div()
+                            .absolute()
+                            .inset_0()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .rounded(px(4.))
+                            .bg(rgb(tint))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(rgb(tile_ink(tint)))
+                            .child(initial),
                     )
             }))
             .child(
@@ -899,6 +921,16 @@ impl Phoenix {
                     Entry::Normal,
                     Box::new(|_, root, _, cx| {
                         cx.write_to_clipboard(ClipboardItem::new_string(root.display().to_string()))
+                    }),
+                ))
+                .item(item(
+                    "Mudar cor…",
+                    "icons/palette.svg",
+                    Entry::Normal,
+                    Box::new(|v, root, _, cx| {
+                        if let Some(picker) = v.project_pickers.get(root) {
+                            picker.update(cx, |p, cx| p.set_open(true, cx));
+                        }
                     }),
                 ))
                 .when(custom, |menu| {
