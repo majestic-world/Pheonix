@@ -6,7 +6,7 @@ use crate::{
     Phoenix, TOOLS,
     shell::{self, Family},
     theme::*,
-    workspace::{action, primary_action},
+    workspace::{self, action, primary_action},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::color_picker::{ColorPickerState, ColorSelect};
@@ -506,7 +506,10 @@ impl Phoenix {
                                 div()
                                     .text_size(px(13.))
                                     .text_color(rgb(palette().muted))
-                                    .child("Salvas automaticamente em %LOCALAPPDATA%\\Phoenix IDE\\projects.json."),
+                                    .child(match workspace::Preferences::path() {
+                                        Ok(path) => format!("Salvas automaticamente em {}.", path.display()),
+                                        Err(error) => format!("Preferências indisponíveis: {error:#}"),
+                                    }),
                             ),
                     )
                     .child(self.agent_mode_card(cx))

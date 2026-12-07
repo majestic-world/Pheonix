@@ -15,6 +15,7 @@ use std::{
     io::ErrorKind,
     ops::{Deref, DerefMut},
     path::{Path, PathBuf},
+    sync::LazyLock,
 };
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -89,6 +90,35 @@ fn read_programs<'de, D: serde::Deserializer<'de>>(
     Ok(std::array::from_fn(|_| saved.next().flatten()))
 }
 
+static PROFILE: LazyLock<Option<PathBuf>> = LazyLock::new(|| {
+    let root = PathBuf::from(env::var_os("LOCALAPPDATA")?).join("Phoenix IDE");
+    let exe = env::current_exe().ok()?;
+    let dir = match build_profile(&exe, Path::new(env!("CARGO_MANIFEST_DIR"))) {
+        Some(name) => root.join("builds").join(name),
+        None => root,
+    };
+    Some(dir.join("projects.json"))
+});
+
+/// A build run from inside the checkout that compiled it (`make run`, `make dev`) gets a
+/// profile of its own, named after the checkout and its build folder and keyed by the
+/// executable's path, so its projects never mix with the installed Phoenix's or with other
+/// builds'. Any executable elsewhere, such as the installed one, uses the main profile.
+fn build_profile(exe: &Path, checkout: &Path) -> Option<String> {
+    // Windows paths ignore case; the same build must not get two profiles.
+    let lower = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let exe_key = lower(exe);
+    if !exe_key.starts_with(lower(checkout)) {
+        return None;
+    }
+    // FNV-1a: unlike `DefaultHasher`, stable across Rust releases.
+    let hash = exe_key.as_os_str().as_encoded_bytes().iter()
+        .fold(0xcbf2_9ce4_8422_2325_u64, |h, b| (h ^ u64::from(*b)).wrapping_mul(0x100_0000_01b3));
+    let name = |p: &Path| p.file_name().map_or_else(|| "build".to_owned(), |n| n.to_string_lossy().into_owned());
+    let build = exe.parent().map_or_else(|| "build".to_owned(), name);
+    Some(format!("{}-{build}-{:08x}", name(checkout), hash as u32))
+}
+
 impl Preferences {
     pub fn worktree_base(&self) -> PathBuf {
         self.worktree_root.clone().unwrap_or_else(|| {
@@ -98,16 +128,13 @@ impl Preferences {
                 .join("phoenix")
         })
     }
-    fn path() -> Result<PathBuf> {
-        Ok(
-            PathBuf::from(env::var_os("LOCALAPPDATA").context("LOCALAPPDATA indisponível")?)
-                .join("Phoenix IDE")
-                .join("projects.json"),
-        )
+    /// Where this executable keeps its preferences; see [`build_profile`].
+    pub(crate) fn path() -> Result<&'static Path> {
+        PROFILE.as_deref().context("LOCALAPPDATA ou o caminho do executável indisponível")
     }
 
     pub fn load() -> Result<Self> {
-        Self::read(&Self::path()?)
+        Self::read(Self::path()?)
     }
 
     fn read(path: &Path) -> Result<Self> {
@@ -217,7 +244,7 @@ impl Profile {
     /// Whether `command` may start with full access, read from the profile as it is now:
     /// another instance may have revoked it. An unreadable profile grants nothing.
     pub(crate) fn has_full_access(&mut self, command: &str) -> bool {
-        let Ok(latest) = Preferences::path().and_then(|path| Preferences::read(&path)) else {
+        let Ok(latest) = Preferences::path().and_then(Preferences::read) else {
             return false;
         };
         self.adopt_full_access(latest.full_access_agents);
@@ -1269,10 +1296,26 @@ impl Phoenix {
 
 #[cfg(test)]
 mod tests {
-    use super::{Preferences, ProjectListing, exclusive_contexts, project_places};
+    use super::{Preferences, ProjectListing, build_profile, exclusive_contexts, project_places};
     use crate::worktrees::Tree;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn each_build_in_its_checkout_gets_its_own_profile_and_installed_ones_share_the_main() {
+        let checkout = Path::new(r"C:\src\Phoenix IDE\dev");
+        let fast = build_profile(&checkout.join(r"target\fast\phoenix.exe"), checkout).unwrap();
+        let debug = build_profile(&checkout.join(r"target\debug\phoenix.exe"), checkout).unwrap();
+        assert!(fast.starts_with("dev-fast-") && debug.starts_with("dev-debug-"));
+        let other = Path::new(r"C:\src\Phoenix IDE\feature");
+        let elsewhere = build_profile(&other.join(r"target\fast\phoenix.exe"), other).unwrap();
+        assert_ne!(fast[fast.len() - 8..], elsewhere[elsewhere.len() - 8..]);
+        let shouted = Path::new(r"C:\SRC\Phoenix IDE\DEV\target\fast\PHOENIX.exe");
+        assert_eq!(build_profile(shouted, checkout).as_deref(), Some(fast.as_str()));
+        let installed = Path::new(r"C:\Users\Dev\AppData\Local\Programs\Phoenix IDE\phoenix.exe");
+        assert_eq!(build_profile(installed, checkout), None);
+        assert_eq!(build_profile(Path::new(r"C:\src\Phoenix IDE\dev2\phoenix.exe"), checkout), None);
+    }
 
     #[test]
     fn concurrent_instances_keep_each_others_changes_and_revocations() {
