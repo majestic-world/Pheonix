@@ -137,7 +137,7 @@ function chatHover(win, find, get, marker, pid) {
 }
 
 // Replay a real ACP handshake offline, including a burst, a declined permission and cancellation.
-export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false, burstCancel=false, tracker=false, codexRecovery=false}={}) {
+export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false, burstCancel=false, tracker=false, codexRecovery=false, acpRecovery=false}={}) {
   const root = await mkdtemp(join(tmpdir(), 'Phoenix chat '));
   const profile = join(root, 'profile'), project = join(root, 'workspace');
   const settings = join(profile, 'Phoenix IDE', 'projects.json');
@@ -152,7 +152,7 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
   }
   const fixture = codexRecovery ? 'tests/fixtures/chat-codex.mjs' : 'tests/fixtures/chat-acp.mjs';
   await writeFile(shim, `@echo off\r\nnode.exe "${resolve(fixture)}" %*\r\n`);
-  await writeFile(settings, JSON.stringify({folders:[project],current:project,agent_chat:tracker || codexRecovery,programs:[null,codexRecovery ? shim : process.env.ComSpec,null,shim]}));
+  await writeFile(settings, JSON.stringify({folders:[project],current:project,agent_chat:tracker || codexRecovery || acpRecovery,programs:[null,codexRecovery ? shim : process.env.ComSpec,null,shim]}));
   const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer,PHOENIX_CHAT_BURST:burstCancel?'1':'0'},stdio:'ignore'});
   const exited = new Promise(resolve => app.once('exit',resolve));
   let win;
@@ -169,6 +169,11 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     const get = title => until(()=>find(title),title);
     const click = async title => (await get(title)).click();
     const frames = async () => (await readFile(trace,'utf8').catch(()=>'' )).split('\n').slice(0,-1).map(l=>JSON.parse(l));
+    if (acpRecovery) {
+      await click('Abrir Oh My Pi'); await get('Chat 1: Oh My Pi');
+      await imageRecovery('Modelo local: Venice · DeepSeek',2);
+      return {rpcRejectionRetainedImages:true,disconnectedDraftRecovered:true};
+    }
     if (codexRecovery) {
       const starts = async () => (await frames()).filter(f=>f.method==='turn/start');
       await click('Abrir Codex'); await get('Modelo: Visão local');
@@ -380,7 +385,10 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     await until(async () => (await frames()).some(f => f.method==='session/cancel'),'cancel reached provider');
     await until(async () => !(await liveClock()) && !(await find('Interromper')), 'cancellation freezes the second clock');
     await get(receipt);
-    if (images) {
+    async function imageRecovery(selectedModel, recoveredTabId) {
+      const prompts = async () => (await frames()).filter(f=>f.method==='session/prompt');
+      const prior = (await prompts()).length;
+      await get(selectedModel);
       const field = await get('Mensagem ao agente');
       await field.click(); await win.type(' depois'); await win.press('home');
       await pasteFixture(win,'amber',()=>get('Remover imagem #1'));
@@ -393,14 +401,23 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
       await click(selectedModel); await win.type('Atlas'); await win.press('enter');
       await until(async()=>(await frames()).some(f=>f.method==='session/set_config_option' && f.params.value==='atlas'),'pending Atlas selection');
       await click('Enviar'); await get('Cancelar envio');
-      assert.equal((await frames()).filter(f=>f.method==='session/prompt').length,2,'no prompt before model confirmation');
+      assert.equal((await prompts()).length,prior,'no prompt before model confirmation');
       await writeFile(`${trace}.reject-model`,'');
       await until(async()=>(await get('Enviar')).enabled,'effective ACP model changed back without losing draft');
       await get(selectedModel); await get('Remover imagem #1'); await get('Remover imagem #3');
-      assert.equal((await frames()).filter(f=>f.method==='session/prompt').length,2,'overridden model must reject this attempt');
+      assert.equal((await prompts()).length,prior,'overridden model must reject this attempt');
       await click('Enviar');
-      const sent = await until(async ()=>(await frames()).filter(f=>f.method==='session/prompt')[2], 'image prompt');
-      const parts = sent.params.prompt.filter(p=>p.type!=='text'||p.text.trim());
+      const sent = await until(async ()=>(await prompts())[prior], 'image prompt');
+      await get('Contexto usado: 6% · 30.000 / 500.000 tokens'); await get('Cancelar envio');
+      await writeFile(`${trace}.reject-image`,'');
+      await until(async()=>(await get('Enviar')).enabled,'image draft unlocked after session/prompt error');
+      await get('Remover imagem #1'); await get('Remover imagem #3');
+      assert.equal(await find('Imagem #3','image'),undefined,'refused image never appears in the transcript');
+      if (!prior) assert.equal(await find('Sua mensagem'),undefined);
+      await click('Enviar'); await get('Interromper');
+      const retried = await until(async ()=>(await prompts())[prior+1], 'retry with the retained images');
+      assert.deepEqual(retried.params.prompt,sent.params.prompt,'retry preserves text order and exact media');
+      const parts = retried.params.prompt.filter(p=>p.type!=='text'||p.text.trim());
       assert.deepEqual(parts.map(p=>p.type), ['image','text','image']);
       assert.match(parts[1].text,/entre\s+depois/);
       assert.deepEqual([parts[0],parts[2]].map(p=>[p.mimeType,Buffer.from(p.data,'base64').readUInt32BE(16)]),[['image/png',96],['image/png',64]]);
@@ -411,12 +428,21 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
       await win.type('x'); await win.press('backspace');
       await pasteFixture(win,'amber',()=>get('Remover imagem #1'));
       await click('Enviar');
-      const only = await until(async ()=>(await frames()).filter(f=>f.method==='session/prompt')[3], 'image-only prompt');
+      const only = await until(async ()=>(await prompts())[prior+2], 'image-only prompt');
       assert.deepEqual(only.params.prompt.map(p=>p.type),['image']);
+      await click('Recuperar rascunho em novo chat'); await get(`Chat ${recoveredTabId}: Oh My Pi`);
+      await get('Modelo local: Venice · DeepSeek'); await get('Acesso: padrão do agente');
+      await get('Remover imagem #1');
+      assert.equal((await prompts()).length,prior+3,'reopening does not submit or inherit acceptance');
+      assert.equal(await find('Sua mensagem'),undefined);
+      await click('Enviar'); await get('Interromper'); await get('Sua mensagem');
+      const recovered = await until(async ()=>(await prompts())[prior+3], 'manual image-only retry in the new chat');
+      assert.deepEqual(recovered.params.prompt,only.params.prompt);
       await click('Interromper');
     }
+    if (images) await imageRecovery(selectedModel,3);
     await click('Preferências'); await click('Terminal');
-    await click('Nova sessão'); await click('Abrir Codex'); await get('Sessão 3: Codex'); await get('Chat 2: Oh My Pi');
+    await click('Nova sessão'); await click('Abrir Codex'); await get(`Sessão ${images ? 4 : 3}: Codex`); await get('Chat 2: Oh My Pi');
     return {deltas:1000,burstToActionableMs:burstMs,permission:'declined',cancelled:true};
   } catch (error) {
     if (win && inspect) await inspect(win);

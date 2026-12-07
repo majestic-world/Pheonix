@@ -30,6 +30,7 @@ async function displayed(stage) {
   }
 }
 let turn, count = 0;
+let rejectedImages = false;
 async function streamUntilCancelled(id) {
   trace({fixture:'streaming'});
   while (turn === id) {
@@ -72,6 +73,20 @@ for await (const line of createInterface({input:process.stdin})) {
     }
     case 'session/prompt': {
       turn = id;
+      if (params.prompt.some(part => part.type === 'image')) {
+        if (params.prompt.some(part => part.type === 'text') && !rejectedImages) {
+          rejectedImages = true;
+          update({sessionUpdate:'usage_update',used:30000,size:500000});
+          await displayed('reject-image');
+          emit({id,error:{code:-32602,message:'A imagem foi recusada antes da geração.'}});
+          turn = undefined;
+        } else if (rejectedImages && params.prompt.every(part => part.type === 'image')) {
+          process.exit(0); // EOF before the image-only turn starts.
+        } else {
+          update({sessionUpdate:'agent_message_chunk',messageId:`image-${id}`,content:{type:'text',text:'Imagem recebida.'}});
+        }
+        break;
+      }
       if (params.prompt.some(part => part.text === 'Acompanhar revisão local')) {
         const plan = statuses => update({sessionUpdate:'plan',entries:['Ler fontes','Revisar parser','Validar'].map((content,i)=>({content,status:statuses[i]}))});
         const worker = {index:0,id:'Audit',agent:'task',task:'Inspecionar parser'};
@@ -110,7 +125,6 @@ for await (const line of createInterface({input:process.stdin})) {
         await displayed('edit-result');
         break;
       }
-      if (count > 2) break;
       update({sessionUpdate:'usage_update',used:175000,size:500000});
       for (const [messageId,text] of [['idle-1','.'],['idle-2',' … '],['idle-3','...']]) {
         update({sessionUpdate:'agent_message_chunk',messageId,content:{type:'text',text}});

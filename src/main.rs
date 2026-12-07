@@ -90,7 +90,7 @@ struct Phoenix {
     /// The open "Criar worktree" dialog.
     creator: Option<worktrees::Creator>,
     /// Last worktree listing per project, or why Git could not list it.
-    project_trees: HashMap<PathBuf, Result<Vec<worktrees::Tree>, String>>,
+    project_trees: HashMap<PathBuf, worktrees::ProjectListing>,
     launcher_open: bool,
     removing: Option<PathBuf>,
 }
@@ -136,7 +136,18 @@ impl Phoenix {
             match chat::ChatSession::open(agent, &program, &self.directory, full_access && agent.supports_full_chat()) {
                 Ok(session) => {
                     let view = cx.new(|cx| chat_view::ChatView::new(name, session, w, cx));
-                    let closed = cx.subscribe(&view, |_, _, _: &chat_view::ChatClosed, cx| cx.notify());
+                    let closed = cx.subscribe_in(&view, w, move |v, source, event: &chat_view::ChatLifecycle, w, cx| {
+                        match event {
+                            chat_view::ChatLifecycle::Closed => cx.notify(),
+                            chat_view::ChatLifecycle::RecoverDraft if v.active_chat() == Some(source) => {
+                                v.launch_mode(index, true, w, cx);
+                                if let Some(target) = v.active_chat().filter(|target| *target != source) {
+                                    source.update(cx, |s, cx| s.recover_draft_into(target, w, cx));
+                                }
+                            }
+                            chat_view::ChatLifecycle::RecoverDraft => {}
+                        }
+                    });
                     let access = cx.subscribe_in(&view, w, move |v, source, event: &chat_view::ChangeAccess, w, cx| {
                         if v.active_chat() == Some(&source) {
                             v.change_agent_access(index, event.0, true, w, cx);

@@ -8,25 +8,43 @@ use std::{
 use windows::Win32::{
     Foundation::HANDLE,
     Storage::FileSystem::{
-        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_BASIC_INFO,
+        BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_BASIC_INFO,
         FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
         FileBasicInfo, GetFileInformationByHandle, GetFileInformationByHandleEx,
     },
 };
 
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DiskVersion {
     Missing,
-    File { volume: u32, id: u64, size: u64, changed: i64, written: i64 },
+    File { volume: u32, id: u64, size: u64, changed: i64, written: i64, reparse: bool },
 }
 
 impl DiskVersion {
     pub(super) fn read(path: &Path) -> io::Result<Self> {
-        // Open the entry, not a symlink's target. Attribute-only access also works on
-        // files being edited; the handle is released before Git or the shell needs it.
+        // Git restores or recycles the entry, not the target of a symlink.
+        Self::inspect(path, true)
+    }
+
+    pub(super) fn content(self, root: &Path, path: &str) -> Option<(Self, u64)> {
+        let version = match self {
+            Self::File { reparse: true, .. } => Self::inspect(&root.join(path), false).ok()?,
+            entry => entry,
+        };
+        match version {
+            Self::File { size, .. } => Some((version, size)),
+            Self::Missing => None,
+        }
+    }
+
+    fn inspect(path: &Path, entry: bool) -> io::Result<Self> {
+        let mut flags = FILE_FLAG_BACKUP_SEMANTICS;
+        if entry {
+            flags |= FILE_FLAG_OPEN_REPARSE_POINT;
+        }
         let file = match OpenOptions::new()
             .access_mode(FILE_READ_ATTRIBUTES.0)
-            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+            .custom_flags(flags.0)
             .open(path)
         {
             Ok(file) => file,
@@ -50,6 +68,7 @@ impl DiskVersion {
             size: (u64::from(entry.nFileSizeHigh) << 32) | u64::from(entry.nFileSizeLow),
             changed: basic.ChangeTime,
             written: basic.LastWriteTime,
+            reparse: entry.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0,
         })
     }
 }

@@ -118,6 +118,16 @@ impl Attachments {
         previews
     }
 
+    pub(super) fn preparing(&self) -> bool {
+        self.slots.iter().any(|slot| matches!(slot, Slot::Preparing))
+    }
+
+    pub(super) fn take_for_recovery(&mut self) -> Self {
+        let draft = std::mem::take(self);
+        self.generation = draft.generation + 1;
+        draft
+    }
+
     pub(super) fn reset(&mut self) {
         // set_value clears the editor's undo history, so even deleted tokens are unreachable.
         self.generation += 1;

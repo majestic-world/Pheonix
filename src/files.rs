@@ -6,9 +6,13 @@ mod relative;
 #[cfg(windows)]
 mod staging;
 #[cfg(windows)]
+mod listing;
+#[cfg(windows)]
+pub(crate) use listing::for_each_child;
+#[cfg(windows)]
 mod recycle_bin;
 mod recovery;
-pub(crate) use recovery::{Recovery, is_artifact, recoveries, restore};
+pub(crate) use recovery::{Recovery, is_artifact, pending_recovery, recoveries, restore};
 mod save;
 pub(crate) use save::{DiskConflict, EDIT_BYTES, WriteOutcome, write_text};
 #[cfg(windows)]
@@ -33,12 +37,22 @@ use std::{
     path::{Component, Path, PathBuf},
 };
 
+// The worker removing a worktree holds this across its last checks and Git removal.
+// A single gate also covers projects opened through aliases or nested project roots.
+static PUBLICATION_GATE: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+pub(crate) fn with_recovery_guard<T>(remove: impl FnOnce() -> T) -> T {
+    let _guard = PUBLICATION_GATE.write().unwrap_or_else(|e| e.into_inner());
+    remove()
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Kind {
     Folder,
     File,
     Link,
     Other,
+    #[cfg(not(windows))]
     Unavailable,
 }
 
@@ -331,6 +345,21 @@ mod tests {
         assert_eq!(fs::read(&file).unwrap(), b"draft");
         assert!(matches!(write_text(root, &file, None, "another").unwrap(), WriteOutcome::Conflict(_)));
         assert_eq!(fs::read(&file).unwrap(), b"draft");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn losing_the_parent_before_recreation_never_creates_directories() {
+        let project = tempfile::tempdir().unwrap();
+        let folder = project.path().join("gone");
+        fs::create_dir(&folder).unwrap();
+        let file = folder.join("notes");
+        assert!(matches!(write_text(project.path(), &file, Some(b"old"), "draft").unwrap(),
+            WriteOutcome::Conflict(DiskConflict::Missing)));
+        fs::remove_dir(&folder).unwrap();
+        assert!(matches!(write_text(project.path(), &file, None, "draft").unwrap(),
+            WriteOutcome::Conflict(DiskConflict::MissingParent)));
+        assert!(!folder.exists());
     }
 
     #[cfg(windows)]

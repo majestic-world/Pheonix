@@ -1,28 +1,90 @@
-//! A session owns a non-inheritable Windows job, including normal CLI descendants.
+//! Windows process creation shared by chat pipes and ConPTY. Both attach the job at creation.
 use anyhow::{Context, Result, ensure};
 use std::{
+    ffi::{OsStr, OsString},
+    fs::File,
     io,
     mem::{offset_of, size_of, size_of_val},
-    os::windows::{
-        io::{AsRawHandle, FromRawHandle, OwnedHandle},
-        process::{ChildExt, CommandExt},
-    },
-    process::{Child, Command},
+    os::windows::{ffi::{OsStrExt, OsStringExt}, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
+    path::{Path, PathBuf},
+    process::{self, Command, Output, Stdio},
     sync::Mutex,
 };
+use windows::core::{PCWSTR, PWSTR};
 use windows::Win32::{
-    Foundation::{ERROR_MORE_DATA, HANDLE},
+    Foundation::{ERROR_INSUFFICIENT_BUFFER, ERROR_MORE_DATA, HANDLE, HANDLE_FLAG_INHERIT,
+        INVALID_HANDLE_VALUE, SetHandleInformation, WAIT_OBJECT_0, WAIT_TIMEOUT},
     System::{
+        Console::HPCON,
         JobObjects::{
-            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
             JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, JOBOBJECT_BASIC_PROCESS_ID_LIST,
             JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectBasicAccountingInformation,
             JobObjectBasicProcessIdList, JobObjectExtendedLimitInformation,
             QueryInformationJobObject, SetInformationJobObject, TerminateJobObject,
         },
-        Threading::{CREATE_NO_WINDOW, CREATE_SUSPENDED, ResumeThread},
+        Pipes::CreatePipe,
+        SystemInformation::GetSystemDirectoryW,
+        Threading::{
+            CREATE_NO_WINDOW, CREATE_SUSPENDED, CREATE_UNICODE_ENVIRONMENT, CreateProcessW,
+            DeleteProcThreadAttributeList, EXTENDED_STARTUPINFO_PRESENT, GetExitCodeProcess, INFINITE,
+            InitializeProcThreadAttributeList, LPPROC_THREAD_ATTRIBUTE_LIST, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+            PROC_THREAD_ATTRIBUTE_JOB_LIST, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, PROCESS_INFORMATION,
+            ResumeThread, STARTF_USESTDHANDLES, STARTUPINFOEXW, UpdateProcThreadAttribute, WaitForSingleObject,
+        },
     },
 };
+
+// HANDLE_LIST constrains our child, not a concurrent std::Command (which inherits broadly).
+// All Phoenix launches that enable inheritance participate; never hold this across child I/O.
+// Third-party code calling CreateProcess with unrestricted inheritance cannot share this guarantee.
+static INHERIT_HANDLES: Mutex<()> = Mutex::new(());
+
+pub(crate) fn spawn_command(command: &mut Command) -> io::Result<process::Child> {
+    let _guard = INHERIT_HANDLES.lock().unwrap();
+    command.spawn()
+}
+
+pub(crate) fn command_output(command: &mut Command) -> io::Result<Output> {
+    spawn_command(command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped()))?
+        .wait_with_output()
+}
+
+pub(crate) fn pipe() -> Result<(File, File)> {
+    let (mut reader, mut writer) = (HANDLE::default(), HANDLE::default());
+    // Both ends start synchronous and non-inheritable.
+    unsafe {
+        CreatePipe(&mut reader, &mut writer, None, 0)?;
+        Ok((File::from_raw_handle(reader.0), File::from_raw_handle(writer.0)))
+    }
+}
+
+pub(crate) struct Child(OwnedHandle);
+pub(super) struct PipedChild {
+    pub child: Child,
+    pub stdin: File,
+    pub stdout: File,
+    pub stderr: File,
+}
+
+impl Child {
+    pub(super) fn wait_for(&self, timeout: u32) -> Result<Option<u32>> {
+        let handle = HANDLE(self.0.as_raw_handle());
+        match unsafe { WaitForSingleObject(handle, timeout) } {
+            WAIT_OBJECT_0 => {
+                let mut code = 0;
+                unsafe { GetExitCodeProcess(handle, &mut code)? };
+                Ok(Some(code))
+            }
+            WAIT_TIMEOUT => Ok(None),
+            _ => Err(io::Error::last_os_error().into()),
+        }
+    }
+
+    pub(crate) fn wait(&self) -> Result<u32> {
+        Ok(self.wait_for(INFINITE)?.expect("an infinite wait cannot time out"))
+    }
+}
 
 pub(crate) struct Job {
     handle: OwnedHandle,
@@ -48,34 +110,56 @@ impl Job {
         }
         Ok(job)
     }
-    pub(crate) fn handle(&self) -> HANDLE {
+    fn handle(&self) -> HANDLE {
         HANDLE(self.handle.as_raw_handle())
     }
 
-    /// Preserve std's Windows quoting (including .cmd launchers) and pipe setup.
-    /// Only this short assignment/resume section contends with closing the tab;
-    /// filesystem lookup and process creation never hold the cancellation lock.
-    pub(super) fn spawn_chat(&self, command: &mut Command) -> Result<Child> {
-        let mut child = command.creation_flags((CREATE_SUSPENDED | CREATE_NO_WINDOW).0).spawn()?;
+    fn create_suspended_chat<'a>(&self, exe: &Path, args: impl IntoIterator<Item = &'a str>, cwd: &Path)
+        -> Result<(PipedChild, OwnedHandle)>
+    {
+        let mut launch = Launch::new(exe, args, cwd, None)?;
+        let (input, stdin) = pipe()?;
+        let (stdout, output) = pipe()?;
+        let (stderr, error) = pipe()?;
+        let (child, thread) = {
+            let _guard = INHERIT_HANDLES.lock().unwrap();
+            // Declare the owners after the guard: even on error the inheritable handles
+            // must be closed before another Command is allowed to enter CreateProcess.
+            let ends = [input, output, error];
+            let handles = ends.each_ref().map(|file| HANDLE(file.as_raw_handle()));
+            for handle in handles {
+                unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
+            }
+            launch.create(self, Startup::Pipes(&handles))?
+        };
+        Ok((PipedChild { child, stdin, stdout, stderr }, thread))
+    }
+
+    pub(super) fn spawn_chat<'a>(&self, exe: &Path, args: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Result<PipedChild> {
+        ensure!(!*self.stopped.lock().unwrap(), "A sessão já foi encerrada.");
+        let (child, thread) = self.create_suspended_chat(exe, args, cwd)?;
+        // Creation (including on a network filesystem) never holds the tab's stop lock.
+        // The child is already in the job even if Phoenix exits before this point.
         let start = || -> Result<()> {
             let stopped = self.stopped.lock().unwrap();
             ensure!(!*stopped, "A sessão já foi encerrada.");
-            unsafe { AssignProcessToJobObject(self.handle(), HANDLE(child.as_raw_handle())) }
-                .context("Vincular o processo à sessão de chat")?;
-            let previous = unsafe { ResumeThread(HANDLE(child.main_thread_handle().as_raw_handle())) };
-            if previous == u32::MAX {
-                return Err(io::Error::last_os_error()).context("Retomar o agente");
-            }
+            let previous = unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) };
+            if previous == u32::MAX { return Err(io::Error::last_os_error()).context("Retomar o agente"); }
             ensure!(previous == 1, "Não foi possível iniciar o agente.");
             Ok(())
         };
         if let Err(error) = start() {
-            if child.kill().is_ok() {
-                let _ = child.wait();
-            }
+            // A stop may have completed before CreateProcess entered the job.
+            self.stop();
             return Err(error);
         }
         Ok(child)
+    }
+
+    pub(crate) fn spawn_console(&self, console: HPCON, exe: &Path, args: &[&str], cwd: &Path, vars: Command) -> Result<Child> {
+        let mut launch = Launch::new(exe, args.iter().copied(), cwd, Some(vars))?;
+        Ok(launch.create(self, Startup::Console(console))
+            .with_context(|| format!("Iniciar {}", exe.display()))?.0)
     }
 
     pub(crate) fn has_active_members(&self) -> Result<bool> {
@@ -117,5 +201,166 @@ impl Job {
         let mut stopped = self.stopped.lock().unwrap();
         *stopped = true;
         let _ = unsafe { TerminateJobObject(self.handle(), 1) };
+    }
+}
+
+struct Attributes(Vec<usize>);
+impl Attributes {
+    fn new() -> Result<Self> {
+        let mut bytes = 0;
+        let size = unsafe { InitializeProcThreadAttributeList(None, 2, None, &mut bytes) };
+        ensure!(size.is_err_and(|e| e.code() == ERROR_INSUFFICIENT_BUFFER.to_hresult()) && bytes != 0,
+            "Não foi possível dimensionar os atributos do processo");
+        let mut storage = vec![0usize; bytes.div_ceil(size_of::<usize>())];
+        unsafe { InitializeProcThreadAttributeList(Some(LPPROC_THREAD_ATTRIBUTE_LIST(storage.as_mut_ptr().cast())), 2, None, &mut bytes)? };
+        Ok(Self(storage))
+    }
+    fn pointer(&mut self) -> LPPROC_THREAD_ATTRIBUTE_LIST {
+        LPPROC_THREAD_ATTRIBUTE_LIST(self.0.as_mut_ptr().cast())
+    }
+}
+impl Drop for Attributes {
+    fn drop(&mut self) { unsafe { DeleteProcThreadAttributeList(self.pointer()) }; }
+}
+
+enum Startup<'a> { Console(HPCON), Pipes(&'a [HANDLE; 3]) }
+
+struct Launch { exe: Vec<u16>, line: Vec<u16>, cwd: Vec<u16>, environment: Option<Vec<u16>> }
+impl Launch {
+    fn new<'a>(program: &Path, args: impl IntoIterator<Item = &'a str>, cwd: &Path, vars: Option<Command>) -> Result<Self> {
+        let batch = program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
+        let interpreter;
+        let exe = if batch { interpreter = system_cmd()?; interpreter.as_path() } else { program };
+        let exe = wide(exe.as_os_str())?;
+        let mut line = vec![b'"' as u16];
+        line.extend_from_slice(&exe[..exe.len() - 1]);
+        line.push(b'"' as u16);
+        if batch {
+            line.extend(" /d /e:on /v:off /s /c \"\"".encode_utf16());
+            for c in program.as_os_str().encode_wide() {
+                ensure!(!matches!(c, 0 | 10 | 13 | 34), "Caminho de script inválido");
+                // Like std's batch argument quoting: the zero-length substring consumes
+                // the adjacent expansion, leaving a literal percent without changing env.
+                if c == b'%' as u16 { line.extend("%%cd:~,%".encode_utf16()); }
+                else { line.push(c); }
+            }
+            line.push(b'"' as u16);
+        }
+        for arg in args {
+            ensure!(!arg.contains('\0'), "Caractere nulo em um argumento");
+            line.push(b' ' as u16);
+            if batch {
+                // A batch script sees quote characters in %1; keep plain CLI flags plain.
+                ensure!(!arg.contains(['"', '%', '\n', '\r']), "Argumento incompatível com um script do Windows");
+                let quote = arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b));
+                if quote { line.push(b'"' as u16); }
+                line.extend(arg.encode_utf16());
+                if quote { line.push(b'"' as u16); }
+            } else {
+                line.push(b'"' as u16);
+                let mut slashes = 0;
+                for c in arg.encode_utf16() {
+                    if c == b'\\' as u16 { slashes += 1; continue; }
+                    let quote = c == b'"' as u16;
+                    line.extend(std::iter::repeat_n(b'\\' as u16, if quote { 2 * slashes + 1 } else { slashes }));
+                    slashes = 0;
+                    line.push(c);
+                }
+                line.extend(std::iter::repeat_n(b'\\' as u16, 2 * slashes));
+                line.push(b'"' as u16);
+            }
+        }
+        if batch { line.push(b'"' as u16); }
+        line.push(0);
+        // NULL means the exact native inherited block for chat, including drive directories.
+        let environment = vars.map(|vars| {
+            let mut block = Vec::new();
+            for (key, value) in vars.get_envs() {
+                block.extend(key.encode_wide());
+                block.push(b'=' as u16);
+                block.extend(value.expect("complete terminal environment").encode_wide());
+                block.push(0);
+            }
+            block.push(0);
+            block
+        });
+        Ok(Self { exe, line, cwd: wide(cwd.as_os_str())?, environment })
+    }
+
+    fn create(&mut self, job: &Job, mode: Startup<'_>) -> Result<(Child, OwnedHandle)> {
+        let handle = job.handle();
+        let mut attrs = Attributes::new()?;
+        let attributes = attrs.pointer();
+        let mut startup = STARTUPINFOEXW::default();
+        startup.StartupInfo.cb = size_of::<STARTUPINFOEXW>() as u32;
+        startup.StartupInfo.dwFlags = STARTF_USESTDHANDLES;
+        startup.lpAttributeList = attributes;
+        let mut flags = EXTENDED_STARTUPINFO_PRESENT | CREATE_UNICODE_ENVIRONMENT;
+        let inherit = matches!(mode, Startup::Pipes(_));
+        let mut child = PROCESS_INFORMATION::default();
+        unsafe {
+            // JOB_LIST and HANDLE_LIST point to arrays; PSEUDOCONSOLE takes the handle
+            // value itself. All backing handles and arrays outlive the attribute list.
+            UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST as _,
+                Some((&raw const handle).cast()), size_of_val(&handle), None, None)?;
+            match mode {
+                Startup::Console(console) => {
+                    startup.StartupInfo.hStdInput = INVALID_HANDLE_VALUE;
+                    startup.StartupInfo.hStdOutput = INVALID_HANDLE_VALUE;
+                    startup.StartupInfo.hStdError = INVALID_HANDLE_VALUE;
+                    UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE as _,
+                        Some(console.0 as *const _), size_of::<HPCON>(), None, None)?;
+                }
+                Startup::Pipes(handles) => {
+                    [startup.StartupInfo.hStdInput, startup.StartupInfo.hStdOutput, startup.StartupInfo.hStdError] = *handles;
+                    UpdateProcThreadAttribute(attributes, 0, PROC_THREAD_ATTRIBUTE_HANDLE_LIST as _,
+                        Some(handles.as_ptr().cast()), size_of_val(handles), None, None)?;
+                    flags |= CREATE_NO_WINDOW | CREATE_SUSPENDED;
+                }
+            }
+            CreateProcessW(PCWSTR(self.exe.as_ptr()), Some(PWSTR(self.line.as_mut_ptr())), None, None, inherit, flags,
+                self.environment.as_ref().map(|v| v.as_ptr().cast()), PCWSTR(self.cwd.as_ptr()), &startup.StartupInfo, &mut child)?;
+            Ok((Child(OwnedHandle::from_raw_handle(child.hProcess.0)), OwnedHandle::from_raw_handle(child.hThread.0)))
+        }
+    }
+}
+
+fn wide(text: &OsStr) -> Result<Vec<u16>> {
+    let mut wide: Vec<_> = text.encode_wide().collect();
+    ensure!(!wide.contains(&0), "Caractere nulo no caminho");
+    wide.push(0);
+    Ok(wide)
+}
+
+fn system_cmd() -> Result<PathBuf> {
+    let mut dir = vec![0; 260];
+    loop {
+        let length = unsafe { GetSystemDirectoryW(Some(&mut dir)) } as usize;
+        if length == 0 { return Err(io::Error::last_os_error().into()); }
+        if length < dir.len() { return Ok(PathBuf::from(OsString::from_wide(&dir[..length])).join("cmd.exe")); }
+        dir.resize(length, 0);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Job;
+    use std::{env, os::windows::io::AsRawHandle};
+    use windows::Win32::{Foundation::HANDLE, System::Threading::TerminateProcess};
+
+    #[test]
+    fn losing_the_job_between_creation_and_resume_terminates_the_suspended_process() {
+        let folder = tempfile::tempdir().unwrap();
+        let job = Job::new().unwrap();
+        let (agent, _thread) = job.create_suspended_chat(&env::current_exe().unwrap(),
+            ["--list", "no-matching-tests"], folder.path()).unwrap();
+        assert_eq!(agent.child.wait_for(0).unwrap(), None);
+        drop(job);
+        let exited = agent.child.wait_for(5000);
+        if !matches!(exited, Ok(Some(_))) {
+            // Leave no suspended fixture behind even if job assignment regresses.
+            unsafe { TerminateProcess(HANDLE(agent.child.0.as_raw_handle()), 1).unwrap() };
+        }
+        assert!(exited.unwrap().is_some());
     }
 }

@@ -7,6 +7,7 @@ import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
 import { pressButton } from './window-controls.mjs';
+import { gitEnvironment } from './git-environment.mjs';
 
 const timingScript = fileURLToPath(new URL('./window-timing.ps1', import.meta.url));
 
@@ -32,14 +33,15 @@ async function withWindowFixture(computer, executable, prepare, run) {
   const profile = await mkdtemp(join(tmpdir(), 'PhoenixBench-'));
   const directory = join(profile, 'repo'), settings = join(profile, 'Phoenix IDE');
   const receipt = join(profile, 'key-receipt.txt');
+  const env = gitEnvironment(profile);
   let app, primary, phase = 'preparing isolated profile';
   const step = async (name, action) => { phase = name; return action(); };
   try {
     await Promise.all([mkdir(directory), mkdir(settings)]);
-    const overrides = await prepare(profile, directory);
+    const overrides = await prepare(profile, directory, env);
     await writeFile(join(settings, 'projects.json'), JSON.stringify({folders:[directory], current:directory, ...overrides}));
     phase = 'starting isolated Phoenix';
-    app = spawn(executable, [], {cwd:directory, env:{...process.env, LOCALAPPDATA:profile, PHOENIX_KEY_RECEIPT:receipt}, stdio:'ignore'});
+    app = spawn(executable, [], {cwd:directory, env:{...env, PHOENIX_KEY_RECEIPT:receipt}, stdio:'ignore'});
     await once(app, 'spawn');
     phase = `finding Phoenix window for PID ${app.pid}`;
     const fixture = await until(async () => (await computer.windows({title:'Phoenix IDE'})).find(w => w.pid === app.pid), phase);
@@ -95,8 +97,8 @@ export function verifyPhysicalKeys(computer, executable) {
 // Reference Windows layout at 100% DPI. Measure visible pixels, not UI automation latency.
 export function measureInteraction(computer, executable, samples = 20) {
   assert.ok(Number.isSafeInteger(samples) && samples > 0, 'samples must be a positive integer');
-  return withWindowFixture(computer, executable, async (_, directory) => {
-    const git = (...args) => execFileSync('git', args, {cwd:directory, windowsHide:true, stdio:'pipe'});
+  return withWindowFixture(computer, executable, async (_, directory, env) => {
+    const git = (...args) => execFileSync('git', args, {cwd:directory, env, windowsHide:true, stdio:'pipe'});
     git('init','-b','main'); git('config','user.name','Phoenix benchmark'); git('config','user.email','bench@example.invalid'); git('config','commit.gpgsign','false');
     const file = join(directory,'large.txt'), lines = prefix => Array.from({length:10000}, (_,i) => `${prefix} ${i}\n`).join('');
     await writeFile(file,lines('before')); git('add','large.txt'); git('commit','-m','base'); await writeFile(file,lines('after'));

@@ -135,10 +135,13 @@ fn image_capability_controls_entire_ordered_request() {
         assert!(matches!(peer.drain().as_slice(), [.., Event::ImageSupport(value), Event::Ready] if *value == supported));
         peer.action(Action::Send(mixed_fixture()));
         if supported {
-            assert_eq!(peer.call()["params"]["prompt"], json!([
+            let request = peer.call();
+            assert_eq!(request["params"]["prompt"], json!([
                 {"type":"text","text":"before"}, {"type":"image","mimeType":"image/png","data":"+/8="}, {"type":"text","text":"after"}
             ]));
-            assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true)]));
+            assert!(peer.drain().is_empty());
+            peer.answer(&request, json!({"stopReason":"end_turn"}));
+            assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true), Event::Busy(false)]));
         } else {
             assert!(peer.wire.test_frames().is_empty());
             assert!(matches!(peer.drain().as_slice(), [Event::Text { kind: Kind::Error, .. }, Event::SendRejected, Event::Busy(false)]));
@@ -194,7 +197,7 @@ fn native_config_replaces_choices_and_orders_the_next_prompt_after_model_change(
     peer.answer(&set, json!({"configOptions":[model, speed]}));
     assert_eq!(peer.call()["method"], "session/prompt");
     assert!(
-        matches!(peer.drain().as_slice(), [Event::Options(s), Event::SendAccepted, Event::Busy(true)] if s.len()==2 && s[0].value=="b" && s[1].key=="fast")
+        matches!(peer.drain().as_slice(), [Event::Options(s)] if s.len()==2 && s[0].value=="b" && s[1].key=="fast")
     );
     peer.action(Action::Set {
         key: "fast".into(),
@@ -433,6 +436,7 @@ fn tool_patches_keep_inputs_replace_outputs_and_break_anonymous_text_groups() {
     peer.update("s", chunk);
     let events = peer.drain();
     let [
+        Event::SendAccepted, Event::Busy(true),
         Event::Text {
             key: first,
             append: true,
@@ -731,7 +735,7 @@ fn named_thoughts_reusing_a_message_id_do_not_reopen_an_earlier_phase() {
     }
     peer.answer(&prompt, json!({"stopReason":"end_turn"}));
     let events = peer.drain();
-    let [Event::Text { key: first, .. }, Event::Text { key: continuation, .. }, Event::EndThought(end_first),
+    let [Event::SendAccepted, Event::Busy(true), Event::Text { key: first, .. }, Event::Text { key: continuation, .. }, Event::EndThought(end_first),
         Event::Text { kind: Kind::Assistant, .. }, Event::Text { key: second, .. }, Event::EndThought(end_second),
         Event::Busy(false)] = events.as_slice() else { panic!("unexpected phases: {events:?}"); };
     assert_eq!(first, continuation);
@@ -752,7 +756,7 @@ fn edit_input_and_final_diff_share_a_row_and_keep_non_code_results() {
         "content":[{"type":"text","text":"saved"}]},
         "content":[{"type":"diff","path":"a","oldText":"same\nbefore","newText":"same\nafter"}]}));
     let events = peer.drain();
-    let [Event::Text { text: preview, .. }, Event::Code { key: k1, text: d1, done: false, .. },
+    let [Event::SendAccepted, Event::Busy(true), Event::Text { text: preview, .. }, Event::Code { key: k1, text: d1, done: false, .. },
         Event::Text { text: result, .. }, Event::Code { key: k2, text: d2, done: true, .. }] = events.as_slice()
         else { panic!("unexpected revisions: {events:?}"); };
     assert_eq!(k1, k2);
@@ -772,7 +776,7 @@ fn hashline_edits_show_only_supplied_file_bytes_and_close_on_status_only_failure
     peer.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"edit","status":"failed",
         "rawOutput":"snapshot changed"}));
     let events = peer.drain();
-    let [Event::Text { text: input, .. }, Event::Code { key: a, path: Some(path), text: body, done: false, .. },
+    let [Event::SendAccepted, Event::Busy(true), Event::Text { text: input, .. }, Event::Code { key: a, path: Some(path), text: body, done: false, .. },
         Event::Text { text: result, .. }, Event::Code { key: b, text: end, append: true, done: true, .. }]
         = events.as_slice() else { panic!("unexpected edit: {events:?}"); };
     assert_eq!(a, b);
@@ -795,9 +799,78 @@ fn prompt_error_releases_turn_and_never_discloses_an_answer_to_a_foreign_session
     assert!(!peer.drain().iter().any(|e| matches!(e, Event::Ask { .. })));
     peer.frame(json!({"id":prompt["id"],"error":{"code":-32603,"message":"Generation failed","data":{"detail":"provider offline"}}}));
     assert!(
-        matches!(peer.drain().as_slice(), [Event::Text {kind:Kind::Error,text,..}, Event::Busy(false)] if text.contains("provider offline"))
+        matches!(peer.drain().as_slice(), [Event::Text {kind:Kind::Error,text,..}, Event::SendRejected, Event::Busy(false)] if text.contains("provider offline"))
     );
     peer.prompt();
+}
+
+#[test]
+fn unrelated_activity_cannot_commit_a_refused_draft() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.driver.agent = Agent::OpenCode;
+    let first = peer.prompt();
+    let old_message = json!({"sessionUpdate":"agent_message_chunk","messageId":"old","content":{"type":"text","text":"late"}});
+    peer.update("s", old_message.clone());
+    peer.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"old-call","title":"Inspect"}));
+    peer.answer(&first, json!({"stopReason":"end_turn"}));
+    peer.drain();
+
+    let second = peer.prompt();
+    peer.answer(&first, json!({"stopReason":"end_turn"}));
+    peer.update("other", json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"other"}}));
+    peer.update("s", old_message);
+    peer.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"old-call","status":"completed"}));
+    peer.update("s", json!({"sessionUpdate":"usage_update","used":12}));
+    peer.update("s", json!({"sessionUpdate":"plan","entries":[]}));
+    peer.update("s", json!({"sessionUpdate":"notice","title":"Global notice"}));
+    peer.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"child-call","title":"Inspect",
+        "_meta":{"opencode/child-session":{"id":"child"}}}));
+    peer.frame(json!({"id":25,"method":"session/request_permission","params":{"sessionId":"s",
+        "toolCall":{"toolCallId":"child-call","title":"Inspect child"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}));
+    peer.answer(&second, json!({"stopReason":"refusal"}));
+    let events = peer.drain();
+    assert!(events.iter().any(|e| matches!(e, Event::Ask {title,..} if title.contains("Inspect child"))));
+    assert_eq!(peer.call()["result"]["outcome"]["outcome"], "cancelled");
+    assert!(!events.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+    assert!(matches!(events.as_slice(), [.., Event::SendRejected, Event::Busy(false)]));
+    let retry = peer.prompt();
+    peer.update("s", json!({"sessionUpdate":"agent_message_chunk","messageId":"new","content":{"type":"text","text":"reply"}}));
+    peer.frame(json!({"id":retry["id"],"error":{"code":-32603,"message":"after the reply"}}));
+    let events = peer.drain();
+    assert!(matches!(events.as_slice(), [Event::SendAccepted, Event::Busy(true), Event::Text {kind:Kind::Assistant,..},
+        Event::Text {kind:Kind::Error,..}, Event::Busy(false)]));
+}
+
+#[test]
+fn cancelling_before_ack_waits_for_the_rpc_without_consuming_the_draft() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.drain();
+    let call = peer.prompt();
+    peer.action(Action::Cancel);
+    peer.action(Action::Cancel);
+    assert_eq!(peer.call()["method"], "session/cancel");
+    peer.frame(json!({"id":23,"method":"session/request_permission","params":{"sessionId":"s",
+        "toolCall":{"toolCallId":"late","title":"Inspect"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}));
+    assert_eq!(peer.call()["result"]["outcome"]["outcome"], "cancelled");
+    assert!(peer.drain().is_empty());
+    peer.answer(&call, json!({"stopReason":"cancelled"}));
+    assert!(matches!(peer.drain().as_slice(), [Event::Text {kind:Kind::Info,..}, Event::SendRejected, Event::Busy(false)]));
+    peer.prompt();
+    peer.frame(json!({"id":24,"method":"session/request_permission","params":{"sessionId":"s",
+        "toolCall":{"toolCallId":"new","title":"Inspect"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}));
+    assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true), Event::Ask {..}]));
+}
+
+#[test]
+fn successful_completion_that_beats_cancellation_consumes_the_draft_once() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.drain();
+    let prompt = peer.prompt();
+    peer.action(Action::Cancel);
+    assert_eq!(peer.call()["method"], "session/cancel");
+    peer.answer(&prompt, json!({"stopReason":"end_turn"}));
+    peer.answer(&prompt, json!({"stopReason":"cancelled"}));
+    assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true), Event::Busy(false)]));
 }
 
 #[test]

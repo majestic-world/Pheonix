@@ -1,9 +1,10 @@
 //! The project file tree in the inspector: browse, filter, and manage files through the
 //! context menu (new file or folder, rename, Recycle Bin, reveal in File Explorer, copy path).
 use crate::{
-    files::{self, Kind, guard_folders, invalid_name, kind, reason},
+    files::{self, Kind, guard_folders, invalid_name, reason},
     modal::confirm,
     repository::{Side, Snapshot},
+    tabs::{RemovalPlan, RemovalTarget},
     theme::{git_status, palette},
     workspace::{copy_with_check, copyable},
 };
@@ -17,7 +18,8 @@ use gpui_kit::component::{
 };
 use std::{
     collections::{HashMap, HashSet},
-    fs, io,
+    ffi::OsStr,
+    io,
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
@@ -31,32 +33,36 @@ struct Entry {
     kind: Kind,
 }
 
+impl Entry {
+    fn sort_key(&self) -> (bool, &str, &Path) {
+        (self.kind != Kind::Folder, &self.search, &self.path)
+    }
+}
+
 fn read_folder(root: &Path, path: &Path) -> io::Result<Vec<Arc<Entry>>> {
     let _guards = guard_folders(root, path)?;
     let mut entries = Vec::new();
-    for item in fs::read_dir(path)? {
-        let item = item?;
-        let name = item.file_name().to_string_lossy().into_owned();
-        if name.eq_ignore_ascii_case(".git") {
-            continue;
+    let mut add = |file_name: &OsStr, kind| -> io::Result<()> {
+        if !file_name.eq_ignore_ascii_case(".git") {
+            let name = file_name.to_string_lossy().into_owned();
+            entries.push(Arc::new(Entry {
+                path: path.join(file_name),
+                search: name.to_lowercase(),
+                name: name.into(),
+                kind,
+            }));
         }
-        entries.push(Arc::new(Entry {
-            path: item.path(),
-            search: name.to_lowercase(),
-            name: name.into(),
-            kind: item
-                .metadata()
-                .map(|meta| kind(&meta))
-                .unwrap_or(Kind::Unavailable),
-        }));
+        Ok(())
+    };
+    #[cfg(windows)]
+    files::for_each_child(_guards.last().expect("pinned root"), &mut add)?;
+    #[cfg(not(windows))]
+    for item in std::fs::read_dir(path)? {
+        let item = item?;
+        let kind = item.metadata().map(|m| files::kind(&m)).unwrap_or(Kind::Unavailable);
+        add(&item.file_name(), kind)?;
     }
-    entries.sort_unstable_by(|a, b| {
-        (a.kind != Kind::Folder, &a.search, &a.path).cmp(&(
-            b.kind != Kind::Folder,
-            &b.search,
-            &b.path,
-        ))
-    });
+    entries.sort_unstable_by(|a, b| a.sort_key().cmp(&b.sort_key()));
     Ok(entries)
 }
 
@@ -67,14 +73,91 @@ enum Listing {
 }
 
 /// Whether a re-read folder shows the same entries, so an unchanged tree is not redrawn.
-fn same_listing(old: Option<&Listing>, new: &Listing) -> bool {
+fn same_listing(old: &Listing, new: &Listing) -> bool {
     match (old, new) {
-        (Some(Listing::Ready(a)), Listing::Ready(b)) => {
+        (Listing::Ready(a), Listing::Ready(b)) => {
             a.len() == b.len()
                 && a.iter().zip(b).all(|(a, b)| a.path == b.path && a.kind == b.kind)
         }
-        (Some(Listing::Failed(a)), Listing::Failed(b)) => a == b,
+        (Listing::Failed(a), Listing::Failed(b)) => a == b,
         _ => false,
+    }
+}
+
+fn read_batch(root: &Path, paths: Vec<PathBuf>) -> Vec<(PathBuf, Listing)> {
+    paths.into_iter().map(|path| {
+        let listing = match read_folder(root, &path) {
+            Ok(entries) => Listing::Ready(entries),
+            Err(error) => Listing::Failed(reason(error)),
+        };
+        (path, listing)
+    }).collect()
+}
+
+/// One reader serves both expansion and refresh. A burst queues one more batch
+/// without starving the visible tree; closing a subtree invalidates only that subtree.
+#[derive(Default)]
+struct FolderReads {
+    cache: HashMap<PathBuf, Listing>,
+    reading: bool,
+    reload: bool,
+    closed_during_read: HashSet<PathBuf>,
+}
+
+impl FolderReads {
+    fn load(&mut self, path: PathBuf) {
+        self.cache.entry(path).or_insert(Listing::Loading);
+    }
+
+    fn collapse(&mut self, path: &Path) {
+        self.cache.retain(|folder, _| !folder.starts_with(path));
+        // If the folder is reopened before completion, its old result is still stale.
+        if self.reading { self.closed_during_read.insert(path.to_owned()); }
+    }
+
+    fn next_batch(&mut self) -> Option<Vec<PathBuf>> {
+        if self.reading { return None; }
+        let all = std::mem::take(&mut self.reload);
+        let paths: Vec<_> = self.cache.iter()
+            .filter(|(_, listing)| all || matches!(listing, Listing::Loading))
+            .map(|(path, _)| path.clone())
+            .collect();
+        self.reading = !paths.is_empty();
+        self.reading.then_some(paths)
+    }
+
+    fn complete(&mut self, results: Vec<(PathBuf, Listing)>, expanded: &HashSet<PathBuf>) -> bool {
+        self.reading = false;
+        let mut changed = false;
+        for (path, listing) in results {
+            if !self.closed_during_read.is_empty()
+                && path.ancestors().any(|p| self.closed_during_read.contains(p)) { continue; }
+            let Some(cached) = self.cache.get(&path) else { continue; };
+            if same_listing(cached, &listing) { continue; }
+            if let Some(Listing::Ready(old)) = self.cache.remove(&path) {
+                // A removed open folder no longer belongs to the visible batch,
+                // even if its own result arrives after its parent's.
+                for child in old.iter().take_while(|child| child.kind == Kind::Folder) {
+                    if !self.cache.contains_key(&child.path) { continue; }
+                    let remains = matches!(&listing, Listing::Ready(new) if new
+                        .binary_search_by(|entry| entry.sort_key().cmp(&child.sort_key())).is_ok());
+                    if !remains {
+                        self.cache.retain(|folder, _| !folder.starts_with(&child.path));
+                    }
+                }
+            }
+            if let Listing::Ready(entries) = &listing {
+                for entry in entries.iter().take_while(|entry| entry.kind == Kind::Folder) {
+                    if expanded.contains(&entry.path) && !self.cache.contains_key(&entry.path) {
+                        self.load(entry.path.clone());
+                    }
+                }
+            }
+            self.cache.insert(path, listing);
+            changed = true;
+        }
+        self.closed_during_read.clear();
+        changed
     }
 }
 
@@ -153,10 +236,9 @@ pub struct Explorer {
     root_name: SharedString,
     filter: Entity<InputState>,
     query: String,
-    folders: HashMap<PathBuf, Listing>,
+    reads: FolderReads,
     expanded: HashSet<PathBuf>,
     rows: Vec<Row>,
-    revision: u64,
     edit: Option<Edit>,
     error: Option<SharedString>,
     /// Git status code per changed file, and the strongest code below each changed folder.
@@ -195,10 +277,9 @@ impl Explorer {
             root_name,
             filter,
             query: String::new(),
-            folders: HashMap::new(),
+            reads: FolderReads::default(),
             expanded: HashSet::new(),
             rows: Vec::new(),
-            revision: 0,
             edit: None,
             error: None,
             git: HashMap::new(),
@@ -218,7 +299,7 @@ impl Explorer {
             .filter(|edit| edit.kind != EditKind::Rename)
             .map(|edit| edit.folder.as_path());
         let walk = Walk {
-            folders: &self.folders,
+            folders: &self.reads.cache,
             expanded: &self.expanded,
             query: &self.query,
             creating,
@@ -232,16 +313,9 @@ impl Explorer {
     }
 
     fn refresh(&mut self, cx: &mut Context<Self>) {
-        self.revision += 1;
-        self.folders.clear();
-        self.load(self.root.clone(), cx);
+        if self.reads.cache.is_empty() { self.reads.load(self.root.clone()); }
+        self.reload(cx);
         self.rebuild(cx);
-    }
-
-    fn folder_visible(&self, folder: &Path) -> bool {
-        folder.starts_with(&self.root) && folder.ancestors()
-            .take_while(|p| *p != self.root)
-            .all(|p| self.expanded.contains(p))
     }
 
     pub(crate) fn sync_without_git(&mut self, cx: &mut Context<Self>) {
@@ -254,44 +328,21 @@ impl Explorer {
 
     /// Re-read the folders already shown, keeping the tree in place while it updates.
     fn reload(&mut self, cx: &mut Context<Self>) {
-        let revision = self.revision;
+        self.reads.reload = true;
+        self.schedule_read(cx);
+    }
+
+    fn schedule_read(&mut self, cx: &mut Context<Self>) {
+        let Some(paths) = self.reads.next_batch() else { return; };
         let root = self.root.clone();
-        let paths: Vec<PathBuf> = self
-            .folders
-            .iter()
-            .filter(|(_, listing)| !matches!(listing, Listing::Loading))
-            .map(|(path, _)| path.clone())
-            .collect();
-        let task = cx.background_spawn(async move {
-            paths
-                .into_iter()
-                .map(|path| {
-                    let result = read_folder(&root, &path);
-                    (path, result)
-                })
-                .collect::<Vec<_>>()
-        });
+        let task = cx.background_spawn(async move { read_batch(&root, paths) });
         cx.spawn(async move |this, cx| {
             let results = task.await;
             let _ = this.update(cx, |view, cx| {
-                if view.revision != revision {
-                    return;
-                }
-                let mut changed = false;
-                for (path, result) in results {
-                    if !view.folder_visible(&path) { continue; }
-                    let listing = match result {
-                        Ok(entries) => Listing::Ready(entries),
-                        Err(e) => Listing::Failed(reason(e)),
-                    };
-                    if !same_listing(view.folders.get(&path), &listing) {
-                        view.folders.insert(path, listing);
-                        changed = true;
-                    }
-                }
-                if changed {
+                if view.reads.complete(results, &view.expanded) {
                     view.rebuild(cx);
                 }
+                view.schedule_read(cx);
             });
         })
         .detach();
@@ -343,38 +394,8 @@ impl Explorer {
     }
 
     fn load(&mut self, path: PathBuf, cx: &mut Context<Self>) {
-        if self.folders.contains_key(&path) {
-            return;
-        }
-        self.folders.insert(path.clone(), Listing::Loading);
-        let revision = self.revision;
-        let root = self.root.clone();
-        let task = cx.background_spawn(async move {
-            let result = read_folder(&root, &path);
-            (path, result)
-        });
-        cx.spawn(async move |this, cx| {
-            let (path, result) = task.await;
-            let _ = this.update(cx, |view, cx| {
-                if view.revision != revision || !view.folder_visible(&path) {
-                    return;
-                }
-                let listing = match result {
-                    Ok(entries) => {
-                        for entry in &entries {
-                            if entry.kind == Kind::Folder && view.expanded.contains(&entry.path) {
-                                view.load(entry.path.clone(), cx);
-                            }
-                        }
-                        Listing::Ready(entries)
-                    }
-                    Err(e) => Listing::Failed(reason(e)),
-                };
-                view.folders.insert(path, listing);
-                view.rebuild(cx);
-            });
-        })
-        .detach();
+        self.reads.load(path);
+        self.schedule_read(cx);
     }
 
     fn select(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
@@ -383,7 +404,7 @@ impl Explorer {
                 self.expanded.insert(entry.path.clone());
                 self.load(entry.path.clone(), cx);
             } else {
-                self.folders.retain(|path, _| !path.starts_with(&entry.path));
+                self.reads.collapse(&entry.path);
             }
             self.rebuild(cx);
             return;
@@ -507,9 +528,9 @@ impl Explorer {
         .detach();
     }
 
-    fn deletion_plan(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<crate::tabs::RemovalPlan> {
+    fn deletion_plan(&mut self, target: &RemovalTarget, cx: &mut Context<Self>) -> Option<RemovalPlan> {
         let owner = self.owner.upgrade()?;
-        match owner.read(cx).plan_removal(path, cx) {
+        match owner.read(cx).plan_removal(target, cx) {
             Ok(plan) => Some(plan),
             Err(message) => {
                 self.error = Some(message.into());
@@ -520,7 +541,27 @@ impl Explorer {
     }
 
     fn delete(&mut self, path: PathBuf, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
-        if self.deletion_plan(&path, cx).is_none() {
+        let task = cx.background_spawn(async move {
+            let resolved = RemovalTarget::resolve(&path);
+            (path, resolved)
+        });
+        cx.spawn_in(window, async move |this, cx| {
+            let (path, resolved) = task.await;
+            let _ = this.update_in(cx, |view, window, cx| match resolved {
+                Ok(target) => view.confirm_delete(path, target, name, window, cx),
+                Err(error) => {
+                    view.error = Some(reason(error).into());
+                    cx.notify();
+                }
+            });
+        }).detach();
+    }
+
+    fn confirm_delete(
+        &mut self, path: PathBuf, target: RemovalTarget, name: SharedString,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.deletion_plan(&target, cx).is_none() {
             return;
         }
         confirm(
@@ -531,13 +572,10 @@ impl Explorer {
             window,
             cx,
             move |view, window, cx| {
-                let Some(plan) = view.deletion_plan(&path, cx) else { return; };
+                let Some(plan) = view.deletion_plan(&target, cx) else { return; };
                 let owner = view.owner.clone();
                 let root = view.root.clone();
-                let task = cx.background_spawn({
-                    let path = path.clone();
-                    async move { files::recycle(&root, &path) }
-                });
+                let task = cx.background_spawn(async move { files::recycle(&root, &path) });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = task.await;
                     // The user can switch projects and release this Explorer while the
@@ -741,7 +779,9 @@ impl Explorer {
             Kind::Folder if open => IconName::FolderOpen,
             Kind::Folder => IconName::FolderClosed,
             Kind::Link => IconName::ExternalLink,
-            Kind::Unavailable | Kind::Other => IconName::Ban,
+            Kind::Other => IconName::Ban,
+            #[cfg(not(windows))]
+            Kind::Unavailable => IconName::Ban,
             Kind::File => IconName::File,
         };
         let renaming = self
@@ -949,5 +989,84 @@ impl Render for Explorer {
                     .child(list)
                     .context_menu(Self::menu(cx.weak_entity(), self.root.clone(), None)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{FolderReads, HashSet, Kind, Path, PathBuf, Row, Walk, collect_rows, read_batch, read_folder};
+    use std::fs;
+
+    fn visible_names(reads: &FolderReads, root: &Path, expanded: &HashSet<PathBuf>) -> Vec<String> {
+        let mut rows = Vec::new();
+        collect_rows(&Walk { folders: &reads.cache, expanded, query: "", creating: None }, root, 0, &mut rows);
+        rows.into_iter().filter_map(|row| match row {
+            Row::Entry(_, entry) => Some(entry.name.to_string()),
+            _ => None,
+        }).collect()
+    }
+
+    #[test]
+    fn nested_listing_filters_git_and_sorts_folders_before_files() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let folder = root.join("assets");
+        fs::create_dir(&folder).unwrap();
+        for name in [".GiT", "Zoo"] { fs::create_dir(folder.join(name)).unwrap(); }
+        for name in ["b.txt", "Ação.txt"] { fs::write(folder.join(name), b"text").unwrap(); }
+        let entries = read_folder(root, &folder).unwrap();
+        assert_eq!(entries.iter().map(|e| e.name.as_ref()).collect::<Vec<&str>>(), ["Zoo", "Ação.txt", "b.txt"]);
+        assert!(entries[0].kind == Kind::Folder && entries[1].kind == Kind::File);
+        assert_eq!(entries[1].path, folder.join("Ação.txt"));
+    }
+
+    #[test]
+    fn refresh_burst_publishes_each_completed_batch_and_queues_one_more() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let mut reads = FolderReads::default();
+        let expanded = HashSet::new();
+        fs::write(root.join("initial"), b"initial").unwrap();
+        reads.load(root.to_owned());
+        let batch = reads.next_batch().unwrap();
+        reads.complete(read_batch(root, batch), &expanded);
+        fs::rename(root.join("initial"), root.join("intermediate")).unwrap();
+        reads.reload = true;
+        let delayed = read_batch(root, reads.next_batch().unwrap());
+        fs::rename(root.join("intermediate"), root.join("latest")).unwrap();
+        for _ in 0..8 {
+            reads.reload = true;
+            assert!(reads.next_batch().is_none());
+        }
+        assert_eq!(visible_names(&reads, root, &expanded), ["initial"]);
+        reads.complete(delayed, &expanded);
+        assert_eq!(visible_names(&reads, root, &expanded), ["intermediate"]);
+        let batch = reads.next_batch().unwrap();
+        reads.complete(read_batch(root, batch), &expanded);
+        assert_eq!(visible_names(&reads, root, &expanded), ["latest"]);
+        assert!(reads.next_batch().is_none());
+    }
+
+    #[test]
+    fn reopening_before_a_delayed_expansion_finishes_reads_the_folder_again() {
+        let project = tempfile::tempdir().unwrap();
+        let root = project.path();
+        let folder = root.join("assets");
+        fs::create_dir(&folder).unwrap();
+        fs::write(folder.join("old"), b"old").unwrap();
+        let expanded = HashSet::from([folder.clone()]);
+        let mut reads = FolderReads::default();
+        reads.load(root.to_owned());
+        let batch = reads.next_batch().unwrap();
+        reads.complete(read_batch(root, batch), &expanded);
+        let delayed = read_batch(root, reads.next_batch().unwrap());
+        reads.collapse(&folder);
+        fs::rename(folder.join("old"), folder.join("new")).unwrap();
+        reads.load(folder);
+        reads.complete(delayed, &expanded);
+        assert_eq!(visible_names(&reads, root, &expanded), ["assets"]);
+        let batch = reads.next_batch().unwrap();
+        reads.complete(read_batch(root, batch), &expanded);
+        assert_eq!(visible_names(&reads, root, &expanded), ["assets", "new"]);
     }
 }

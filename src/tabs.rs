@@ -3,12 +3,13 @@ use crate::{
     chat::process::Job,
     chat_view::ChatView,
     document::{Document, DocumentChanged},
+    files::{Kind, kind},
     modal::confirm,
     patch_view::PatchView,
     repository::{Change, Side, Snapshot},
 };
 use gpui::{prelude::*, *};
-use std::{cell::OnceCell, collections::HashMap, path::{Path, PathBuf}, sync::Arc};
+use std::{collections::HashMap, fs, io, path::{Path, PathBuf}, sync::Arc};
 
 pub(crate) struct Tab {
     pub id: u64,
@@ -55,11 +56,48 @@ pub(crate) struct ProjectTabs {
     pub active: u64,
 }
 
+/// Resolve the containing folder, never the selected entry itself. Recycling a junction
+/// removes its directory entry, not the checkout it points at.
+#[derive(Clone, Debug)]
+pub(crate) struct RemovalTarget {
+    path: PathBuf,
+    resolved: PathBuf,
+    directory: bool,
+}
+
+impl RemovalTarget {
+    pub(crate) fn resolve(path: &Path) -> io::Result<Self> {
+        let parent = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+        let name = path.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+        Ok(Self {
+            path: path.to_owned(),
+            resolved: parent.canonicalize()?.join(name),
+            directory: kind(&fs::symlink_metadata(path)?) == Kind::Folder,
+        })
+    }
+
+    // Used only in the background to check session folders before removing a worktree.
+    pub(crate) fn excludes_folder(&self, folder: &Path) -> bool {
+        !folder.starts_with(&self.path)
+            && folder.canonicalize().is_ok_and(|dir| !dir.starts_with(&self.resolved))
+    }
+
+    fn includes(&self, file: &Path, identity: Option<(&Path, &Path)>) -> bool {
+        let matches = |file: &Path, target: &Path| file == target || (self.directory && file.starts_with(target));
+        if matches(file, &self.path) { return true; }
+        let Some((root, relative)) = identity else { return false; };
+        match self.resolved.strip_prefix(root) {
+            Ok(target) => matches(relative, target),
+            Err(_) => self.directory && root.starts_with(&self.resolved),
+        }
+    }
+}
+
 /// Capture the exact revisions cleared for removal. Any edit during disk I/O is
 /// recoverable, even if a racing save has already cleared the editor's dirty flag.
 #[derive(Debug)]
 pub(crate) struct RemovalPlan {
-    path: PathBuf,
+    target: RemovalTarget,
     revisions: HashMap<u64, (PathBuf, u64)>,
 }
 
@@ -68,28 +106,24 @@ enum AfterRemoval { Keep, Close, Recover }
 
 impl RemovalPlan {
     fn prepare<'a>(
-        path: &Path,
-        documents: impl Iterator<Item = (u64, &'a Path, u64, bool)>,
+        target: &RemovalTarget,
+        documents: impl Iterator<Item = (u64, &'a Path, Option<(&'a Path, &'a Path)>, u64, bool)>,
     ) -> Result<Self, String> {
-        let canonical = OnceCell::new();
         let mut revisions = HashMap::new();
-        for (id, file, revision, dirty) in documents {
-            // Project roots may use different spellings of the same Windows path.
-            let inside = file.starts_with(path) || canonical.get_or_init(|| path.canonicalize().ok())
-                .as_ref().is_some_and(|root| file.canonicalize().is_ok_and(|p| p.starts_with(root)));
-            if inside {
+        for (id, file, identity, revision, dirty) in documents {
+            if target.includes(file, identity) {
                 if dirty {
                     return Err(format!("Salve ou feche o arquivo com alterações não salvas antes de continuar: {}", file.display()));
                 }
                 revisions.insert(id, (file.to_owned(), revision));
             }
         }
-        Ok(Self { path: path.to_owned(), revisions })
+        Ok(Self { target: target.clone(), revisions })
     }
 
-    fn after(&self, id: u64, file: &Path, revision: u64, dirty: bool) -> AfterRemoval {
+    fn after(&self, id: u64, file: &Path, identity: Option<(&Path, &Path)>, revision: u64, dirty: bool) -> AfterRemoval {
         let before = self.revisions.get(&id).filter(|(p, _)| p == file);
-        if before.is_none() && !file.starts_with(&self.path) {
+        if before.is_none() && !self.target.includes(file, identity) {
             AfterRemoval::Keep
         } else if dirty || revision != before.map_or(0, |(_, r)| *r) {
             AfterRemoval::Recover
@@ -456,24 +490,24 @@ impl Phoenix {
         }
         cx.notify();
     }
-    pub(crate) fn plan_removal(&self, path: &Path, cx: &App) -> Result<RemovalPlan, String> {
+    pub(crate) fn plan_removal(&self, target: &RemovalTarget, cx: &App) -> Result<RemovalPlan, String> {
         let documents = self.tab_groups().flat_map(|(_, tabs)| tabs.iter()).filter_map(|tab| {
             let Content::File { path, view, .. } = &tab.content else { return None; };
             let document = view.read(cx);
-            Some((tab.id, path.as_path(), document.edit_revision(), document.dirty()))
+            Some((tab.id, path.as_path(), document.path_identity(), document.edit_revision(), document.dirty()))
         });
-        RemovalPlan::prepare(path, documents)
+        RemovalPlan::prepare(target, documents)
     }
 
     pub(crate) fn documents_removed(&mut self, plan: &RemovalPlan, w: &mut Window, cx: &mut Context<Self>) {
         let mut keep = |tab: &Tab| {
             let Content::File { path, view, .. } = &tab.content else { return true; };
             let document = view.read(cx);
-            match plan.after(tab.id, path, document.edit_revision(), document.dirty()) {
+            match plan.after(tab.id, path, document.path_identity(), document.edit_revision(), document.dirty()) {
                 AfterRemoval::Keep => true,
                 AfterRemoval::Close => false,
                 AfterRemoval::Recover => {
-                    view.update(cx, |doc, cx| doc.disk_removed(cx));
+                    view.update(cx, |doc, cx| doc.disk_removed(plan.target.directory, cx));
                     true
                 }
             }
@@ -508,7 +542,7 @@ impl Phoenix {
 
 #[cfg(test)]
 mod tests {
-    use super::{AfterRemoval, RemovalPlan, retain_selected};
+    use super::{AfterRemoval, RemovalPlan, RemovalTarget, retain_selected};
     use std::path::Path;
 
     #[test]
@@ -517,13 +551,24 @@ mod tests {
         let one = target.join("one.rs");
         let two = target.join("nested/two.rs");
         let other = Path::new("project/elsewhere.rs");
-        let tabs = [(1, one.as_path(), 4, false), (2, two.as_path(), 0, true)];
-        assert!(RemovalPlan::prepare(target, tabs.into_iter()).unwrap_err().contains("two.rs"));
-        let plan = RemovalPlan::prepare(target, [(1, one.as_path(), 4, false)].into_iter()).unwrap();
-        assert_eq!(plan.after(1, &one, 4, false), AfterRemoval::Close);
-        assert_eq!(plan.after(1, &one, 5, false), AfterRemoval::Recover);
-        assert_eq!(plan.after(2, &two, 1, true), AfterRemoval::Recover);
-        assert_eq!(plan.after(1, other, 5, true), AfterRemoval::Keep);
+        let target = RemovalTarget { path: target.into(), resolved: target.into(), directory: true };
+        let tabs = [(1, one.as_path(), None, 4, false), (2, two.as_path(), None, 0, true)];
+        assert!(RemovalPlan::prepare(&target, tabs.into_iter()).unwrap_err().contains("two.rs"));
+        let plan = RemovalPlan::prepare(&target, [(1, one.as_path(), None, 4, false)].into_iter()).unwrap();
+        assert_eq!(plan.after(1, &one, None, 4, false), AfterRemoval::Close);
+        assert_eq!(plan.after(1, &one, None, 5, false), AfterRemoval::Recover);
+        assert_eq!(plan.after(2, &two, None, 1, true), AfterRemoval::Recover);
+        assert_eq!(plan.after(1, other, None, 5, true), AfterRemoval::Keep);
+    }
+
+    #[test]
+    fn a_draft_opened_through_an_alias_still_blocks_removing_the_real_folder() {
+        let target = RemovalTarget { path: "repo/src".into(), resolved: "volume/repo/src".into(), directory: true };
+        let path = Path::new("alias/deep/draft");
+        let identity = Some((Path::new("volume/repo/src/registered"), Path::new("deep/draft")));
+        assert!(RemovalPlan::prepare(&target, [(1, path, identity, 4, true)].into_iter()).unwrap_err().contains("draft"));
+        let plan = RemovalPlan::prepare(&target, std::iter::empty()).unwrap();
+        assert_eq!(plan.after(2, path, identity, 1, true), AfterRemoval::Recover);
     }
 
     #[test]

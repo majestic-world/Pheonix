@@ -1,4 +1,4 @@
-use crate::{Phoenix, TOOLS, modal::confirm, theme::*};
+use crate::{Phoenix, TOOLS, modal::confirm, theme::*, worktrees::ProjectListing};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -458,18 +458,16 @@ fn project_places<'a>(
 fn exclusive_contexts(
     root: &Path,
     projects: &[PathBuf],
-    listings: &HashMap<PathBuf, Result<Vec<crate::worktrees::Tree>, String>>,
+    listings: &HashMap<PathBuf, ProjectListing>,
 ) -> HashSet<PathBuf> {
-    let places = |folder: &Path| listings.get(folder).and_then(|r| r.as_deref().ok());
-    let mut owned: HashSet<_> = project_places(root, places(root)).map(|(p, _)| p.to_owned()).collect();
+    let known = listings.get(root).filter(|list| list.current).map(|list| list.trees.as_slice());
+    let mut owned: HashSet<_> = project_places(root, known).map(|(p, _)| p.to_owned()).collect();
     for other in projects.iter().filter(|folder| *folder != root) {
-        for (shared, _) in project_places(other, places(other)) {
+        // A failed, pending or not-yet-started listing cannot disprove shared ownership,
+        // even of the exact registered root. Unlist the project but keep its contexts.
+        let Some(known) = listings.get(other).filter(|list| list.current) else { return HashSet::new(); };
+        for (shared, _) in project_places(other, Some(&known.trees)) {
             owned.remove(shared);
-        }
-        // With a pending listing even an explicitly registered root could turn out to
-        // be another project's linked checkout. Unlisting is safe; closing tabs isn't.
-        if !listings.contains_key(other) {
-            return HashSet::new();
         }
     }
     owned
@@ -677,7 +675,7 @@ impl Phoenix {
             .prefs
             .folders
             .iter()
-            .filter_map(|root| self.project_trees.get(root)?.as_ref().ok())
+            .filter_map(|root| self.project_trees.get(root).map(|listing| &listing.trees))
             .flatten()
             .map(|tree| tree.path.as_path())
             .collect();
@@ -711,7 +709,7 @@ impl Phoenix {
     ) -> Div {
         let name = folder_name(root);
         let open = !self.collapsed_projects.contains(root);
-        let trees = self.project_trees.get(root).and_then(|t| t.as_ref().ok());
+        let trees = self.project_trees.get(root).map(|listing| &listing.trees).filter(|trees| !trees.is_empty());
         // The project holds the open folder, and how many sessions run in its folders.
         let (mut active, mut live) = (false, 0);
         for (path, _) in project_places(root, trees.map(Vec::as_slice)) {
@@ -1026,7 +1024,7 @@ impl Phoenix {
 
 #[cfg(test)]
 mod tests {
-    use super::{Preferences, exclusive_contexts, project_places};
+    use super::{Preferences, ProjectListing, exclusive_contexts, project_places};
     use crate::worktrees::Tree;
     use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
@@ -1054,10 +1052,34 @@ mod tests {
         let rows: Vec<_> = project_places(&a, Some(&trees)).map(|(p, _)| p).collect();
         assert_eq!(rows, [a.as_path(), repo]);
         let folders = vec![a.clone(), child.clone(), b.clone()];
+        let listing = |rows| {
+            let mut project = ProjectListing::default();
+            project.finish(Some(rows));
+            project
+        };
         let listings = HashMap::from([
-            (a.clone(), Ok(trees.clone())), (child, Ok(trees.clone())), (b, Ok(trees)),
+            (a.clone(), listing(trees.clone())), (child, listing(trees.clone())), (b, listing(trees)),
         ]);
         assert_eq!(exclusive_contexts(&a, &folders, &listings), HashSet::from([a.clone()]));
+    }
+
+    #[test]
+    fn an_inconclusive_listing_never_grants_exclusive_ownership_of_shared_tabs() {
+        let repo = PathBuf::from("shared");
+        let a = repo.join("a");
+        let b = repo.join("b");
+        let folders = [a.clone(), b.clone()];
+        let tree = Tree { path: repo.clone(), branch: None, primary: true, locked: false };
+        let mut listings = HashMap::<_, ProjectListing>::new();
+        listings.entry(a.clone()).or_default().finish(Some(vec![tree.clone()]));
+        assert!(exclusive_contexts(&a, &folders, &listings).is_empty());
+        let other = listings.entry(b.clone()).or_default();
+        other.finish(Some(vec![tree]));
+        other.finish(None);
+        assert_eq!(other.trees[0].path, repo, "the last shared checkout stays navigable");
+        assert!(exclusive_contexts(&a, &folders, &listings).is_empty());
+        listings.get_mut(&b).unwrap().finish(Some(Vec::new()));
+        assert_eq!(exclusive_contexts(&a, &folders, &listings), HashSet::from([a, repo]));
     }
 
     #[test]

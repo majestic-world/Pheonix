@@ -74,7 +74,7 @@ impl Progress {
         let states = item["agentsStates"].as_object();
         let prompt = (item["tool"] == "spawnAgent").then(|| nonblank(&item["prompt"])).flatten();
         let assignment = (matches!(s(item, "tool"), "spawnAgent" | "sendInput" | "resumeAgent")
-            && item["status"] != "failed").then_some(turn);
+            && item["status"] == "completed").then_some(turn);
         for id in rows(&item["receiverThreadIds"]).iter().filter_map(nonblank) {
             if id != root && states.is_none_or(|states| !states.contains_key(id)) {
                 self.update(id, None, at_ms, assignment, None, prompt, io);

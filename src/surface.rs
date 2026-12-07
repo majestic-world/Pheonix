@@ -6,10 +6,25 @@ use alacritty_terminal::term::{TermMode, cell::Cell, cell::Flags, color::Colors}
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use alacritty_terminal::Term;
 use gpui::{prelude::*, *};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
+use std::fs::{File, OpenOptions};
+use std::io;
+use std::mem::size_of_val;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle}};
+use std::path::{Component, Path, PathBuf, Prefix};
+use std::sync::{Arc, OnceLock};
+use windows::{
+    Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem::{FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile}},
+    Win32::{
+        Foundation::{HANDLE, OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE, RtlNtStatusToDosError, UNICODE_STRING},
+        Storage::FileSystem::{FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_TRAVERSE, GetDriveTypeW, SYNCHRONIZE},
+        System::{IO::IO_STATUS_BLOCK, WindowsProgramming::{DRIVE_CDROM, DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE}},
+    },
+    core::{PCWSTR, PWSTR},
+};
 
 fn packed(s: Rgb) -> u32 {
     u32::from_be_bytes([0, s.r, s.g, s.b])
@@ -170,36 +185,116 @@ struct Link {
 }
 
 struct LinkRow {
-    tab: u64,
-    line: Line,
-    chars: Arc<[char]>,
-    links: Option<Vec<Link>>,
-    hover: Option<(Point<Pixels>, usize)>,
-    click: Option<(Point<Pixels>, usize)>,
+    chars: Box<[char]>,
+    // Listing a large project for every word under the mouse would swamp the cell probes.
+    names: OnceLock<Option<SpacedNames>>,
 }
 
 impl LinkRow {
-    fn at(&self, column: usize) -> Option<&Link> {
-        self.links.as_ref()?.iter().find(|link| link.columns.contains(&column))
-    }
-
-    fn matches(&self, tab: u64, point: CellPoint, t: &Term<crate::session::Replies>) -> bool {
-        self.tab == tab && self.line == point.line && self.chars.len() == t.columns()
-            && self.chars.iter().enumerate().all(|(i, c)| *c == t.grid()[point.line][Column(i)].c)
+    fn new(chars: impl IntoIterator<Item = char>) -> Arc<Self> {
+        Arc::new(Self { chars: chars.into_iter().collect(), names: OnceLock::new() })
     }
 }
 
-/// Keep only the current row (including misses) and at most one filesystem job.
+#[derive(Clone)]
+struct LinkCell {
+    tab: u64,
+    point: CellPoint,
+    row: Arc<LinkRow>,
+    group: usize,
+}
+
+impl LinkCell {
+    fn new(tab: u64, point: CellPoint, row: Arc<LinkRow>) -> Self {
+        // Within an unbroken word all cells have the same candidates. Location suffixes
+        // and trailing punctuation can shrink a candidate, so split at those too.
+        let mut group = point.column.0;
+        let inside = |c| !delimiter(c) && !matches!(c, '.' | ':' | '\0');
+        if inside(row.chars[group]) {
+            while group > 0 && inside(row.chars[group - 1]) {
+                group -= 1;
+            }
+        }
+        Self { tab, point, row, group }
+    }
+
+    fn same_probe(&self, other: &Self) -> bool {
+        self.group == other.group && Arc::ptr_eq(&self.row, &other.row)
+    }
+
+    fn matches<T>(&self, tab: u64, line: Line, t: &Term<T>) -> bool {
+        self.tab == tab && self.point.line == line && self.row.chars.len() == t.columns()
+            && (t.topmost_line()..=t.bottommost_line()).contains(&line)
+            && self.row.chars.iter().zip(&t.grid()[line][..]).all(|(a, b)| *a == b.c)
+    }
+}
+
+#[derive(Default)]
+struct Resolution {
+    link: Option<Link>,
+    // A click must retry if a higher-priority candidate was unsafe to inspect on hover.
+    deferred: bool,
+}
+
+impl Resolution {
+    fn apply_click<T>(&self, cell: &LinkCell, tab: u64, t: &mut Term<T>) -> Option<&Link> {
+        if !cell.matches(tab, cell.point.line, t) { return None; }
+        if self.link.is_none() {
+            t.selection = Some(Selection::new(SelectionType::Simple, cell.point, Side::Left));
+        }
+        self.link.as_ref()
+    }
+}
+
+/// One filesystem job, one cached hit or miss, and independent pointer and click intents.
 #[derive(Default)]
 pub(super) struct TerminalLinks {
-    row: Option<LinkRow>,
+    hover: Option<LinkCell>,
+    pointer: Point<Pixels>,
+    click: Option<LinkCell>,
+    cache: Option<(LinkCell, Resolution)>,
     busy: bool,
 }
 
 impl TerminalLinks {
+    fn cached(&self, cell: &LinkCell) -> Option<&Resolution> {
+        self.cache.as_ref().filter(|(key, _)| key.same_probe(cell)).map(|(_, result)| result)
+    }
+
     fn highlighted(&self) -> Option<(Line, &Link)> {
-        let row = self.row.as_ref()?;
-        Some((row.line, row.at(row.hover?.1)?))
+        let cell = self.hover.as_ref()?;
+        Some((cell.point.line, self.cached(cell)?.link.as_ref()?))
+    }
+
+    fn next(&self) -> Option<(LinkCell, bool)> {
+        if self.busy { return None; }
+        if let Some(cell) = &self.click {
+            return Some((cell.clone(), true));
+        }
+        let cell = self.hover.as_ref()?;
+        self.cached(cell).is_none().then(|| (cell.clone(), false))
+    }
+
+    fn resolved_click(&mut self) -> Option<LinkCell> {
+        if self.cached(self.click.as_ref()?)?.deferred { return None; }
+        self.click.take()
+    }
+
+    fn finish(&mut self, cell: LinkCell, result: Resolution, current: bool, under_pointer: Option<CellPoint>) {
+        self.busy = false;
+        // Scrolling can leave this logical line intact in history but move a different
+        // cell under the stationary mouse. Only hover follows the viewport.
+        if self.hover.as_ref().is_some_and(|h| Some(h.point) != under_pointer) {
+            self.hover = None;
+        }
+        let hover = self.hover.as_ref().is_some_and(|h| h.same_probe(&cell));
+        let click = self.click.as_ref().is_some_and(|c| c.same_probe(&cell));
+        if current && (hover || click) {
+            self.cache = Some((cell, result));
+        } else if !current {
+            if hover { self.hover = None; }
+            if click { self.click = None; }
+        }
     }
 }
 
@@ -223,75 +318,160 @@ fn trim_location(text: &str) -> &str {
     text
 }
 
+/// Hover only opens ordinary entries relative to a known local volume. In particular a
+/// mapped drive, device path or reparse in any component must not trigger network I/O.
+#[derive(Default)]
+struct LocalVolume {
+    drive: Option<(u8, Option<File>)>,
+    wide: Vec<u16>,
+}
+
+fn local_drive(path: &Path) -> Option<u8> {
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    let (Prefix::Disk(drive) | Prefix::VerbatimDisk(drive)) = prefix.kind() else { return None };
+    path.has_root().then_some(drive)
+}
+
+impl LocalVolume {
+    fn open(&mut self, path: &Path) -> io::Result<File> {
+        let unsupported = io::ErrorKind::Unsupported;
+        let drive = local_drive(path).ok_or(unsupported)?;
+        if self.drive.as_ref().is_none_or(|(key, _)| *key != drive) {
+            let root = [drive as u16, b':' as u16, b'\\' as u16, 0];
+            let kind = unsafe { GetDriveTypeW(PCWSTR(root.as_ptr())) };
+            let handle = matches!(kind, DRIVE_FIXED | DRIVE_RAMDISK | DRIVE_REMOVABLE | DRIVE_CDROM)
+                .then(|| OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0 | FILE_TRAVERSE.0)
+                    .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
+                    .open(path.ancestors().last().unwrap()).ok()).flatten();
+            self.drive = Some((drive, handle));
+        }
+        let root = self.drive.as_ref().and_then(|(_, f)| f.as_ref()).ok_or(unsupported)?;
+        let absolute = std::path::absolute(path)?;
+        let mut components = absolute.components();
+        components.next(); // drive
+        components.next(); // root
+        let relative = components.as_path();
+        if relative.as_os_str().is_empty() { return root.try_clone(); }
+        self.wide.clear();
+        self.wide.extend(relative.as_os_str().encode_wide().map(|c| if c == b'/' as u16 { b'\\' as u16 } else { c }));
+        let len = size_of_val(&self.wide[..]).try_into().map_err(|_| io::ErrorKind::InvalidInput)?;
+        let name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: PWSTR(self.wide.as_mut_ptr()) };
+        let attrs = OBJECT_ATTRIBUTES {
+            Length: size_of::<OBJECT_ATTRIBUTES>() as u32, RootDirectory: HANDLE(root.as_raw_handle()),
+            ObjectName: &name, Attributes: OBJ_CASE_INSENSITIVE | OBJ_DONT_REPARSE, ..Default::default()
+        };
+        let mut handle = HANDLE::default();
+        let mut status = IO_STATUS_BLOCK::default();
+        // The root and counted string stay live throughout this synchronous call. Never
+        // re-open the name to check its attributes or enumerate the resulting directory.
+        let rc = unsafe { NtOpenFile(&mut handle, (FILE_READ_ATTRIBUTES | SYNCHRONIZE).0, &attrs, &mut status,
+            (FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE).0, (FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT).0) };
+        if rc.0 < 0 {
+            return Err(io::Error::from_raw_os_error(unsafe { RtlNtStatusToDosError(rc) } as i32));
+        }
+        Ok(unsafe { File::from_raw_handle(handle.0) })
+    }
+}
+
 /// Ordinary prose can have quadratically many multiword substrings. Consult the base
 /// directory once for ambiguous bare names; retain only names actually present on this row.
 /// If the directory cannot be listed, individual paths can still be accessible.
 struct SpacedNames {
-    exact: HashSet<String>,
+    exact: HashMap<usize, Vec<String>>,
     lengths: HashSet<usize>,
 }
 
-fn spaced_names(base: &Path, folded_row: &str, width: usize) -> std::io::Result<SpacedNames> {
-    let mut names = SpacedNames { exact: HashSet::new(), lengths: HashSet::new() };
+fn spaced_names(base: &Path, chars: &[char], local: Option<&mut LocalVolume>) -> io::Result<SpacedNames> {
+    let mut names = SpacedNames { exact: HashMap::new(), lengths: HashSet::new() };
+    let mut folded_row: String = chars.iter().collect();
+    folded_row.make_ascii_lowercase();
     let ascii_row = folded_row.is_ascii();
-    for entry in base.read_dir()? {
-        let name = entry?.file_name();
-        let Some(name) = name.to_str().filter(|name| name.contains(' ')) else { continue };
+    let mut visit = |name: &OsStr| {
+        let Some(name) = name.to_str().filter(|name| name.contains(' ')) else { return };
         if ascii_row && name.is_ascii() {
             let folded = name.to_ascii_lowercase();
             if folded_row.contains(&folded) {
-                names.exact.insert(folded);
+                names.exact.entry(folded.len()).or_default().push(folded);
             }
         } else {
             // Windows performs ordinal case-insensitive comparison over UTF-16. For
             // non-ASCII, let metadata decide rather than presuming Rust's case folding.
             let len = name.encode_utf16().count();
-            if len <= width * 2 {
+            if len <= chars.len() * 2 {
                 names.lengths.insert(len);
             }
         }
+    };
+    if let Some(local) = local {
+        let folder = local.open(base)?;
+        if crate::files::kind(&folder.metadata()?) != crate::files::Kind::Folder {
+            return Err(io::ErrorKind::Unsupported.into());
+        }
+        crate::files::for_each_child(&folder, |name, _| { visit(name); Ok(()) })?;
+    } else {
+        for entry in base.read_dir()? { visit(&entry?.file_name()); }
     }
     Ok(names)
 }
 
-fn resolve_line(chars: &[char], base: &Path) -> Vec<Link> {
+fn select_link(chars: &[char], column: usize, mut lookup: impl FnMut(&str) -> Option<(PathBuf, bool)>) -> Option<Link> {
+    // Only this segment and substrings spanning this cell can contribute a link.
+    let hard = |c: &char| "\"<>|\0".contains(*c);
+    if hard(chars.get(column)?) { return None; }
+    let from = chars[..column].iter().rposition(hard).map_or(0, |i| i + 1);
+    let end = column + chars[column..].iter().position(hard).unwrap_or(chars.len() - column);
+    let chars = &chars[from..end];
+    let col = column - from;
+    let ends: Vec<_> = (col + 1..=chars.len()).filter(|&i|
+        !delimiter(chars[i - 1]) && (i == chars.len() || delimiter(chars[i]))).collect();
+    if ends.is_empty() { return None; }
     let text: String = chars.iter().collect();
     let offsets: Vec<_> = text.char_indices().map(|(byte, _)| byte).chain([text.len()]).collect();
-    let folded = text.to_ascii_lowercase();
-    let mut names = None;
-    let mut links = Vec::new();
-    let mut from = 0;
-    // These characters cannot occur inside a Windows path. Other punctuation (and
-    // especially spaces) may be both a word boundary and part of a real filename.
-    for segment in chars.split(|c| "\"<>|\0".contains(*c)) {
-        let end = from + segment.len();
-        let ends: Vec<_> = (from + 1..=end).filter(|&i|
-            !delimiter(chars[i - 1]) && (i == end || delimiter(chars[i]))).collect();
-        for start in (from..end).filter(|&i|
-            !delimiter(chars[i]) && (i == from || delimiter(chars[i - 1]))) {
-            for &stop in ends.iter().rev().take_while(|&&stop| stop > start) {
-                let byte = offsets[start];
-                let trimmed = trim_location(&text[byte..offsets[stop]]);
-                if trimmed.is_empty() {
-                    continue;
-                }
-                if trimmed.contains(' ') && !trimmed.contains(['\\', '/', ':'])
-                    && names.get_or_insert_with(|| spaced_names(base, &folded, chars.len()).ok())
-                        .as_ref().is_some_and(|names|
-                            !names.exact.contains(&folded[byte..byte + trimmed.len()])
-                                && (names.lengths.is_empty() || !names.lengths.contains(&trimmed.encode_utf16().count()))) {
-                    continue;
-                }
-                let path = base.join(trimmed);
-                if let Ok(meta) = path.metadata() {
-                    links.push(Link { columns: start..start + trimmed.chars().count(), path, directory: meta.is_dir() });
-                    break;
-                }
+    for start in (0..=col).filter(|&i| !delimiter(chars[i]) && (i == 0 || delimiter(chars[i - 1]))) {
+        for &stop in ends.iter().rev() {
+            let raw = &text[offsets[start]..offsets[stop]];
+            let name = trim_location(raw);
+            // Removed punctuation and location suffixes are all ASCII.
+            let stop = stop - (raw.len() - name.len());
+            if stop > col && let Some((path, directory)) = lookup(name) {
+                return Some(Link { columns: from + start..from + stop, path, directory });
             }
         }
-        from = end + 1;
     }
-    links
+    None
+}
+
+fn resolve_at(row: &LinkRow, column: usize, base: &Path, click: bool) -> Resolution {
+    let mut local = LocalVolume::default();
+    let mut click_names = None;
+    let mut deferred = false;
+    let link = select_link(&row.chars, column, |name| {
+        if name.contains(' ') && !name.contains(['\\', '/', ':']) {
+            let names = row.names.get_or_init(|| spaced_names(base, &row.chars, Some(&mut local)).ok());
+            let names = match names {
+                Some(names) => Some(names),
+                None if click => click_names.get_or_insert_with(|| spaced_names(base, &row.chars, None).ok()).as_ref(),
+                None => None,
+            };
+            if names.is_some_and(|names|
+                !names.exact.get(&name.len()).is_some_and(|set| set.iter().any(|s| s.eq_ignore_ascii_case(name)))
+                    && (names.lengths.is_empty() || !names.lengths.contains(&name.encode_utf16().count()))) {
+                return None;
+            }
+        }
+        let path = base.join(name);
+        let meta = if click {
+            path.metadata().ok()?
+        } else {
+            match local.open(&path).and_then(|file| file.metadata()) {
+                Ok(meta) if crate::files::kind(&meta) != crate::files::Kind::Link => meta,
+                Err(e) if e.kind() == io::ErrorKind::NotFound => return None,
+                _ => { deferred = true; return None; }
+            }
+        };
+        Some((path, meta.is_dir()))
+    });
+    Resolution { link, deferred }
 }
 
 impl Phoenix {
@@ -313,43 +493,32 @@ impl Phoenix {
             .then(|| self.cell_at(p, t))
     }
 
+    fn link_cell(&self, p: Point<Pixels>) -> Option<LinkCell> {
+        let t = self.session()?.grid.lock().unwrap();
+        let point = self.link_point(p, &t)?;
+        let links = &self.terminal_links;
+        let known = [links.hover.as_ref(), links.click.as_ref(), links.cache.as_ref().map(|(key, _)| key)]
+            .into_iter().flatten().find(|cell| cell.matches(self.active, point.line, &t));
+        if let Some(cell) = known && cell.point == point { return Some(cell.clone()); }
+        let row = known.map_or_else(|| {
+            let grid_row = &t.grid()[point.line];
+            LinkRow::new((0..t.columns()).map(|i| grid_row[Column(i)].c))
+        }, |cell| cell.row.clone());
+        Some(LinkCell::new(self.active, point, row))
+    }
+
     pub(super) fn hover_link(&mut self, p: Point<Pixels>, held: bool, cx: &mut Context<Self>) {
         let before = self.terminal_links.highlighted().map(|(line, link)| (line, link.columns.start));
+        self.terminal_links.pointer = p;
         let visible = !self.settings && !self.launcher_open;
-        if !visible || self.terminal_links.row.as_ref().is_some_and(|row|
-            row.tab != self.active || (!held && row.click.is_none())) {
-            self.terminal_links.row = None;
+        if !visible || self.terminal_links.click.as_ref().is_some_and(|c| c.tab != self.active) {
+            self.terminal_links.click = None;
         }
-        let current = (held && visible).then(|| {
-            let t = self.session()?.grid.lock().unwrap();
-            let point = self.link_point(p, &t)?;
-            let row = self.terminal_links.row.as_ref();
-            let new_row = (!row.is_some_and(|row| row.matches(self.active, point, &t))).then(|| {
-                let grid_row = &t.grid()[point.line];
-                LinkRow {
-                    tab: self.active, line: point.line,
-                    chars: (0..t.columns()).map(|i| grid_row[Column(i)].c).collect(),
-                    links: None, hover: None, click: None,
-                }
-            });
-            Some((new_row, point.column.0))
-        }).flatten();
-        match current {
-            Some((new_row, column)) => {
-                if let Some(row) = new_row {
-                    self.terminal_links.row = Some(row);
-                }
-                if let Some(row) = &mut self.terminal_links.row {
-                    row.hover = Some((p, column));
-                }
-                self.resolve_terminal_links(cx);
-            }
-            None => {
-                if let Some(row) = &mut self.terminal_links.row {
-                    row.hover = None;
-                }
-            }
+        self.terminal_links.hover = (held && visible).then(|| self.link_cell(p)).flatten();
+        if self.terminal_links.hover.is_none() && self.terminal_links.click.is_none() {
+            self.terminal_links.cache = None;
         }
+        self.resolve_terminal_links(cx);
         let after = self.terminal_links.highlighted().map(|(line, link)| (line, link.columns.start));
         if before != after {
             cx.notify();
@@ -357,62 +526,45 @@ impl Phoenix {
     }
 
     fn resolve_terminal_links(&mut self, cx: &mut Context<Self>) {
-        let Some(row) = &self.terminal_links.row else { return };
-        if self.terminal_links.busy || row.links.is_some() || (row.hover.is_none() && row.click.is_none()) {
-            return;
+        if let Some(cell) = self.terminal_links.resolved_click() {
+            self.apply_link_click(&cell, cx);
         }
+        let Some((cell, click)) = self.terminal_links.next() else { return };
         self.terminal_links.busy = true;
-        let chars = row.chars.clone();
         let base = self.directory.clone();
         let task = cx.background_spawn(async move {
-            let links = resolve_line(&chars, &base);
-            (chars, links)
+            let result = resolve_at(&cell.row, cell.point.column.0, &base, click);
+            (cell, result)
         });
         cx.spawn(async move |this, cx| {
-            let (chars, links) = task.await;
+            let (cell, result) = task.await;
             let _ = this.update(cx, |v, cx| {
-                v.terminal_links.busy = false;
-                if let Some(row) = &v.terminal_links.row
-                    && Arc::ptr_eq(&row.chars, &chars)
-                {
-                    // A running program may rewrite or scroll a row without a mouse move.
-                    let current = |(p, col)| {
-                        !v.settings && !v.launcher_open && v.session().is_some_and(|s| {
-                            let t = s.grid.lock().unwrap();
-                            v.link_point(p, &t).is_some_and(|point|
-                                point.column.0 == col && row.matches(v.active, point, &t))
-                        })
-                    };
-                    let click = row.click.filter(|&at| current(at));
-                    let hovering = row.hover.is_some_and(current);
-                    if hovering || click.is_some() {
-                        let row = v.terminal_links.row.as_mut().unwrap();
-                        row.links = Some(links);
-                        row.click = None;
-                        if !hovering {
-                            row.hover = None;
-                        }
-                        if let Some((p, col)) = click {
-                            v.open_terminal_link(p, col, cx);
-                        }
-                        if v.terminal_links.highlighted().is_some() {
-                            cx.notify();
-                        }
-                    } else {
-                        v.terminal_links.row = None;
-                    }
+                let (current, under_pointer) = if let Some(session) = v.session().filter(|_| !v.settings && !v.launcher_open) {
+                    let t = session.grid.lock().unwrap();
+                    (cell.matches(v.active, cell.point.line, &t), v.link_point(v.terminal_links.pointer, &t))
+                } else {
+                    (false, None)
+                };
+                let had_hover = v.terminal_links.hover.is_some();
+                v.terminal_links.finish(cell, result, current, under_pointer);
+                if (had_hover && v.terminal_links.hover.is_none()) || v.terminal_links.highlighted().is_some() {
+                    cx.notify();
                 }
-                // Only the latest row was retained while this job ran.
                 v.resolve_terminal_links(cx);
             });
         }).detach();
     }
 
-    fn open_terminal_link(&mut self, p: Point<Pixels>, column: usize, cx: &mut Context<Self>) {
-        let Some(link) = self.terminal_links.row.as_ref().and_then(|row| row.at(column)) else {
-            self.select_at(p, true, cx);
+    fn apply_link_click(&mut self, cell: &LinkCell, cx: &mut Context<Self>) {
+        if self.settings || self.launcher_open { return; }
+        let Some(s) = self.session() else { return };
+        let mut t = s.grid.lock().unwrap();
+        let result = self.terminal_links.cached(cell).expect("resolved click");
+        let Some(link) = result.apply_click(cell, self.active, &mut t) else {
+            cx.notify();
             return;
         };
+        drop(t);
         if let Err(error) = crate::files::reveal(&link.path, !link.directory) {
             self.notice = format!("Não foi possível abrir {}: {error}", link.path.display());
             cx.notify();
@@ -468,23 +620,20 @@ impl Phoenix {
                 cx.listener(|v, e: &MouseDownEvent, w, cx| {
                     w.focus(&v.focus, cx);
                     // Ctrl+click opens a path in File Explorer, as Windows Terminal opens links.
-                    if e.modifiers.control {
-                        v.hover_link(e.position, true, cx);
-                        if let Some(row) = &mut v.terminal_links.row
-                            && let Some((p, col)) = row.hover {
-                            if row.links.is_some() {
-                                v.open_terminal_link(p, col, cx);
-                            } else {
-                                row.click = Some((p, col));
-                            }
-                            return;
-                        }
+                    v.terminal_links.click = None;
+                    v.terminal_links.pointer = e.position;
+                    if e.modifiers.control && let Some(cell) = v.link_cell(e.position) {
+                        v.terminal_links.hover = Some(cell.clone());
+                        v.terminal_links.click = Some(cell);
+                        v.resolve_terminal_links(cx);
+                        return;
                     }
                     v.select_at(e.position, true, cx)
                 }),
             )
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
                 if e.pressed_button == Some(MouseButton::Left) {
+                    v.terminal_links.pointer = e.position;
                     v.select_at(e.position, false, cx)
                 } else {
                     v.hover_link(e.position, e.modifiers.control, cx);
@@ -692,7 +841,9 @@ impl Phoenix {
 
 #[cfg(test)]
 mod tests {
-    use super::{Color, Colors, NamedColor, Rgb, cell_colors, color, resolve_line};
+    use super::{CellPoint, Color, Colors, Column, Line, Link, LinkCell, LinkRow, NamedColor, Path, Resolution,
+        Rgb, Side, Size, Term, TerminalLinks, cell_colors, color, local_drive, resolve_at, select_link};
+    use alacritty_terminal::{event::VoidListener, grid::Scroll, term::{Config, viewport_to_point}};
     use crate::theme::AppearanceTheme;
 
     #[test]
@@ -724,30 +875,127 @@ mod tests {
         let folder = root.path().join("Test Ide");
         std::fs::create_dir_all(folder.join("src")).unwrap();
         std::fs::write(folder.join("src").join("main.rs"), "").unwrap();
-        let line = |text: String| text.chars().collect::<Vec<char>>();
+        let line = |text: String| LinkRow::new(text.chars());
 
         // A PowerShell prompt: the folder ends before `>` even though it holds a space.
         let prompt = line(format!("PS {}> ", folder.display()));
-        let col = prompt.len() - 4;
-        let links = resolve_line(&prompt, root.path());
-        let link = links.iter().find(|link| link.columns.contains(&col)).unwrap();
+        let col = prompt.chars.len() - 4;
+        let link = resolve_at(&prompt, col, root.path(), false).link.unwrap();
         assert_eq!(link.path, folder);
         assert_eq!(link.columns, 3..3 + folder.display().to_string().chars().count());
-        assert!(!links.iter().any(|link| link.columns.contains(&0)));
+        assert!(resolve_at(&prompt, 0, root.path(), false).link.is_none());
 
         // Compiler output: a relative file with `:line:column`.
         let error = line("error at Test Ide\\src\\main.rs:12:5: boom".into());
-        let links = resolve_line(&error, root.path());
-        let link = links.iter().find(|link| link.columns.contains(&20)).unwrap();
+        let link = resolve_at(&error, 20, root.path(), false).link.unwrap();
         assert_eq!(link.path, root.path().join("Test Ide\\src\\main.rs"));
         assert_eq!(link.columns, 9..29);
 
         // Bare names need no slash, extension or quotes, and the space itself is clickable.
         std::fs::write(root.path().join("build log"), "").unwrap();
         let output = line("created BUILD LOG and Test Ide; missing file".into());
-        let links = resolve_line(&output, root.path());
-        assert!(links.iter().any(|link| link.columns == (8..17) && !link.directory));
-        assert!(links.iter().any(|link| link.columns == (22..30) && link.directory));
-        assert!(!links.iter().any(|link| link.columns.contains(&35)));
+        let file = resolve_at(&output, 13, root.path(), false).link.unwrap();
+        assert_eq!(file.columns, 8..17);
+        assert!(!file.directory);
+        let dir = resolve_at(&output, 26, root.path(), true).link.unwrap();
+        assert_eq!(dir.columns, 22..30);
+        assert!(dir.directory);
+        assert!(resolve_at(&output, 35, root.path(), false).link.is_none());
+    }
+
+    #[test]
+    fn lookup_only_sees_candidates_covering_the_requested_cell_after_trimming() {
+        let chars: Vec<_> = "outside|one two.txt:12:4|else".chars().collect();
+        let mut tried = Vec::new();
+        select_link(&chars, 14, |name| { tried.push(name.to_owned()); None });
+        assert_eq!(tried, ["one two.txt", "two.txt"]);
+        for column in [7, 19, 23, 24] {
+            select_link(&chars, column, |_| panic!("separator or location suffix reached lookup"));
+        }
+        let chosen = select_link(&chars, 14, |name| Some((name.into(), false))).unwrap();
+        assert_eq!(chosen.path, Path::new("one two.txt"));
+        assert_eq!(chosen.columns, 8..19);
+    }
+
+    #[test]
+    fn hover_only_admits_absolute_disk_paths_to_the_volume_check() {
+        for path in [r"\\fixture.invalid\share\entry", "//fixture.invalid/share/entry",
+            r"\\?\UNC\fixture.invalid\share", r"\\.\pipe\fixture", r"D:relative"] {
+            assert_eq!(local_drive(Path::new(path)), None);
+        }
+        for path in [r"D:\fixture", r"\\?\D:\fixture"] {
+            assert_eq!(local_drive(Path::new(path)), Some(b'D'));
+        }
+    }
+
+    #[test]
+    fn moving_to_another_row_keeps_the_clicked_target_and_the_selection_anchor() {
+        let mut t = Term::new(Config::default(), &Size(3, 2), VoidListener);
+        let point = |row, col| CellPoint::new(Line(row), Column(col));
+        let row = LinkRow::new(['a', 'b', 'c']);
+        for (i, c) in row.chars.iter().enumerate() { t.grid_mut()[point(0, i)].c = *c; }
+        let job = LinkCell::new(7, point(0, 0), row.clone());
+        let click = LinkCell::new(7, point(0, 1), row);
+        let moved = LinkCell::new(7, point(1, 2), LinkRow::new([' '; 3]));
+        for hit in [true, false] {
+            let mut links = TerminalLinks {
+                click: Some(click.clone()), hover: Some(moved.clone()), busy: true, ..Default::default()
+            };
+            let result = Resolution { link: hit.then(|| Link {
+                columns: 0..3, path: "abc".into(), directory: false,
+            }), deferred: false };
+            links.finish(job.clone(), result, job.matches(7, job.point.line, &t), Some(moved.point));
+            let clicked = links.resolved_click().unwrap();
+            let open = links.cached(&clicked).unwrap().apply_click(&clicked, 7, &mut t);
+            if hit {
+                assert_eq!(open.unwrap().path, Path::new("abc"));
+                assert!(t.selection.is_none());
+            } else {
+                assert!(open.is_none());
+                let mut selection = t.selection.take().unwrap();
+                selection.update(point(0, 2), Side::Right);
+                assert_eq!(selection.to_range(&t).unwrap().start, point(0, 1));
+            }
+            assert_eq!(links.next().unwrap().0.point, moved.point);
+        }
+        let mut links = TerminalLinks { click: Some(click.clone()), hover: Some(moved.clone()), ..Default::default() };
+        links.finish(job, Resolution { link: None, deferred: true }, true, Some(moved.point));
+        assert!(links.resolved_click().is_none());
+        let (retry, explicit) = links.next().unwrap();
+        assert!(explicit);
+        assert_eq!(retry.point, click.point);
+    }
+
+    #[test]
+    fn scrolling_an_intact_row_away_clears_hover_but_not_the_accepted_click() {
+        let mut t = Term::new(Config::default(), &Size(2, 2), VoidListener);
+        t.grid_mut()[Line(0)][Column(0)].c = 'a';
+        t.grid_mut().scroll_up(&(Line(0)..Line(2)), 1);
+        t.scroll_display(Scroll::Top);
+        let mouse = CellPoint::new(0usize, Column(0));
+        let point = viewport_to_point(t.grid().display_offset(), mouse);
+        let cell = LinkCell::new(4, point, LinkRow::new(['a', ' ']));
+        let mut links = TerminalLinks { hover: Some(cell.clone()), click: Some(cell.clone()), ..Default::default() };
+        t.scroll_display(Scroll::Bottom);
+        let now = viewport_to_point(t.grid().display_offset(), mouse);
+        assert_ne!(now, point);
+        let result = Resolution { link: Some(Link { columns: 0..1, path: "a".into(), directory: false }), deferred: false };
+        links.finish(cell.clone(), result, cell.matches(4, point.line, &t), Some(now));
+        assert!(links.highlighted().is_none());
+        let click = links.resolved_click().unwrap();
+        let link = links.cached(&click).unwrap().apply_click(&click, 4, &mut t).unwrap();
+        assert_eq!(link.path, Path::new("a"));
+    }
+
+    #[test]
+    fn recycled_rows_and_other_sessions_never_apply_a_resolved_click() {
+        let mut t = Term::new(Config::default(), &Size(2, 2), VoidListener);
+        let point = CellPoint::new(Line(0), Column(1));
+        let cell = LinkCell::new(4, point, LinkRow::new([' '; 2]));
+        let result = Resolution { link: Some(Link { columns: 0..2, path: "old".into(), directory: false }), deferred: false };
+        assert!(result.apply_click(&cell, 5, &mut t).is_none());
+        t.grid_mut()[point].c = 'x';
+        assert!(result.apply_click(&cell, 4, &mut t).is_none());
+        assert!(t.selection.is_none());
     }
 }

@@ -44,6 +44,7 @@ type Operation = Box<dyn FnOnce() -> Result<String> + Send>;
 
 enum Write {
     Git(Operation),
+    Checkout(Operation),
     /// The receiver holds the window context for a possible amend confirmation.
     Commit(async_channel::Sender<()>),
 }
@@ -283,6 +284,7 @@ impl Review {
             self.unseen_result = false;
             self.refresh(cx);
         } else {
+            self.reload_parked_trees(cx);
             self.unseen_result |= self.queue.failed;
             if !self.busy && self.queue.jobs.is_empty() {
                 self.predicted = false;
@@ -293,6 +295,19 @@ impl Review {
             self.pending = false;
         }
         cx.notify();
+    }
+
+    fn reload_parked_trees(&mut self, cx: &mut Context<Self>) {
+        if !self.visible && std::mem::take(&mut self.trees_changed) && let Some(repo) = &self.repo {
+            // A parked review may never take another snapshot. The project can
+            // already be updating this review, so notify it outside that borrow.
+            let owner = self.owner.clone();
+            let folder = self.folder.clone();
+            let checkout = repo.root.clone();
+            cx.spawn(async move |_, cx| {
+                let _ = owner.update(cx, |p, cx| p.reload_checkout_trees(&folder, &checkout, cx));
+            }).detach();
+        }
     }
 
     /// A file changed: arm one nudge unless one is already armed, so continuous writes
@@ -477,7 +492,7 @@ impl Review {
                         p.sync_diff(&repo, cx);
                     }
                     if moved {
-                        p.reload_trees_holding(&folder, cx);
+                        p.reload_checkout_trees(&folder, &repo.root, cx);
                     }
                 });
             }
@@ -760,12 +775,12 @@ impl Review {
         let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
         self.info = format!("Trocando para {name}…");
-        self.modify(cx, move || {
+        self.enqueue(Write::Checkout(Box::new(move || {
             repository::switch_branch(&root, &name, remote).map_err(|e| {
                 anyhow::anyhow!("{e}\nGuarde as alterações locais antes de trocar, se elas colidirem.")
             })?;
             Ok(String::new())
-        });
+        })), cx);
     }
 
     /// Show the name field for a new branch, which starts at HEAD.
@@ -796,10 +811,10 @@ impl Review {
         }
         let root = repo.root.clone();
         self.info = format!("Criando {name}…");
-        self.modify(cx, move || {
+        self.enqueue(Write::Checkout(Box::new(move || {
             repository::create_branch(&root, &name)?;
             Ok(format!("Branch {name} criada."))
-        });
+        })), cx);
     }
 
     fn stash(&mut self, cx: &mut Context<Self>) {
@@ -869,7 +884,11 @@ impl Review {
         cx: &mut Context<Self>,
         f: impl FnOnce() -> Result<String> + Send + 'static,
     ) {
-        self.queue.jobs.push_back(Write::Git(Box::new(f)));
+        self.enqueue(Write::Git(Box::new(f)), cx);
+    }
+
+    fn enqueue(&mut self, job: Write, cx: &mut Context<Self>) {
+        self.queue.jobs.push_back(job);
         if !self.busy {
             self.next(cx);
         }
@@ -921,8 +940,9 @@ impl Review {
         };
         self.busy = true;
         self.revision += 1;
-        let operation = match job {
-            Write::Git(operation) => operation,
+        let (operation, checkout) = match job {
+            Write::Git(operation) => (operation, false),
+            Write::Checkout(operation) => (operation, true),
             Write::Commit(turn) => {
                 let _ = turn.try_send(());
                 return;
@@ -932,6 +952,10 @@ impl Review {
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |v, cx| {
+                if checkout && result.is_ok() {
+                    v.trees_changed = true;
+                    v.reload_parked_trees(cx);
+                }
                 v.finish_write(result, cx);
             });
         })

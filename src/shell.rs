@@ -1,5 +1,6 @@
 //! The two PowerShell families on Windows. The preference names a family, never a build,
 //! and the executable is looked up at each launch, so updating 7.5 to 7.6 changes nothing.
+use crate::chat::process::command_output;
 use serde::{Deserialize, Serialize};
 use std::{
     env, fs,
@@ -79,7 +80,7 @@ pub fn survey() -> Vec<Installed> {
             .map(|family| {
                 s.spawn(move || {
                     let path = family.find()?;
-                    let version = Command::new(&path)
+                    let version = command_output(Command::new(&path)
                         .args([
                             "-NoLogo",
                             "-NoProfile",
@@ -87,8 +88,7 @@ pub fn survey() -> Vec<Installed> {
                             "-Command",
                             "$PSVersionTable.PSVersion.ToString()",
                         ])
-                        .creation_flags(0x08000000)
-                        .output()
+                        .creation_flags(0x08000000))
                         .ok()
                         .filter(|o| o.status.success())
                         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_owned())

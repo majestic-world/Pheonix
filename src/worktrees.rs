@@ -5,7 +5,7 @@ use crate::{
     Phoenix,
     modal::confirm,
     repository::{run, text},
-    tabs::RemovalPlan,
+    tabs::{Content, RemovalPlan, RemovalTarget},
     theme::*,
     workspace::{action, folder_name, primary_action},
 };
@@ -19,7 +19,8 @@ use gpui_kit::component::{
 };
 use rfd::AsyncFileDialog;
 use std::{
-    fs,
+    collections::HashSet,
+    env, fs, io,
     path::{Path, PathBuf},
 };
 
@@ -29,6 +30,33 @@ pub struct Tree {
     pub(crate) branch: Option<String>,
     pub(crate) primary: bool,
     pub(crate) locked: bool,
+}
+
+/// Keep the last known rows navigable, but use them for ownership only after a
+/// successful current listing. Replacing or dropping the task retires stale replies.
+#[derive(Default)]
+pub(crate) struct ProjectListing {
+    pub(crate) trees: Vec<Tree>,
+    pub(crate) current: bool,
+    load: Option<Task<()>>,
+}
+
+impl ProjectListing {
+    pub(crate) fn finish(&mut self, result: Option<Vec<Tree>>) {
+        self.current = result.is_some();
+        if let Some(trees) = result { self.trees = trees; }
+    }
+}
+
+fn list_project(root: &Path) -> Option<Vec<Tree>> {
+    if let Ok(trees) = list(root) { return Some(trees); }
+    // A plain folder is a conclusive empty listing. An inaccessible or broken
+    // checkout (including a .git file or a bare repo) is not. Never infer absence
+    // from localized Git stderr or an error other than a missing marker.
+    let missing = |path: PathBuf| fs::symlink_metadata(path).is_err_and(|e| e.kind() == io::ErrorKind::NotFound);
+    (env::var_os("GIT_DIR").is_none() && root.is_dir()
+        && root.ancestors().all(|dir| missing(dir.join(".git")) && missing(dir.join("HEAD"))))
+        .then(Vec::new)
 }
 
 pub fn list(root: &Path) -> Result<Vec<Tree>> {
@@ -186,6 +214,10 @@ fn create(root: &Path, name: &str, base: &str, dest: &Path) -> Result<()> {
 }
 
 fn remove(root: &Path, target: &Tree) -> Result<()> {
+    crate::files::with_recovery_guard(|| remove_checked(root, target))
+}
+
+fn remove_checked(root: &Path, target: &Tree) -> Result<()> {
     let current = list(root)?
         .into_iter()
         .find(|t| t.path == target.path && t.branch == target.branch)
@@ -202,6 +234,13 @@ fn remove(root: &Path, target: &Tree) -> Result<()> {
         .is_empty(),
         "A worktree contém alterações ou arquivos não rastreados."
     );
+    if let Some(marker) = crate::files::pending_recovery(&current.path)
+        .context("Não foi possível verificar as recuperações desta worktree.")? {
+        anyhow::bail!(
+            "Há uma recuperação pendente em {}. Restaure o arquivo ou descarte a recuperação antes de remover a worktree.",
+            marker.display()
+        );
+    }
     run(
         root,
         &[
@@ -229,17 +268,13 @@ pub struct Creator {
 }
 
 impl Phoenix {
-    fn worktree_removal_plan(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<RemovalPlan> {
-        let inside = |p: &Path| {
-            p.ancestors()
-                .any(|a| same_file::is_same_file(a, path).unwrap_or(true))
-        };
+    fn worktree_removal_plan(&mut self, target: &RemovalTarget, outside: &HashSet<PathBuf>, cx: &mut Context<Self>) -> Option<RemovalPlan> {
         let result = if self.removing.is_some() {
             Err("Aguarde a remoção da outra worktree.".into())
-        } else if self.sessions_to_stop(cx, inside).next().is_some() {
+        } else if self.sessions_to_stop(cx, |dir| !outside.contains(dir)).next().is_some() {
             Err("Encerre as sessões desta worktree antes de removê-la.".into())
         } else {
-            self.plan_removal(path, cx)
+            self.plan_removal(target, cx)
         };
         match result {
             Ok(plan) => Some(plan),
@@ -255,27 +290,35 @@ impl Phoenix {
     pub fn load_trees(&mut self, root: PathBuf, cx: &mut Context<Self>) {
         let task = cx.background_spawn({
             let root = root.clone();
-            async move { list(&root).map_err(|e| e.to_string()) }
+            async move { list_project(&root) }
         });
-        cx.spawn(async move |this, cx| {
+        let listing = self.project_trees.entry(root.clone()).or_default();
+        listing.current = false;
+        listing.load = Some(cx.spawn(async move |this, cx| {
             let listing = task.await;
             let _ = this.update(cx, |v, cx| {
-                if v.prefs.folders.contains(&root) {
-                    v.project_trees.insert(root, listing);
+                if let Some(project) = v.project_trees.get_mut(&root) {
+                    project.finish(listing);
                     cx.notify();
                 }
             });
-        })
-        .detach();
+        }));
     }
 
-    /// Registered subfolders may share a checkout. Refresh every rail group that lists it.
-    pub fn reload_trees_holding(&mut self, folder: &Path, cx: &mut Context<Self>) {
+    // The caller added or removed a worktree from this registered project's rail.
+    fn reload_trees_holding(&mut self, folder: &Path, cx: &mut Context<Self>) {
+        let primary = self.project_trees.get(folder).and_then(|listing| listing.trees.first())
+            .map(|tree| tree.path.clone());
+        self.reload_checkout_trees(folder, primary.as_deref().unwrap_or(folder), cx);
+    }
+
+    /// Subfolders may share this checkout, but a separately initialized nested
+    /// repository has its own branch and must not refresh its containing project.
+    pub(crate) fn reload_checkout_trees(&mut self, folder: &Path, checkout: &Path, cx: &mut Context<Self>) {
         for index in 0..self.prefs.folders.len() {
             let root = &self.prefs.folders[index];
             if root == folder || self.project_trees.get(root)
-                .and_then(|trees| trees.as_ref().ok())
-                .is_some_and(|trees| trees.iter().any(|t| folder.starts_with(&t.path)))
+                .is_some_and(|listing| listing.trees.iter().any(|t| t.path == checkout))
             {
                 self.load_trees(root.clone(), cx);
             }
@@ -458,7 +501,35 @@ impl Phoenix {
 
     /// Ask, then remove a clean linked worktree; its branch stays.
     pub fn remove_tree(&mut self, root: PathBuf, tree: Tree, w: &mut Window, cx: &mut Context<Self>) {
-        if self.worktree_removal_plan(&tree.path, cx).is_none() {
+        // A parked session can be on a disconnected share. Never resolve its
+        // directory in the window thread; an unknown/new session is not safe to stop.
+        let sessions: Vec<_> = self.tab_groups().filter(|(_, tabs)| tabs.iter().any(|tab|
+            matches!(tab.content, Content::Terminal { .. } | Content::Chat { .. })))
+            .map(|(dir, _)| dir.to_owned()).collect();
+        let path = tree.path.clone();
+        let resolve = cx.background_spawn(async move {
+            let target = RemovalTarget::resolve(&path)?;
+            let outside = sessions.into_iter().filter(|dir| target.excludes_folder(dir)).collect();
+            Ok::<_, io::Error>((target, outside))
+        });
+        let current = self.directory.clone();
+        cx.spawn_in(w, async move |this, cx| {
+            let result = resolve.await;
+            let _ = this.update_in(cx, |view, w, cx| {
+                if view.directory != current || !view.prefs.folders.contains(&root) { return; }
+                match result {
+                    Ok((target, outside)) => view.confirm_tree_removal(root, tree, target, outside, w, cx),
+                    Err(e) => {
+                        view.notice = format!("Não foi possível conferir a worktree: {e}");
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
+    }
+
+    fn confirm_tree_removal(&mut self, root: PathBuf, tree: Tree, target: RemovalTarget, outside: HashSet<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
+        if self.worktree_removal_plan(&target, &outside, cx).is_none() {
             return;
         }
         let mut detail = tree.path.display().to_string();
@@ -473,7 +544,7 @@ impl Phoenix {
             w,
             cx,
             move |v, w, cx| {
-                let Some(plan) = v.worktree_removal_plan(&tree.path, cx) else { return; };
+                let Some(plan) = v.worktree_removal_plan(&target, &outside, cx) else { return; };
                 let path = tree.path.clone();
                 v.removing = Some(path.clone());
                 let task = cx.background_spawn({

@@ -4,7 +4,7 @@
 mod format;
 use self::format::Format;
 use crate::{
-    files::{DiskConflict, EDIT_BYTES, Kind, Recovery, WriteOutcome, is_artifact, kind, open_document, reason, recoveries, restore, write_text},
+    files::{DiskConflict, EDIT_BYTES, Kind, Recovery, WriteOutcome, invalid_name, is_artifact, kind, open_document, reason, recoveries, restore, write_text},
     theme::palette,
     workspace::{action, primary_action},
 };
@@ -15,6 +15,7 @@ use gpui_kit::component::{
     input::{Editor, EditorState, InputEvent},
     text::TextView,
 };
+use rfd::AsyncFileDialog;
 use std::{
     fmt::Write as _,
     fs,
@@ -200,6 +201,22 @@ fn load_stream(file: impl Read, size: u64, path: &Path, theme: &HighlightTheme) 
     Ok(Loaded::Edit(format.editor_text(), format))
 }
 
+/// The native picker authorizes this new name, not replacement or traversal through
+/// junctions. Pin the entire path even when the selected folder is outside the project.
+fn write_copy(destination: &Path, text: &str) -> io::Result<()> {
+    let name = destination.file_name().and_then(|n| n.to_str()).ok_or(io::ErrorKind::InvalidInput)?;
+    if !destination.is_absolute() || invalid_name(name).is_some() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    let root = destination.ancestors().last().ok_or(io::ErrorKind::InvalidInput)?;
+    match write_text(root, destination, None, text)? {
+        WriteOutcome::Saved(_) => Ok(()),
+        WriteOutcome::Conflict(DiskConflict::Changed(_)) => Err(io::ErrorKind::AlreadyExists.into()),
+        WriteOutcome::Conflict(_) => Err(io::Error::other("O destino não está disponível para criar a cópia.")),
+        WriteOutcome::SaveCopyRequired => Err(io::ErrorKind::Unsupported.into()),
+    }
+}
+
 enum Body {
     Read(DocumentBody),
     Edit {
@@ -214,6 +231,7 @@ pub struct DocumentChanged;
 
 pub struct Document {
     root: PathBuf,
+    resolved_root: Option<PathBuf>,
     path: PathBuf,
     display: SharedString,
     body: Body,
@@ -239,6 +257,7 @@ impl Document {
             display: Self::display(&root, &path),
             formatted: is_markdown(&path),
             root,
+            resolved_root: None,
             path,
             body: Body::Read(DocumentBody::Notice("Lendo arquivo…")),
             revision: 0,
@@ -251,11 +270,11 @@ impl Document {
             error: None,
             scroll: ScrollHandle::new(),
         };
-        document.read_disk(false, window, cx);
+        document.read_disk(false, None, window, cx);
         document
     }
 
-    fn read_disk(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+    fn read_disk(&mut self, discard: bool, notice: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving { return; }
         let revision = self.revision;
         let generation = self.disk_generation;
@@ -263,12 +282,12 @@ impl Document {
         let theme = cx.theme().highlight_theme.clone();
         let task = cx.background_spawn({
             let (root, path) = (self.root.clone(), path.clone());
-            async move { load(&root, &path, &theme) }
+            async move { (root.canonicalize().ok(), load(&root, &path, &theme)) }
         });
         self.saving = true;
         cx.notify();
         cx.spawn_in(window, async move |this, cx| {
-            let loaded = task.await;
+            let (resolved_root, loaded) = task.await;
             let _ = this.update_in(cx, |document, window, cx| {
                 document.saving = false;
                 if generation != document.disk_generation { cx.notify(); return; }
@@ -276,6 +295,9 @@ impl Document {
                     document.error = Some("O rascunho mudou; o recarregamento foi cancelado.".into());
                     cx.notify();
                     return;
+                }
+                if loaded.is_ok() && resolved_root.is_some() {
+                    document.resolved_root = resolved_root;
                 }
                 document.recoveries.clear();
                 document.previewed_recovery = None;
@@ -313,7 +335,7 @@ impl Document {
                 };
                 if discard { document.revision += 1; }
                 document.saved_revision = document.revision;
-                document.error = None;
+                document.error = notice;
                 document.conflict = None;
                 cx.emit(DocumentChanged);
                 cx.notify();
@@ -333,13 +355,26 @@ impl Document {
         self.revision != self.saved_revision
     }
 
+    pub(crate) fn path_identity(&self) -> Option<(&Path, &Path)> {
+        Some((self.resolved_root.as_deref()?, self.path.strip_prefix(&self.root).ok()?))
+    }
+
     pub(crate) fn edit_revision(&self) -> u64 { self.revision }
 
-    pub(crate) fn disk_removed(&mut self, cx: &mut Context<Self>) {
+    fn set_conflict(&mut self, conflict: DiskConflict) {
+        self.error = Some(match conflict {
+            DiskConflict::Missing => "Arquivo removido. O rascunho foi mantido.",
+            DiskConflict::MissingParent => "A pasta do arquivo foi removida. Salve uma cópia para conservar o rascunho.",
+            DiskConflict::Changed(_) => "O arquivo mudou no disco. O rascunho foi mantido.",
+            DiskConflict::Unavailable => "O destino mudou e não pode ser sobrescrito.",
+        }.into());
+        self.conflict = Some(conflict);
+    }
+
+    pub(crate) fn disk_removed(&mut self, parent_removed: bool, cx: &mut Context<Self>) {
         self.revision += 1;
         self.disk_generation += 1;
-        self.conflict = Some(DiskConflict::Missing);
-        self.error = Some("Arquivo removido. Copie o rascunho ou recrie o arquivo.".into());
+        self.set_conflict(if parent_removed { DiskConflict::MissingParent } else { DiskConflict::Missing });
         cx.emit(DocumentChanged);
         cx.notify();
     }
@@ -362,23 +397,20 @@ impl Document {
         let Body::Edit { state, format, .. } = &self.body else {
             return;
         };
-        if self.saving || !self.dirty() || resolve != self.conflict.is_some() {
-            return;
-        }
-        if matches!(self.conflict, Some(DiskConflict::Unavailable)) { return; }
-        let conflict = self.conflict.clone();
+        if self.saving || !self.dirty() { return; }
+        let (recreate, observed) = match (&self.conflict, resolve) {
+            (None, false) => (false, None),
+            (Some(DiskConflict::Missing), true) => (true, None),
+            (Some(DiskConflict::Changed(bytes)), true) => (false, Some(bytes.clone())),
+            _ => return,
+        };
         let format = format.clone();
         let edit = state.read(cx).value();
         let generation = self.disk_generation;
         let revision = self.revision;
         let (root, path) = (self.root.clone(), self.path.clone());
         let task = cx.background_spawn(async move {
-            let expected = match &conflict {
-                Some(DiskConflict::Changed(bytes)) => Some(bytes.as_ref()),
-                Some(DiskConflict::Missing) => None,
-                Some(DiskConflict::Unavailable) => unreachable!("not eligible for overwrite"),
-                None => Some(format.0.as_bytes()),
-            };
+            let expected = (!recreate).then(|| observed.as_deref().unwrap_or_else(|| format.0.as_bytes()));
             let text = format.encode(&edit);
             (write_text(&root, &path, expected, &text), text)
         });
@@ -398,14 +430,10 @@ impl Document {
                         document.conflict = None;
                         document.error = warning.map(Into::into);
                     }
-                    Ok(WriteOutcome::Conflict(conflict)) => {
-                        document.error = Some(match conflict {
-                            DiskConflict::Missing => "Arquivo removido. O rascunho foi mantido.",
-                            DiskConflict::Changed(_) => "O arquivo mudou no disco. O rascunho foi mantido.",
-                            DiskConflict::Unavailable => "O destino mudou e não pode ser sobrescrito.",
-                        }.into());
-                        document.conflict = Some(conflict);
+                    Ok(WriteOutcome::SaveCopyRequired) => {
+                        document.error = Some("Não é possível substituir o original com segurança. Salve uma cópia em outro caminho.".into());
                     }
+                    Ok(WriteOutcome::Conflict(conflict)) => document.set_conflict(conflict),
                     Err(error) => {
                         document.error = Some(format!("Não foi possível salvar: {error}").into());
                     }
@@ -415,6 +443,49 @@ impl Document {
             });
         })
         .detach();
+    }
+
+    fn save_copy(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Body::Edit { state, format, .. } = &self.body else { return; };
+        if self.saving || !self.dirty() { return; }
+        let picker = AsyncFileDialog::new().set_parent(window).set_title("Salvar uma cópia").set_directory(&self.root)
+            .set_file_name(self.path.file_name().unwrap_or_default().to_string_lossy());
+        let original = self.path.clone();
+        let revision = self.revision;
+        let format = format.clone();
+        let text = state.read(cx).value();
+        self.saving = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let result = if let Some(file) = picker.save_file().await {
+                let destination = file.path().to_owned();
+                Some(cx.background_executor().spawn(async move {
+                    if destination == original {
+                        return Err(io::Error::new(io::ErrorKind::InvalidInput, "Escolha outro caminho para a cópia."));
+                    }
+                    write_copy(&destination, &format.encode(&text))?;
+                    Ok(destination)
+                }).await)
+            } else {
+                None
+            };
+            let _ = this.update(cx, |document, cx| {
+                document.saving = false;
+                // Exporting a snapshot never changes the original tab, its base, or
+                // its dirty revision, including edits made after opening the picker.
+                if let Some(result) = result {
+                    document.error = Some(match result {
+                        Ok(path) if document.revision != revision =>
+                            format!("Cópia salva em {}. As edições posteriores continuam na aba original.", path.display()),
+                        Ok(path) => format!("Cópia salva em {}. O rascunho original foi mantido.", path.display()),
+                        Err(e) if e.kind() == io::ErrorKind::AlreadyExists =>
+                            "O destino já existe. Nenhum arquivo foi substituído.".to_owned(),
+                        Err(e) => format!("Não foi possível salvar a cópia: {e}"),
+                    }.into());
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn inspect_recovery(&mut self, index: usize, cx: &mut Context<Self>) {
@@ -454,8 +525,17 @@ impl Document {
             let _ = this.update_in(cx, |document, window, cx| {
                 document.saving = false;
                 match result {
-                    Ok(()) if document.path == target => document.read_disk(false, window, cx),
-                    Ok(()) => document.error = Some(format!("Versão restaurada em {}. As cópias foram mantidas.", target.display()).into()),
+                    Ok(warning) => {
+                        // The restored original may be the very file we pinned for preview.
+                        // Drop the pins before opening it for ordinary editing again.
+                        document.recoveries.clear();
+                        document.previewed_recovery = None;
+                        if document.path == target {
+                            document.read_disk(false, warning.map(Into::into), window, cx);
+                        } else {
+                            document.error = Some(warning.unwrap_or_else(|| format!("Versão restaurada em {}.", target.display())).into());
+                        }
+                    }
                     Err(e) if e.kind() == io::ErrorKind::AlreadyExists =>
                         document.error = Some("O destino já existe. Nenhum arquivo foi substituído.".into()),
                     Err(e) => document.error = Some(format!("Não foi possível restaurar: {e}").into()),
@@ -526,15 +606,14 @@ impl Render for Document {
             Body::Read(DocumentBody::Notice(_)) => None,
         };
         let rendered = (self.formatted && markdown).then_some(source).flatten();
-        let (status, tone): (SharedString, u32) = match (&self.body, &self.error) {
-            (_, Some(error)) => (error.clone(), palette().warning),
-            (Body::Read(DocumentBody::Text { truncated: true, .. }), _) => {
+        let (status, tone): (SharedString, u32) = match &self.body {
+            Body::Read(DocumentBody::Text { truncated: true, .. }) => {
                 ("Somente leitura · primeiros 16 KiB".into(), palette().muted)
             }
-            (Body::Read(_), _) => ("Somente leitura".into(), palette().muted),
-            (Body::Edit { .. }, _) if self.saving => ("Salvando…".into(), palette().muted),
-            (Body::Edit { .. }, _) if self.dirty() => ("Não salvo".into(), palette().warning),
-            (Body::Edit { .. }, _) => ("Salvo".into(), palette().faint),
+            Body::Read(_) => ("Somente leitura".into(), palette().muted),
+            Body::Edit { .. } if self.saving => ("Salvando…".into(), palette().muted),
+            Body::Edit { .. } if self.dirty() => ("Não salvo".into(), palette().warning),
+            Body::Edit { .. } => ("Salvo".into(), palette().faint),
         };
         let editable = matches!(self.body, Body::Edit { .. });
         let header = div()
@@ -566,6 +645,11 @@ impl Render for Document {
                     .py(px(2.)),
                 )
             })
+            .when(editable && self.dirty() && self.error.is_some() && !self.saving, |d| {
+                d.child(action("save-copy", "Salvar uma cópia", cx.listener(|document, _, window, cx| {
+                    document.save_copy(window, cx);
+                })))
+            })
             .when(editable && self.conflict.is_some() && !self.saving, |d| {
                 d.child(action("copy-draft", "Copiar rascunho", cx.listener(|document, _, _, cx| {
                     if let Body::Edit { state, .. } = &document.body {
@@ -573,14 +657,16 @@ impl Render for Document {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 })))
-                .when(!matches!(self.conflict, Some(DiskConflict::Missing)), |d| {
+                .when(!matches!(self.conflict, Some(DiskConflict::Missing | DiskConflict::MissingParent)), |d| {
                     d.child(action("reload-document", "Descartar e recarregar", cx.listener(|document, _, window, cx| {
-                        document.read_disk(true, window, cx);
+                        document.read_disk(true, None, window, cx);
                     })))
                 })
-                .when(!matches!(self.conflict, Some(DiskConflict::Unavailable)), |d| {
-                    let label = if matches!(self.conflict, Some(DiskConflict::Missing)) { "Recriar arquivo" } else { "Sobrescrever" };
-                    d.child(action("overwrite-document", label, cx.listener(|document, _, _, cx| document.save(true, cx))))
+                .when(matches!(self.conflict, Some(DiskConflict::Missing)), |d| {
+                    d.child(action("recreate-document", "Recriar arquivo", cx.listener(|document, _, _, cx| document.save(true, cx))))
+                })
+                .when(matches!(self.conflict, Some(DiskConflict::Changed(_))), |d| {
+                    d.child(action("overwrite-document", "Sobrescrever", cx.listener(|document, _, _, cx| document.save(true, cx))))
                 })
             })
             .when(editable && self.dirty() && !self.saving && self.conflict.is_none(), |d| {
@@ -640,6 +726,11 @@ impl Render for Document {
             .bg(rgb(palette().panel))
             .text_color(rgb(palette().text))
             .child(header)
+            .children(self.error.as_ref().map(|message| {
+                div().id("document-error").role(Role::Alert).aria_label(message.clone())
+                    .flex_none().px_3().py_1().text_size(px(12.))
+                    .text_color(rgb(palette().warning)).child(message.clone())
+            }))
             .children(self.recoveries.iter().enumerate().map(|(i, item)| {
                 let choice = item.clone();
                 div().flex().items_center().gap_2().px_3().py_1().text_size(px(12.))
@@ -660,7 +751,7 @@ impl Render for Document {
 
 #[cfg(test)]
 mod tests {
-    use super::{DocumentBody, EDIT_BYTES, HighlightTheme, Loaded, PREVIEW_BYTES, fs, load, load_stream, preview_bytes, write_text, WriteOutcome};
+    use super::{DocumentBody, EDIT_BYTES, HighlightTheme, Loaded, PREVIEW_BYTES, fs, load, load_stream, preview_bytes, write_copy, write_text, WriteOutcome};
     use std::io::Seek;
 
     #[test]
@@ -724,6 +815,24 @@ mod tests {
         let encoded = format.encode(edit);
         assert!(matches!(write_text(dir.path(), &path, Some(format.0.as_bytes()), &encoded).unwrap(), WriteOutcome::Saved(_)));
         assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}<?php\r\necho 2;\nend\r\ninserted\r\nbye\r");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_copy_can_leave_a_removed_project_without_replacing_an_existing_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().join("removed");
+        fs::create_dir(&root).unwrap();
+        let original = root.join("notes");
+        fs::write(&original, "\u{feff}notes\r\n").unwrap();
+        let Loaded::Edit(_, format) = load(&root, &original, &HighlightTheme::default_dark()).unwrap()
+            else { panic!("expected editor"); };
+        fs::remove_dir_all(&root).unwrap();
+        let destination = dir.path().join("recovered");
+        write_copy(&destination, &format.encode("saved\n")).unwrap();
+        assert!(write_copy(&destination, "other draft").is_err());
+        assert_eq!(fs::read_to_string(destination).unwrap(), "\u{feff}saved\r\n");
+        assert!(!root.exists());
     }
 
     #[test]

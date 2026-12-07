@@ -5,18 +5,20 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as sleep } from 'node:timers/promises';
 import { pressButton } from './window-controls.mjs';
+import { gitEnvironment } from './git-environment.mjs';
 
 // Operate Phoenix through its window and check the resulting index independently.
 export async function verifyIndex(computer, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix review '));
+  const env = gitEnvironment(profile);
   const root = join(profile, 'repo');
   await mkdir(root);
-  const git = (...args) => execFileSync('git', args, { cwd: root, windowsHide: true, encoding: 'utf8' }).trimEnd();
+  const git = (...args) => execFileSync('git', args, { cwd: root, env, windowsHide: true, encoding: 'utf8' }).trimEnd();
   git('init','-b','main');git('config','user.name','Phoenix test');git('config','user.email','test@example.invalid');git('config','commit.gpgsign','false');
   const original = join(root, 'old.js'), renamed = join(root, 'renamed.js');
   const first = 'const version = "first";', second = 'const version = "second";', third = 'const version = "third";';
   await writeFile(original, first+'\n');git('add','old.js');await writeFile(original,second+'\n');
-  const app = spawn(executable, [], { cwd:root, env:{...process.env, LOCALAPPDATA:profile}, stdio:'ignore' });
+  const app = spawn(executable, [], { cwd:root, env, stdio:'ignore' });
   const window = await computer.window({app:executable, title:'Phoenix IDE', wait:8000});
   assert.equal(window.pid,app.pid,'Test needs its own Phoenix window');
   const waitTree = async (check, description) => {
@@ -51,6 +53,7 @@ export async function verifyIndex(computer, executable) {
 // Verify the filesystem watcher from the user's surface, before and after git init.
 export async function verifyWorkspaceChanges(computer, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix watcher '));
+  const env = gitEnvironment(profile);
   const root = join(profile, 'repo');
   const settings = join(profile, 'Phoenix IDE');
   let app;
@@ -58,7 +61,7 @@ export async function verifyWorkspaceChanges(computer, executable) {
     await Promise.all([mkdir(settings), mkdir(join(root, 'nested'), { recursive: true })]);
     await writeFile(join(settings, 'projects.json'), JSON.stringify({ folders: [root], current: root, inspector_mode: 'split' }));
     await writeFile(join(root, 'nested', 'old.txt'), 'first');
-    app = spawn(executable, [], { cwd: root, env: { ...process.env, LOCALAPPDATA: profile }, stdio: 'ignore' });
+    app = spawn(executable, [], { cwd: root, env, stdio: 'ignore' });
     const deadline = Date.now() + 10000;
     let fixture;
     while (!(fixture = (await computer.windows({ title: 'Phoenix IDE' })).find(w => w.pid === app.pid))) {
@@ -84,7 +87,7 @@ export async function verifyWorkspaceChanges(computer, executable) {
     await pressButton(win, 'nested');
     await seen('new.txt');
     await seen('old.txt', false);
-    const git = (...args) => execFileSync('git', args, { cwd: root, windowsHide: true, stdio: 'pipe' });
+    const git = (...args) => execFileSync('git', args, { cwd: root, env, windowsHide: true, stdio: 'pipe' });
     git('init', '-b', 'main');
     git('-c', 'user.name=Phoenix test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-m', 'initial');
     await seen('Iniciar repositório', false);
@@ -105,12 +108,13 @@ export async function verifyWorkspaceChanges(computer, executable) {
 }
 
 // Hold a real local push until both the next write and the project switch have happened.
-export async function verifyParkedGitQueue(computer, executable) {
+export async function verifyParkedGitQueue(computer, executable, { switchBranch = false } = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix Git queue '));
+  const env = gitEnvironment(profile);
   const a = join(profile, 'Alpha'), b = join(profile, 'Beta');
   const sub = join(a, 'Console');
   const prefs = join(profile, 'Phoenix IDE'), origin = join(profile, 'origin.git');
-  const git = (cwd, ...args) => execFileSync('git', args, { cwd, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).replaceAll('\r\n', '\n').trimEnd();
+  const git = (cwd, ...args) => execFileSync('git', args, { cwd, env, windowsHide: true, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).replaceAll('\r\n', '\n').trimEnd();
   const release = join(a, '.git', 'release-push');
   const until = async (check, message) => {
     const end = Date.now() + 12000;
@@ -131,6 +135,7 @@ export async function verifyParkedGitQueue(computer, executable) {
     git(a, '-c', 'user.name=Test', '-c', 'user.email=test@example.invalid', '-c', 'commit.gpgsign=false', 'commit', '--allow-empty', '-qm', 'initial');
     git(a, 'remote', 'add', 'origin', origin);
     git(b, 'init', '-b', 'main');
+    if (switchBranch) git(a, 'branch', 'queued-branch');
     await Promise.all([
       writeFile(join(a, 'selected.txt'), 'Alpha edit'),
       writeFile(join(a, 'vanishing.txt'), 'edit queued for preparation'),
@@ -151,7 +156,7 @@ export async function verifyParkedGitQueue(computer, executable) {
       ].join('\n'), { mode: 0o755 }),
     ]);
     assert.equal(git(a, 'ls-files'), '', 'The initial commit must have an empty tree');
-    app = spawn(executable, [], { cwd: a, env: { ...process.env, LOCALAPPDATA: profile }, stdio: 'ignore' });
+    app = spawn(executable, [], { cwd: a, env, stdio: 'ignore' });
     let fixture;
     await until(async () => (fixture = (await computer.windows({ title: 'Phoenix IDE' })).find(w => w.pid === app.pid)), 'Isolated Phoenix window did not open');
     const win = await computer.window(fixture.id);
@@ -191,6 +196,16 @@ export async function verifyParkedGitQueue(computer, executable) {
     };
     await pressButton(win, 'Publicar branch');
     await until(async () => (await readFile(join(a, '.git', 'push-started'), 'utf8').catch(() => '')) === 'waiting', 'The local push did not reach its hook');
+    if (switchBranch) {
+      await pressButton(win, 'Trocar de branch');
+      await (await get('queued-branch')).click();
+      await openProject('Beta');
+      assert.equal(git(a, 'branch', '--show-current'), 'main');
+      await writeFile(release, '');
+      await until(() => git(a, 'branch', '--show-current') === 'queued-branch', 'The parked checkout did not switch branches');
+      await get('Abrir: Alpha (queued-branch)', 'button');
+      return 'A switch queued behind a local push refreshes the parked project rail without activating its tab';
+    }
     await stageFromMenu('vanishing.txt');
     await pressButton(win, 'Mais opções de commit');
     await (await get('Commit amend')).click();

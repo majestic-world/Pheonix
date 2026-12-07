@@ -885,3 +885,31 @@ fn a_child_without_a_timestamp_can_finish_its_assignment_during_a_later_turn() {
     d.frame(activity("next", "completed"), &mut io);
     assert_eq!(states(), [WorkState::Done]);
 }
+
+#[test]
+fn only_a_successful_send_input_transfers_the_receiver_to_the_new_turn() {
+    for (outcome, expected) in [("failed", WorkState::Done), ("completed", WorkState::Cancelled)] {
+        let mut driver = Driver::new(false, Path::new("."));
+        let (mut io, events) = Wire::test();
+        driver.thread = "root".into();
+        let start = |turn| json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":turn}}});
+        let activity = |turn, kind| json!({"method":"item/completed","params":{"threadId":"root","turnId":turn,
+            "item":{"type":"subAgentActivity","kind":kind,"agentThreadId":"worker"}}});
+        let call = |method, status| json!({"method":method,"params":{"threadId":"root","turnId":"second",
+            "item":{"type":"collabAgentToolCall","id":"send","tool":"sendInput","status":status,"receiverThreadIds":["worker"]}}});
+        driver.frame(start("first"), &mut io);
+        driver.frame(activity("first","started"), &mut io);
+        driver.frame(json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"first","status":"completed"}}}), &mut io);
+        driver.frame(start("second"), &mut io);
+        driver.frame(call("item/started","inProgress"), &mut io);
+        driver.frame(call("item/completed",outcome), &mut io);
+        driver.frame(json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"second","status":"completed"}}}), &mut io);
+        driver.frame(start("third"), &mut io);
+        driver.frame(activity("first","completed"), &mut io);
+        driver.frame(activity("second","interrupted"), &mut io);
+        let states = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+            Event::Worker(w) => Some(w.state), _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(states, [WorkState::Running, expected], "sendInput {outcome}");
+    }
+}

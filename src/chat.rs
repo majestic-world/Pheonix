@@ -18,7 +18,6 @@ use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::Arc,
     thread,
     time::{Duration, Instant},
@@ -295,12 +294,12 @@ fn read_pipe(pipe: impl Read, stdout: bool, tx: flume::Sender<Input>) {
     }
 }
 
-fn spawn_agent(
-    args: impl IntoIterator<Item = &'static str>,
+fn spawn_agent<'a>(
+    args: impl IntoIterator<Item = &'a str>,
     program: &OsStr,
     cwd: &Path,
     job: &process::Job,
-) -> Result<Child> {
+) -> Result<process::PipedChild> {
     ensure!(cwd.is_dir(), "Pasta indisponível: {}", cwd.display());
     let executable = which::which(program).with_context(|| {
         format!(
@@ -308,12 +307,7 @@ fn spawn_agent(
             program.to_string_lossy()
         )
     })?;
-    job.spawn_chat(Command::new(&executable)
-        .args(args)
-        .current_dir(cwd)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped()))
+    job.spawn_chat(&executable, args, cwd)
         .with_context(|| format!("Iniciar {}", executable.display()))
 }
 
@@ -341,7 +335,7 @@ impl ChatSession {
         let process_tree = job.clone();
         thread::Builder::new().name("chat-protocol".into()).spawn(move || {
             if events_tx.is_closed() { return; }
-            let mut child = match spawn_agent(args, &program, &cwd, &process_tree) {
+            let process::PipedChild { child, stdin, stdout, stderr } = match spawn_agent(args, &program, &cwd, &process_tree) {
                 Ok(child) => child,
                 Err(error) => {
                     let _ = events_tx.send_blocking(Event::Closed(format!("{error:#}")));
@@ -352,9 +346,6 @@ impl ChatSession {
             if events_tx.is_closed() {
                 process_tree.stop(); let _ = child.wait(); return;
             }
-            let stdin = child.stdin.take().expect("piped stdin");
-            let stdout = child.stdout.take().expect("piped stdout");
-            let stderr = child.stderr.take().expect("piped stderr");
             let errors = output.clone();
             thread::spawn(move || read_pipe(stdout, true, output));
             thread::spawn(move || read_pipe(stderr, false, errors));
@@ -378,7 +369,7 @@ impl ChatSession {
                     Some(Input::Frame(frame)) => protocol.frame(frame, &mut io),
                     Some(Input::Diagnostic(text)) => io.emit(Event::Text { kind: Kind::Info, key: "process:stderr".into(), text, append: true }),
                     Some(Input::End(Some(error))) => break error,
-                    Some(Input::End(None)) | None => break match child.try_wait() {
+                    Some(Input::End(None)) | None => break match child.wait_for(0) {
                         Ok(Some(code)) => format!("Processo encerrado: {code}"),
                         _ => "O agente fechou a conexão.".into(),
                     },
@@ -415,11 +406,12 @@ mod transport_tests {
     use flume::bounded;
     use serde_json::json;
     use std::{
-        fs, io::{Read, repeat}, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        env, fs, io::{self, Read, Write, repeat}, os::windows::{fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle, OwnedHandle}},
+        process::Command,
         sync::Arc, thread, time::{Duration, Instant},
     };
     use windows::Win32::{
-        Foundation::{HANDLE, WAIT_OBJECT_0},
+        Foundation::{HANDLE, HANDLE_FLAG_INHERIT, SetHandleInformation, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
 
@@ -459,6 +451,67 @@ mod transport_tests {
     }
 
     #[test]
+    fn a_chat_launcher_preserves_its_path_arguments_working_directory_and_three_distinct_pipes() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("ação & %TEMP%!.cmd");
+        fs::write(folder.path().join("ready.txt"), b"").unwrap();
+        fs::write(&script, concat!("@echo off\r\nif not exist ready.txt exit /b 91\r\n",
+            "if not defined SystemRoot exit /b 92\r\nset /p answer=\r\n",
+            "echo %1;%~2;%answer%\r\n>&2 echo diagnostic\r\nexit /b 7\r\n")).unwrap();
+        let job = Job::new().unwrap();
+        let mut agent = spawn_agent(["--flag", "two words"], script.as_os_str(), folder.path(), &job).unwrap();
+        agent.stdin.write_all(b"chat input\r\n").unwrap();
+        drop(agent.stdin);
+        assert_eq!(agent.child.wait_for(5000).unwrap(), Some(7));
+        let mut output = String::new();
+        agent.stdout.read_to_string(&mut output).unwrap();
+        assert_eq!(output.trim_end(), "--flag;two words;chat input");
+        output.clear();
+        agent.stderr.read_to_string(&mut output).unwrap();
+        assert_eq!(output.trim_end(), "diagnostic");
+    }
+
+    #[test]
+    fn native_chat_preserves_argv_without_holding_unrelated_files_open() {
+        const TEST: &str = "chat::transport_tests::native_chat_preserves_argv_without_holding_unrelated_files_open";
+        const OWNER: &str = "chat file owner fixture";
+        const AGENT: &str = "chat argv fixture";
+        const VALUE: &str = "ação com \"aspas\" e barra final\\";
+        if env::args_os().any(|arg| arg == AGENT) {
+            assert_eq!(env::args_os().last().unwrap(), VALUE);
+            let mut signal = [0];
+            io::stdin().read_exact(&mut signal).unwrap();
+            assert_eq!(signal, [1]);
+            println!("native argument received");
+            return;
+        }
+        let exe = env::current_exe().unwrap();
+        if !env::args_os().any(|arg| arg == OWNER) {
+            // Only the isolated fixture may hold a deliberately inheritable file; other
+            // tests run in parallel in this process and may be launching their own CLIs.
+            let result = super::process::command_output(Command::new(exe)
+                .args(["--exact", TEST, "--nocapture", OWNER])).unwrap();
+            assert!(result.status.success(), "{}", String::from_utf8_lossy(&result.stderr));
+            assert!(String::from_utf8_lossy(&result.stdout).contains("exclusive file released"));
+            return;
+        }
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("owner.txt");
+        let file = fs::OpenOptions::new().write(true).create_new(true).share_mode(0).open(&path).unwrap();
+        unsafe { SetHandleInformation(HANDLE(file.as_raw_handle()), HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT).unwrap() };
+        let job = Job::new().unwrap();
+        let mut agent = spawn_agent(["--exact", TEST, "--nocapture", AGENT, VALUE], exe.as_os_str(), folder.path(), &job).unwrap();
+        drop(file);
+        drop(fs::File::open(path).expect("a live chat must not retain an unrelated file"));
+        agent.stdin.write_all(&[1]).unwrap();
+        assert_eq!(agent.child.wait_for(5000).unwrap(), Some(0));
+        let mut output = String::new();
+        agent.stdout.read_to_string(&mut output).unwrap();
+        assert!(output.contains("native argument received"));
+        println!("exclusive file released");
+    }
+
+    #[test]
     fn a_reopened_monitor_tracks_the_worker_of_a_finished_launcher_until_close() {
         let folder = tempfile::tempdir().unwrap();
         let script = folder.path().join("session.cmd");
@@ -468,7 +521,7 @@ mod transport_tests {
         )).unwrap();
         let job = Arc::new(Job::new().unwrap());
         let launcher = spawn_agent([], script.as_os_str(), folder.path(), &job).unwrap();
-        assert_eq!(unsafe { WaitForSingleObject(HANDLE(launcher.as_raw_handle()), 5000) }, WAIT_OBJECT_0);
+        assert_eq!(launcher.child.wait_for(5000).unwrap(), Some(0));
         drop(launcher);
         let until = Instant::now() + Duration::from_secs(10);
         let pid = loop {

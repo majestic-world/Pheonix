@@ -38,7 +38,7 @@ use std::{
 use timeline::Timeline;
 use tracker::Tracker;
 
-pub struct ChatClosed;
+pub(crate) enum ChatLifecycle { Closed, RecoverDraft }
 
 /// Requests a new chat with this launch mode; never changes the current session.
 pub struct ChangeAccess(pub bool);
@@ -78,7 +78,7 @@ pub struct ChatView {
     ask_serial: u64,
 }
 
-impl EventEmitter<ChatClosed> for ChatView {}
+impl EventEmitter<ChatLifecycle> for ChatView {}
 impl EventEmitter<ChangeAccess> for ChatView {}
 
 impl ChatView {
@@ -200,7 +200,23 @@ impl ChatView {
         self.questions.clear();
         self.timeline
             .text(Kind::Info, String::new(), &reason, false);
-        cx.emit(ChatClosed);
+        cx.emit(ChatLifecycle::Closed);
+        cx.notify();
+    }
+
+    pub(crate) fn recover_draft_into(&mut self, target: &Entity<Self>, w: &mut Window, cx: &mut Context<Self>) {
+        let content = self.composer.read(cx).content();
+        let attachments = self.attachments.take_for_recovery();
+        // Capabilities, permissions, model, and conversation belong to the new
+        // session. Only the unsent editor content and its original media move.
+        target.update(cx, |v, cx| {
+            v.attachments = attachments;
+            v.composer.update(cx, |s, cx| s.set_value(content, w, cx));
+            v.has_draft = true;
+            cx.notify();
+        });
+        self.composer.update(cx, |s, cx| s.set_value("", w, cx));
+        self.has_draft = false;
         cx.notify();
     }
 
@@ -620,6 +636,12 @@ impl Render for ChatView {
             })
             .when(self.options_open, |d| d.child(self.settings(cx)))
             .when_some(self.attachment_strip(cx), |d, strip| d.child(strip))
+            .when(!self.live && self.has_draft, |d| d.child(
+                Button::new("recover-chat-draft").small().ghost()
+                    .label("Recuperar rascunho em novo chat")
+                    .disabled(self.attachments.preparing())
+                    .on_click(cx.listener(|_, _, _, cx| cx.emit(ChatLifecycle::RecoverDraft)))
+            ))
             .when_some(self.completion_panel(w, cx), |d, panel| d.child(panel))
             .child(
                 self.completion_keys(cx)

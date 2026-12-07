@@ -30,6 +30,21 @@ enum Request {
     },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PromptState { Idle, AwaitingActivity, Accepted }
+
+// ACP has session-scoped message and tool IDs, not a turn ID on each update.
+// Do not let a continuation of a known older operation acknowledge a new prompt.
+fn origin<T: Copy>(origins: &mut HashMap<String, T>, id: &str, first: T) -> T {
+    if let Some(&origin) = origins.get(id) { return origin; }
+    origins.insert(id.to_owned(), first);
+    first
+}
+
+fn child_id(v: &Value) -> Option<&str> {
+    v["_meta"]["opencode/child-session"]["id"].as_str().filter(|s| !s.is_empty())
+}
+
 struct Permission {
     rpc_id: Value,
     choices: Vec<String>,
@@ -51,7 +66,10 @@ pub(super) struct Driver {
     required: HashMap<String, Option<(Route, String)>>,
     queued: VecDeque<Action>,
     turn: u64,
-    active: bool,
+    prompt: PromptState,
+    message_origins: HashMap<String, u64>,
+    // A child may request permission independently of the parent's new prompt.
+    tool_origins: HashMap<String, Option<u64>>,
     cancelling: bool,
     chunk_kind: Option<Kind>,
     chunk_id: Option<String>,
@@ -87,7 +105,9 @@ impl Driver {
             required: HashMap::new(),
             queued: VecDeque::new(),
             turn: 0,
-            active: false,
+            prompt: PromptState::Idle,
+            message_origins: HashMap::new(),
+            tool_origins: HashMap::new(),
             cancelling: false,
             chunk_kind: None,
             chunk_id: None,
@@ -184,7 +204,7 @@ impl Driver {
         if self.withdraw(&rpc_id, io) {
             return;
         }
-        if !self.active
+        if self.prompt == PromptState::Idle
             || self.cancelling
             || params["sessionId"].as_str() != self.session.as_deref()
         {
@@ -231,7 +251,7 @@ impl Driver {
             .collect();
         let Some(tool_id) = params["toolCall"]["toolCallId"]
             .as_str()
-            .filter(|_| !choices.is_empty())
+            .filter(|id| !id.is_empty() && !choices.is_empty())
             .map(str::to_owned)
         else {
             Self::cancel_permission(rpc_id, io);
@@ -242,6 +262,12 @@ impl Driver {
             );
             return;
         };
+        let child = self.agent == Agent::OpenCode && (child_id(params).is_some() || child_id(&params["toolCall"]).is_some());
+        let owner = origin(&mut self.tool_origins, &tool_id, (!child).then_some(self.turn));
+        if owner.is_some_and(|turn| turn != self.turn) {
+            Self::cancel_permission(rpc_id, io);
+            return;
+        }
         let tool = self.tools.entry(tool_id.clone()).or_default();
         tool.patch(&mut params["toolCall"]);
         if !tool.describes_operation() {
@@ -257,6 +283,7 @@ impl Driver {
         if remembered {
             title.push_str("\nO ACP não garante que uma opção memorizada expire no fim desta sessão.");
         }
+        if !child && owner.is_some() { self.confirm_prompt(io); }
         let handle = format!("acp:ask:{}", self.serial());
         self.permissions.insert(
             handle.clone(),
@@ -281,7 +308,7 @@ impl Driver {
             self.note(Kind::Info, reason, io);
             self.required.clear();
             io.emit(Event::SendRejected);
-            if !self.active {
+            if self.prompt == PromptState::Idle {
                 io.emit(Event::Busy(false));
             }
         }
@@ -296,9 +323,20 @@ impl Driver {
         self.chunk_id = None;
     }
 
+    fn confirm_prompt(&mut self, io: &mut Wire) {
+        if self.prompt == PromptState::AwaitingActivity {
+            self.prompt = PromptState::Accepted;
+            io.emit(Event::SendAccepted);
+            io.emit(Event::Busy(true));
+        }
+    }
+
     fn finish_turn(&mut self, unresolved: WorkState, io: &mut Wire) {
         self.cancel_permissions(io);
-        self.active = false;
+        if self.prompt == PromptState::AwaitingActivity {
+            io.emit(Event::SendRejected);
+        }
+        self.prompt = PromptState::Idle;
         self.cancelling = false;
         self.end_chunk(io);
         for (id, tool) in &mut self.tools {
@@ -396,6 +434,9 @@ impl Driver {
                 if let Some(error) = failure {
                     self.note(Kind::Error, error, io);
                 } else {
+                    if matches!(result["stopReason"].as_str(), Some("end_turn" | "max_tokens" | "max_turn_requests")) {
+                        self.confirm_prompt(io);
+                    }
                     match result["stopReason"].as_str() {
                         Some("end_turn") => {
                             if !self.cancelling && let Some(key) = self.answer_key.take() {
@@ -463,6 +504,7 @@ impl Driver {
         if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update"))
             && let Some(id) = update["toolCallId"].as_str().map(str::to_owned)
         {
+            let _ = origin(&mut self.tool_origins, &id, None);
             let tool = self.tools.entry(id.clone()).or_default();
             tool.patch(update);
             tool.publish(self.turn, &id, io);
@@ -515,7 +557,7 @@ impl Driver {
             return;
         };
         if self.agent == Agent::OpenCode
-            && let Some(child) = v["_meta"]["opencode/child-session"]["id"].as_str().filter(|s| !s.is_empty())
+            && let Some(child) = child_id(v)
         {
             self.work.observed_child(child, v["_meta"]["opencode/child-session"]["title"].as_str(), io);
             self.child_content(v, io);
@@ -536,6 +578,10 @@ impl Driver {
                     return;
                 };
                 let message = v["messageId"].as_str();
+                if message.is_some_and(|id| origin(&mut self.message_origins, id, self.turn) != self.turn) {
+                    return;
+                }
+                self.confirm_prompt(io);
                 let new_chunk = self.chunk_kind != Some(kind) || self.chunk_id.as_deref() != message;
                 if new_chunk {
                     self.end_chunk(io);
@@ -559,10 +605,13 @@ impl Driver {
                 });
             }
             Some(tag @ ("tool_call" | "tool_call_update")) => {
-                let Some(id) = v["toolCallId"].as_str().map(str::to_owned) else {
+                let Some(id) = v["toolCallId"].as_str().filter(|id| !id.is_empty()).map(str::to_owned) else {
                     return;
                 };
+                let owner = origin(&mut self.tool_origins, &id, Some(self.turn));
                 if tag == "tool_call" {
+                    if owner != Some(self.turn) { return; }
+                    self.confirm_prompt(io);
                     self.answer_key = None;
                 }
                 if tag == "tool_call" || self.chunk_kind != Some(Kind::Thought) {
@@ -695,7 +744,7 @@ impl Protocol for Driver {
         };
         match a {
             Action::Send(prompt) => {
-                if self.active {
+                if self.prompt != PromptState::Idle {
                     self.note(Kind::Error, "Já existe uma resposta em andamento.", io);
                     io.emit(Event::SendRejected);
                     return;
@@ -725,9 +774,7 @@ impl Protocol for Driver {
                     return;
                 }
                 self.answer_key = None;
-                self.active = true;
-                io.emit(Event::SendAccepted);
-                io.emit(Event::Busy(true));
+                self.prompt = PromptState::AwaitingActivity;
             }
             Action::Set { key, value } => {
                 let Some((route, method, params)) = self
@@ -751,7 +798,7 @@ impl Protocol for Driver {
                 self.request(method, params, Request::Set { route, key, value }, io);
             }
             Action::Cancel => {
-                if self.active && !self.cancelling {
+                if self.prompt != PromptState::Idle && !self.cancelling {
                     self.cancelling = true;
                     io.send(json!({"jsonrpc":"2.0", "method":"session/cancel", "params":{"sessionId":session}}));
                     self.cancel_permissions(io);

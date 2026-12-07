@@ -1,3 +1,4 @@
+use crate::chat::process::{command_output, spawn_command};
 use anyhow::{Context, Result, bail, ensure};
 use gpui_kit::component::diff::DiffFile;
 use std::{
@@ -8,8 +9,9 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
     sync::{Arc, OnceLock},
-    time::SystemTime,
 };
+#[cfg(test)]
+use std::env;
 
 mod discard;
 use discard::DiskVersion;
@@ -23,6 +25,8 @@ fn git(dir: &Path) -> Command {
 /// Git without `--literal-pathspecs`, for commands that pass their own pathspecs.
 fn git_globbing(dir: &Path) -> Command {
     let mut command = Command::new("git");
+    #[cfg(test)]
+    isolate_test_git(&mut command, dir);
     command
         .args(["-c", "color.ui=false"])
         .current_dir(dir)
@@ -32,14 +36,31 @@ fn git_globbing(dir: &Path) -> Command {
     command
 }
 
+/// Tests run concurrently. Isolate each Git child rather than changing the test
+/// process's environment (a caller may have selected another worktree or index).
+#[cfg(test)]
+fn isolate_test_git(command: &mut Command, dir: &Path) {
+    for (key, _) in env::vars_os() {
+        if key.as_encoded_bytes().get(..4).is_some_and(|s| s.eq_ignore_ascii_case(b"GIT_")) {
+            command.env_remove(key);
+        }
+    }
+    command
+        .env("GIT_CONFIG_GLOBAL", "NUL")
+        .env("GIT_CONFIG_NOSYSTEM", "1")
+        .env("GIT_ATTR_NOSYSTEM", "1")
+        .env("GIT_CEILING_DIRECTORIES", env::temp_dir())
+        .env("HOME", dir)
+        .env("USERPROFILE", dir)
+        .env("XDG_CONFIG_HOME", dir);
+}
+
 pub fn run(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
     output(git(dir), args)
 }
 
 fn output(mut command: Command, args: &[&str]) -> Result<Vec<u8>> {
-    let out = command
-        .args(args)
-        .output()
+    let out = command_output(command.args(args))
         .context("Git unavailable: check the installation and PATH")?;
     if !out.status.success() {
         bail!("{}", String::from_utf8_lossy(&out.stderr).trim_end());
@@ -108,8 +129,10 @@ pub struct Change {
     pub side: Side,
     /// Changed lines; `None` for binary files and files too large to count.
     pub stat: Option<Stat>,
-    /// Index content and disk identity observed for a possible working-tree discard.
-    discard: Option<(String, DiskVersion)>,
+    /// The disk entry (or previously certified staged blob) to expect on a queued add.
+    source: Option<StageSource>,
+    /// Only an actual worktree row with a known disk version may authorize discard.
+    discard_index: Option<String>,
 }
 
 // A change keeps its identity while its line counts move, so an open comparison
@@ -135,8 +158,14 @@ impl Change {
     pub fn staged(&self) -> bool {
         self.side == Side::Index
     }
+    fn disk(&self) -> Option<DiskVersion> {
+        match self.source {
+            Some(StageSource::Disk(disk)) => Some(disk),
+            _ => None,
+        }
+    }
     pub fn can_discard(&self) -> bool {
-        self.side == Side::Worktree && self.discard.is_some()
+        self.side == Side::Worktree && self.discard_index.is_some()
     }
 }
 
@@ -156,11 +185,10 @@ struct HistoryKey {
     refs: u64,
 }
 
-/// An untracked file's line count, kept while its size and modification time hold.
+/// The version of the file whose contents were counted (the target for a link).
 #[derive(Clone)]
 struct Counted {
-    len: u64,
-    modified: SystemTime,
+    version: DiskVersion,
     stat: Option<Stat>,
 }
 
@@ -220,7 +248,8 @@ fn status_changes(raw: &[u8], stamp: impl Fn(&str) -> Option<DiskVersion>) -> Re
                 .map(str::to_owned),
             side,
             stat: None,
-            discard: None,
+            source: None,
+            discard_index: None,
         };
         let mut push = |fields: &[&str], path: &str, previous: Option<&str>| {
             let xy = fields[1].as_bytes();
@@ -240,9 +269,12 @@ fn status_changes(raw: &[u8], stamp: impl Fn(&str) -> Option<DiskVersion>) -> Re
             }
             if xy[1] != b'.' {
                 let mut row = change(xy[1], path, previous, Side::Worktree);
-                row.discard = stamp(path)
+                if let Some(disk) = stamp(path)
                     .filter(|disk| matches!(disk, DiskVersion::Missing) == (xy[1] == b'D'))
-                    .map(|disk| (format!("{} {}", fields[4], fields[7]), disk));
+                {
+                    row.source = Some(StageSource::Disk(disk));
+                    row.discard_index = Some(format!("{} {}", fields[4], fields[7]));
+                }
                 worktree.push(row);
             }
         };
@@ -262,13 +294,17 @@ fn status_changes(raw: &[u8], stamp: impl Fn(&str) -> Option<DiskVersion>) -> Re
             b'u' => {
                 let fields: Vec<_> = record.splitn(11, ' ').collect();
                 ensure!(fields.len() == 11, "Malformed git status");
-                worktree.push(change(b'U', fields[10], None, Side::Worktree));
+                let mut row = change(b'U', fields[10], None, Side::Worktree);
+                row.source = stamp(fields[10]).map(StageSource::Disk);
+                worktree.push(row);
             }
             b'?' => {
                 let path = &record[2..];
                 let mut row = change(b'?', path, None, Side::Worktree);
-                row.discard = stamp(path).filter(|disk| !matches!(disk, DiskVersion::Missing))
-                    .map(|disk| (String::new(), disk));
+                if let Some(disk) = stamp(path).filter(|disk| !matches!(disk, DiskVersion::Missing)) {
+                    row.source = Some(StageSource::Disk(disk));
+                    row.discard_index = Some(String::new());
+                }
                 worktree.push(row);
             }
             _ => {}
@@ -337,19 +373,17 @@ fn numstat(raw: &[u8]) -> Result<HashMap<String, Stat>> {
     Ok(stats)
 }
 
-/// Count an untracked file's lines as Git would; binary and large files have none. An
-/// entry from the previous read is kept while the file's size and modification time hold.
-fn count_untracked(root: &Path, path: &str, previous: Option<&Counted>) -> Option<Counted> {
+/// Regular entries already carry the content version from the status read.
+fn count_untracked(root: &Path, change: &Change, previous: Option<&Counted>) -> Option<Counted> {
     const LIMIT: u64 = 1024 * 1024;
-    let meta = std::fs::metadata(root.join(path)).ok()?;
-    let (len, modified) = (meta.len(), meta.modified().ok()?);
-    if let Some(known) = previous.filter(|p| p.len == len && p.modified == modified) {
+    let (version, len) = change.disk()?.content(root, &change.path)?;
+    if let Some(known) = previous.filter(|p| p.version == version) {
         return Some(known.clone());
     }
     let stat = (len <= LIMIT)
         .then(|| {
             let mut bytes = Vec::new();
-            std::fs::File::open(root.join(path))
+            std::fs::File::open(root.join(&change.path))
                 .ok()?
                 .take(LIMIT)
                 .read_to_end(&mut bytes)
@@ -365,7 +399,7 @@ fn count_untracked(root: &Path, path: &str, previous: Option<&Counted>) -> Optio
             })
         })
         .flatten();
-    Some(Counted { len, modified, stat })
+    Some(Counted { version, stat })
 }
 
 /// One ref from `for-each-ref`: its full name, the ref it points to (for `origin/HEAD`)
@@ -472,7 +506,8 @@ fn range_changes(root: &Path, from: &str, to: &str, side: Side) -> Result<Vec<Ch
             path,
             previous,
             side: side.clone(),
-            discard: None,
+            source: None,
+            discard_index: None,
         });
     }
     Ok(changes)
@@ -626,7 +661,7 @@ impl Snapshot {
                     .filter(|c| c.code == '?')
                     .filter_map(|c| {
                         let known = previous.and_then(|p| p.untracked.get(&c.path));
-                        Some((c.path.clone(), count_untracked(root, &c.path, known)?))
+                        Some((c.path.clone(), count_untracked(root, c, known)?))
                     })
                     .collect();
                 (
@@ -698,15 +733,14 @@ impl Snapshot {
     /// Both a real snapshot and a confirmed projection bind the exact staged blobs.
     pub fn commit_guard(&self) -> Result<CommitGuard> {
         ensure!(
-            !self.files.iter().any(|c| c.code == 'U'),
+            !self.files.iter().any(|c| !c.staged() && c.code == 'U'),
             "Resolva os conflitos antes de commitar."
         );
         Ok(CommitGuard {
             head: self.head.clone(),
             branch: (!self.detached).then(|| self.branch.clone()),
             index: self.index.clone(),
-            projected_paths: matches!(self.index, IndexProof::Preparing(_))
-                .then(|| staged_paths(&self.files).map(str::to_owned).collect()),
+            smart_commit: !self.files.iter().any(Change::staged),
             allow_published: false,
         })
     }
@@ -723,24 +757,31 @@ impl Snapshot {
                 let intent = if change.staged() {
                     Move::Unstage
                 } else {
-                    Move::Stage(change.discard.as_ref().map(|(_, disk)| disk.clone()))
+                    Move::Stage { source: change.source.clone(), conflict: change.code == 'U' }
                 };
                 touched.insert(change.path.clone(), intent);
                 if change.code == 'R' && let Some(from) = &change.previous {
                     touched.insert(from.clone(), if change.staged() {
                         Move::Unstage
                     } else {
-                        Move::Stage(Some(DiskVersion::Missing))
+                        Move::Stage { source: Some(StageSource::Disk(DiskVersion::Missing)), conflict: false }
                     });
                 }
             }
         }
         for change in &self.files {
             if staying.contains(&(change.staged(), change.path.as_str())) {
+                let mut change = change.clone();
                 if change.staged() {
-                    index.push(change.clone());
+                    if let Some(Move::Stage { source, .. }) = touched.get(&change.path) {
+                        change.source = source.clone();
+                    }
+                    index.push(change);
                 } else {
-                    worktree.push(change.clone());
+                    if touched.contains_key(&change.path) {
+                        change.discard_index = None;
+                    }
+                    worktree.push(change);
                 }
                 continue;
             }
@@ -749,13 +790,18 @@ impl Snapshot {
                 continue;
             }
             let mut change = change.clone();
+            if change.staged() && change.source.is_none() {
+                // Reset leaves the worktree alone. On a subsequent add, require the
+                // exact old blob, even if its receipt is still waiting in the queue.
+                change.source = Some(StageSource::Index(self.index.clone()));
+            }
             (change.side, change.code) = match (change.side, change.code) {
                 (Side::Worktree, '?') => (Side::Index, 'A'),
                 (Side::Worktree, code) => (Side::Index, code),
                 (_, 'A') => (Side::Worktree, '?'),
                 (_, code) => (Side::Worktree, code),
             };
-            change.discard = None;
+            change.discard_index = None;
             if change.staged() { index.push(change) } else { worktree.push(change) }
         }
         index.sort_by(|a, b| a.path.cmp(&b.path));
@@ -804,17 +850,10 @@ fn can_discard_all(files: &[Change]) -> bool {
     !working.is_empty() && working.iter().all(Change::can_discard)
 }
 
-fn staged_paths(files: &[Change]) -> impl Iterator<Item = &str> {
-    files.iter().filter(|c| c.staged()).flat_map(|c| {
-        c.previous.as_deref().filter(|_| c.code == 'R').into_iter()
-            .chain(std::iter::once(c.path.as_str()))
-    })
-}
-
 /// A deletion has no blob; every other entry contains Git's index mode and full OID.
 type IndexEntries = HashMap<String, String>;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum IndexProof {
     Read(Arc<IndexEntries>),
     Preparing(Arc<OnceLock<IndexEntries>>),
@@ -829,8 +868,14 @@ impl IndexProof {
     }
 }
 
+#[derive(Clone, Debug)]
+enum StageSource {
+    Disk(DiskVersion),
+    Index(IndexProof),
+}
+
 enum Move {
-    Stage(Option<DiskVersion>),
+    Stage { source: Option<StageSource>, conflict: bool },
     Unstage,
 }
 
@@ -847,8 +892,11 @@ impl Preparation {
         let Some(previous) = self.previous.entries() else { return Ok(()) };
         let disk_matches = || self.touched.iter().all(|(path, movement)| match movement {
             Move::Unstage => true,
-            Move::Stage(Some(expected)) => DiskVersion::read(&dir.join(path)).ok().as_ref() == Some(expected),
-            Move::Stage(None) => false,
+            Move::Stage { source: Some(StageSource::Disk(expected)), .. } => {
+                DiskVersion::read(&dir.join(path)).ok() == Some(*expected)
+            }
+            Move::Stage { source: Some(StageSource::Index(_)), .. } => true,
+            Move::Stage { source: None, .. } => false,
         });
         if !disk_matches() {
             return Ok(());
@@ -858,13 +906,48 @@ impl Preparation {
         // removed, or replaced in-place without changing the visible filenames.
         let preserved = previous.iter().all(|(p, v)| self.touched.contains_key(p) || index.get(p) == Some(v))
             && index.keys().all(|p| self.touched.contains_key(p) || previous.contains_key(p));
-        let reset = self.touched.iter().all(|(p, m)| !matches!(m, Move::Unstage) || !index.contains_key(p));
+        if !preserved {
+            return Ok(());
+        }
         // Git itself compares index to worktree, including filters, line endings and
         // file modes. The two disk identity checks bind that comparison to the file
-        // the user selected. An unreadable/optimistic row cannot certify a blob.
-        let prepared = !files.iter().any(|c| c.side == Side::Worktree
-            && matches!(self.touched.get(&c.path), Some(Move::Stage(_))));
-        if preserved && reset && prepared && disk_matches() {
+        // the user selected. Every requested path must really have moved.
+        if files.iter().any(|c| c.side == Side::Worktree
+            && matches!(self.touched.get(&c.path), Some(Move::Stage { .. }))) {
+            return Ok(());
+        }
+        let mut clean_resolutions = Vec::new();
+        for (path, movement) in &self.touched {
+            let actual = index.get(path);
+            let matches = match movement {
+                Move::Unstage => actual.is_none(),
+                Move::Stage { source: Some(StageSource::Index(proof)), .. } => proof.entries()
+                    .and_then(|entries| entries.get(path)).is_some_and(|old| actual == Some(old)),
+                Move::Stage { source: Some(StageSource::Disk(disk)), conflict } => match actual {
+                    Some(blob) => blob.is_empty() == (*disk == DiskVersion::Missing),
+                    // Choosing our side can resolve a conflict with no diff against HEAD.
+                    // A file on disk must still be tracked, not an omitted untracked file.
+                    None if *conflict => {
+                        if *disk != DiskVersion::Missing {
+                            clean_resolutions.push(path.as_str());
+                        }
+                        true
+                    }
+                    None => false,
+                },
+                Move::Stage { source: None, .. } => false,
+            };
+            if !matches {
+                return Ok(());
+            }
+        }
+        for batch in clean_resolutions.chunks(100) {
+            let entries = run(dir, &[&["ls-files", "-z", "--"][..], batch].concat())?;
+            if entries.iter().filter(|&&b| b == 0).count() != batch.len() {
+                return Ok(());
+            }
+        }
+        if disk_matches() {
             let _ = self.receipt.set(index);
         }
         Ok(())
@@ -882,7 +965,7 @@ pub struct CommitGuard {
     head: Option<String>,
     branch: Option<String>,
     index: IndexProof,
-    projected_paths: Option<HashSet<String>>,
+    smart_commit: bool,
     allow_published: bool,
 }
 
@@ -962,10 +1045,7 @@ fn patch_bytes(dir: &Path, change: &Change, context: &str) -> Result<Option<Vec<
         command.arg("--").args(change.paths());
     }
     // Do not collect unbounded output (or parse a cut hunk as if it were complete).
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
+    let mut child = spawn_command(command.stdout(Stdio::piped()).stderr(Stdio::null()))
         .context("Não foi possível iniciar o Git.")?;
     let mut bytes = Vec::new();
     let read = child
@@ -1047,7 +1127,7 @@ pub fn discard_all(dir: &Path, changes: &[Change]) -> Result<()> {
     )?;
     let matched = files.iter().filter(|c| c.side == Side::Worktree).filter(|c| {
         expected.get(c.path.as_str()).is_some_and(|old| {
-            *old == *c && c.discard.is_some() && old.discard == c.discard
+            *old == *c && c.can_discard() && old.discard_index == c.discard_index && old.disk() == c.disk()
         })
     }).count();
     ensure!(matched == changes.len(),
@@ -1097,11 +1177,7 @@ pub fn commit(dir: &Path, guard: CommitGuard, message: &str, amend: bool) -> Res
     let expected = guard.index.entries().context(
         "Não foi possível confirmar o conteúdo preparado. Revise as alterações antes de commitar."
     )?;
-    let matches = expected == &index
-        && guard.projected_paths.as_ref().is_none_or(|expected| {
-            index.len() == expected.len() && index.keys().all(|path| expected.contains(path))
-        });
-    ensure!(matches && info.oid == guard.head && info.head == guard.branch && !files.iter().any(|c| c.code == 'U'),
+    ensure!(expected == &index && info.oid == guard.head && info.head == guard.branch && !files.iter().any(|c| c.code == 'U'),
         "O índice ou o HEAD mudou. Revise as alterações antes de commitar.");
     if amend && !guard.allow_published {
         let sha = info.oid.context("Não há commit para emendar.")?;
@@ -1111,14 +1187,14 @@ pub fn commit(dir: &Path, guard: CommitGuard, message: &str, amend: bool) -> Res
                     head: Some(sha.clone()),
                     branch: info.head,
                     index: IndexProof::Read(Arc::new(index)),
-                    projected_paths: None,
+                    smart_commit: guard.smart_commit,
                     allow_published: true,
                 },
                 sha,
             });
         }
     }
-    if index.is_empty() {
+    if index.is_empty() && guard.smart_commit {
         run(dir, &["add", "-A"])?;
     }
     let mut args = vec!["commit"];
@@ -1168,6 +1244,43 @@ mod tests {
     use tempfile::tempdir;
 
     #[test]
+    fn git_children_ignore_the_callers_repository_index_and_configuration() -> Result<()> {
+        const CHILD: &str = "PHOENIX_TEST_GIT_ENVIRONMENT_CHILD";
+        let fixture = tempdir()?;
+        let root = fixture.path();
+        if env::var_os(CHILD).is_some() {
+            // Construct an empty repository without invoking Git. Even a broken
+            // sanitizer can only run read-only commands in this regression.
+            let git_dir = root.join(".git");
+            fs::create_dir_all(git_dir.join("refs"))?;
+            fs::create_dir(git_dir.join("objects"))?;
+            fs::write(git_dir.join("HEAD"), "ref: refs/heads/fixture\n")?;
+            let actual = text(root, &["rev-parse", "--absolute-git-dir"])?;
+            assert!(same_file::is_same_file(actual, git_dir)?);
+            let index = text(root, &["rev-parse", "--git-path", "index"])?;
+            assert_eq!(root.join(index), root.join(".git/index"));
+            let config = text(root, &["config", "--list"])?;
+            assert!(!config.lines().any(|line| line.starts_with("phoenix.foreign")));
+            return Ok(());
+        }
+
+        let config = root.join("foreign.gitconfig");
+        fs::write(&config, "[phoenix]\n\tforeignGlobal = yes\n")?;
+        let child = command_output(Command::new(env::current_exe()?)
+            .args(["--exact", "repository::tests::git_children_ignore_the_callers_repository_index_and_configuration"])
+            .env(CHILD, "1")
+            .env("gIt_DiR", root.join("foreign.git"))
+            .env("Git_Index_File", root.join("foreign.index"))
+            .env("GIT_CONFIG_GLOBAL", config)
+            .env("GIT_CONFIG_COUNT", "1")
+            .env("GIT_CONFIG_KEY_0", "phoenix.foreignCommand")
+            .env("GIT_CONFIG_VALUE_0", "yes"))?;
+        assert!(child.status.success(), "{}{}", String::from_utf8_lossy(&child.stdout), String::from_utf8_lossy(&child.stderr));
+        assert!(String::from_utf8_lossy(&child.stdout).contains("1 passed"));
+        Ok(())
+    }
+
+    #[test]
     fn staged_add_keeps_index_content_after_worktree_edit() -> Result<()> {
         let repo = tempdir()?;
         let root = repo.path();
@@ -1180,7 +1293,8 @@ mod tests {
             side: Side::Worktree,
             previous: None,
             stat: None,
-            discard: None,
+            source: None,
+            discard_index: None,
         };
         for quote in ["true", "false"] {
             run(root, &["config", "core.quotePath", quote])?;
@@ -1257,6 +1371,26 @@ mod tests {
         // Unchanged HEAD and base reuse the branch comparison.
         let again = Snapshot::load(root, Some(&snapshot), false)?;
         assert_eq!(again.committed, snapshot.committed);
+        Ok(())
+    }
+
+    #[test]
+    fn replacing_an_untracked_file_with_the_same_size_and_mtime_recounts_it() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path().join("repo");
+        fs::create_dir(&root)?;
+        init(&root)?;
+        let path = root.join("untracked");
+        fs::write(&path, b"a\nb\n")?;
+        let modified = fs::metadata(&path)?.modified()?;
+        let first = Snapshot::load(&root, None, false)?;
+        assert_eq!(first.totals().added, 2);
+
+        fs::rename(&path, dir.path().join("old"))?;
+        fs::write(&path, b"abcd")?;
+        fs::File::options().write(true).open(&path)?.set_modified(modified)?;
+        let next = Snapshot::load(&root, Some(&first), false)?;
+        assert_eq!(next.totals().added, 1);
         Ok(())
     }
 
@@ -1458,14 +1592,106 @@ mod tests {
         Ok(())
     }
 
+    fn queue_repository() -> Result<tempfile::TempDir> {
+        let repo = tempdir()?;
+        init(repo.path())?;
+        run(repo.path(), &["config", "user.name", "Test"])?;
+        run(repo.path(), &["config", "user.email", "test@example.invalid"])?;
+        run(repo.path(), &["config", "commit.gpgsign", "false"])?;
+        Ok(repo)
+    }
+
+    #[test]
+    fn restaging_without_refresh_commits_only_the_previously_reviewed_blob() -> Result<()> {
+        let repo = queue_repository()?;
+        let root = repo.path();
+        fs::write(root.join("wanted"), "reviewed")?;
+        fs::write(root.join("other"), "not selected")?;
+        run(root, &["add", "wanted"])?;
+        let snapshot = Snapshot::load(root, None, false)?;
+        let staged = snapshot.files.iter().find(|c| c.staged()).unwrap();
+        let (unstaged, reset) = snapshot.predict(|c| c == staged);
+        let worktree = unstaged.files.iter().find(|c| c.path == "wanted").unwrap();
+        assert!(!worktree.can_discard());
+        let (stale, stale_add) = unstaged.predict(|c| c == worktree);
+        let (good, good_add) = unstaged.predict(|c| c == worktree);
+        let (stale_commit, good_commit) = (stale.commit_guard()?, good.commit_guard()?);
+
+        stage(root, staged)?;
+        reset.record(root)?;
+        fs::write(root.join("wanted"), "not reviewed")?;
+        stage(root, worktree)?;
+        stale_add.record(root)?;
+        assert!(commit(root, stale_commit, "wrong bytes", false).is_err());
+        assert!(text(root, &["rev-parse", "--verify", "HEAD"]).is_err());
+
+        fs::write(root.join("wanted"), "reviewed")?;
+        stage(root, worktree)?;
+        good_add.record(root)?;
+        assert!(matches!(commit(root, good_commit, "selected", false)?, CommitResult::Created));
+        assert_eq!(text(root, &["show", "HEAD:wanted"])?, "reviewed");
+        assert_eq!(text(root, &["ls-tree", "--name-only", "HEAD"])?, "wanted");
+        Ok(())
+    }
+
+    #[test]
+    fn queued_merge_commit_waits_for_the_last_resolution_and_skips_unrelated_files() -> Result<()> {
+        let repo = queue_repository()?;
+        let root = repo.path();
+        let revision = |content: &str| -> Result<()> {
+            for file in ["one", "two"] {
+                fs::write(root.join(file), content)?;
+            }
+            stage_all(root)?;
+            run(root, &["commit", "-qm", content])?;
+            Ok(())
+        };
+        revision("base")?;
+        create_branch(root, "incoming")?;
+        revision("theirs")?;
+        switch_branch(root, "main", false)?;
+        revision("ours")?;
+        let head = text(root, &["rev-parse", "HEAD"])?;
+        assert!(run(root, &["merge", "--no-edit", "incoming"]).is_err());
+        fs::write(root.join("one"), "ours")?;
+        fs::write(root.join("two"), "ours")?;
+        fs::write(root.join("other"), "not in the merge")?;
+        let snapshot = Snapshot::load(root, None, false)?;
+        let first = snapshot.files.iter().find(|c| c.path == "one").unwrap();
+        assert_eq!(first.code, 'U');
+        assert!(!first.can_discard());
+        let (partial, first_add) = snapshot.predict(|c| c == first);
+        assert!(partial.commit_guard().is_err(), "another conflict remains");
+        let last = partial.files.iter().find(|c| c.path == "two").unwrap();
+        let (unresolved, missed_add) = partial.predict(|c| c == last);
+        let (omitted, removed_add) = partial.predict(|c| c == last);
+        let (resolved, last_add) = partial.predict(|c| c == last);
+        let (failed_commit, queued_commit) = (unresolved.commit_guard()?, resolved.commit_guard()?);
+
+        stage(root, first)?;
+        first_add.record(root)?;
+        missed_add.record(root)?;
+        stage(root, last)?;
+        // A cached deletion hides the still-present file from tracked-only status.
+        run(root, &["rm", "--cached", "--", "two"])?;
+        removed_add.record(root)?;
+        assert!(commit(root, omitted.commit_guard()?, "missing resolution", false).is_err());
+        stage(root, last)?;
+        last_add.record(root)?;
+        assert!(commit(root, failed_commit, "uncertified", false).is_err());
+        assert_eq!(text(root, &["rev-parse", "HEAD"])?, head);
+        assert!(matches!(commit(root, queued_commit, "resolved", false)?, CommitResult::Created));
+        assert_eq!(text(root, &["rev-parse", "HEAD^2"])?, text(root, &["rev-parse", "incoming"])?);
+        assert_eq!(text(root, &["show", "HEAD:one"])?, "ours");
+        assert_eq!(text(root, &["show", "HEAD:two"])?, "ours");
+        assert_eq!(text(root, &["ls-files", "--others", "--exclude-standard"])?, "other");
+        Ok(())
+    }
+
     #[test]
     fn queued_commit_pins_untouched_and_newly_prepared_blobs() -> Result<()> {
-        let dir = tempdir()?;
+        let dir = queue_repository()?;
         let root = dir.path();
-        init(root)?;
-        run(root, &["config", "user.name", "Test"])?;
-        run(root, &["config", "user.email", "test@example.invalid"])?;
-        run(root, &["config", "commit.gpgsign", "false"])?;
         fs::write(root.join("a"), "already prepared")?;
         fs::write(root.join("b"), "requested addition")?;
         run(root, &["add", "a"])?;
@@ -1558,8 +1784,7 @@ mod tests {
         let root = dir.path();
         init(root)?;
         // A single import keeps this boundary case cheap even on Windows.
-        let mut import = git(root).args(["fast-import", "--quiet"])
-            .stdin(Stdio::piped()).spawn()?;
+        let mut import = spawn_command(git(root).args(["fast-import", "--quiet"]).stdin(Stdio::piped()))?;
         {
             let mut input = import.stdin.take().unwrap();
             for i in 1..=302 {
@@ -1586,9 +1811,8 @@ mod tests {
 
     #[test]
     fn prediction_moves_changes_like_git_would() -> Result<()> {
-        let repo = tempdir()?;
+        let repo = queue_repository()?;
         let root = repo.path();
-        run(root, &["init"])?;
         fs::write(root.join("novo.txt"), "x\n")?;
         fs::write(root.join("outro.txt"), "y\n")?;
         let snapshot = Snapshot::load(root, None, false)?;
@@ -1606,13 +1830,20 @@ mod tests {
         run(root, &["add", "novo.txt"])?;
         preparation.record(root)?;
         assert_eq!(view(&Snapshot::load(root, None, false)?), view(&staged));
-        let (unstaged, _) = staged.predict(Change::staged);
+        let (unstaged, reset) = staged.predict(Change::staged);
         assert_eq!(view(&unstaged), view(&snapshot));
         let unconfirmed = unstaged.files.iter().find(|c| c.path == "novo.txt").unwrap();
         assert!(!unconfirmed.can_discard() && !unstaged.can_discard_all);
+        let (restaged, add) = unstaged.predict(|c| c == unconfirmed);
+        let commit_after_moves = restaged.commit_guard()?;
         unstage_all(root)?;
+        reset.record(root)?;
         let confirmed = Snapshot::load(root, None, false)?;
         assert!(confirmed.can_discard_all && confirmed.files.iter().all(Change::can_discard));
+        stage(root, unconfirmed)?;
+        add.record(root)?;
+        assert!(matches!(commit(root, commit_after_moves, "selected", false)?, CommitResult::Created));
+        assert_eq!(text(root, &["ls-tree", "--name-only", "HEAD"])?, "novo.txt");
         Ok(())
     }
 }
