@@ -1,12 +1,9 @@
 use crate::{Phoenix, TOOLS, modal::confirm, theme::*};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
-use gpui_kit::{
-    assets::IconName,
-    component::{
-        menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
-        tooltip::Tooltip,
-    },
+use gpui_kit::component::{
+    menu::{ContextMenuExt, PopupMenu, PopupMenuItem},
+    tooltip::Tooltip,
 };
 use rfd::AsyncFileDialog;
 use serde::{Deserialize, Serialize};
@@ -281,22 +278,6 @@ pub fn primary_action(
 ) -> Stateful<Div> {
     let p = palette();
     action_button(id, label, on_click, (p.primary, p.button_text(), p.primary_hover))
-}
-
-fn nav_row(
-    id: impl Into<SharedString>,
-    label: impl Into<SharedString>,
-    selected: bool,
-) -> Stateful<Div> {
-    button(id, label, palette().raised)
-        .w_full()
-        .flex_shrink_0()
-        .min_h(px(34.))
-        .gap(px(10.))
-        .px(px(8.))
-        .py(px(5.))
-        .text_color(rgb(if selected { palette().text } else { palette().muted }))
-        .when(selected, |r| r.bg(rgb(palette().selected)))
 }
 
 fn section_title(label: &'static str) -> Div {
@@ -925,71 +906,6 @@ impl Phoenix {
             )
             .child(div().flex_1().min_w_0().truncate().child(title))
             .when(sessions > 0, |r| r.child(live_count(sessions)))
-    }
-
-    pub(crate) fn cli_paths(&self, cx: &Context<Self>) -> Div {
-        let mut settings = div().flex().flex_col().gap(px(2.));
-        for (i, &(name, _)) in TOOLS.iter().enumerate() {
-            let full: SharedString = self.prefs.programs[i]
-                .as_ref()
-                .map_or_else(|| "PATH".into(), |p| p.display().to_string().into());
-            let file: SharedString = self.prefs.programs[i]
-                .as_ref()
-                .map_or_else(|| "PATH".into(), |p| folder_name(p).into());
-            let detail = div()
-                .flex_1()
-                .min_w_0()
-                .child(div().truncate().text_color(rgb(palette().text)).child(name))
-                .child(
-                    div()
-                        .truncate()
-                        .text_size(px(12.))
-                        .text_color(rgb(palette().faint))
-                        .child(file),
-                );
-            let pick = nav_row(
-                format!("exe-{i}"),
-                format!("Escolher executável: {name}"),
-                false,
-            )
-            .aria_description(full.clone())
-            .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
-            .child(detail)
-            .child(IconName::FolderOpen)
-            .on_click(cx.listener(move |_, _, w, cx| {
-                let picker = AsyncFileDialog::new()
-                    .set_parent(w)
-                    .set_title(format!("Escolher executável: {name}"));
-                cx.spawn(async move |this, cx| {
-                    if let Some(file) = picker.pick_file().await {
-                        let _ = this.update(cx, |v, cx| {
-                            v.prefs.programs[i] = Some(file.path().to_path_buf());
-                            v.persist();
-                            cx.notify();
-                        });
-                    }
-                })
-                .detach();
-            }));
-            settings = settings.child(pick);
-            if self.prefs.programs[i].is_some() {
-                settings = settings.child(
-                    div().px(px(8.)).child(
-                        action(
-                            format!("reset-{i}"),
-                            "Usar PATH",
-                            cx.listener(move |v, _, _, cx| {
-                                v.prefs.programs[i] = None;
-                                v.persist();
-                                cx.notify();
-                            }),
-                        )
-                        .aria_label(format!("Usar PATH: {name}")),
-                    ),
-                );
-            }
-        }
-        settings
     }
 
     pub fn toggle_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {

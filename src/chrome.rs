@@ -571,7 +571,7 @@ impl Phoenix {
             .bg(rgb(palette().panel))
             .overflow_hidden();
         let body = if self.settings {
-            body.child(self.settings_page(cx))
+            body.child(self.settings_page(w.scale_factor(), cx))
         } else if launchpad {
             body.child(self.launchpad(w.scale_factor(), cx))
         } else if let Some(chat) = self.active_chat() {

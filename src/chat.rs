@@ -309,7 +309,7 @@ fn spawn_agent(
     ensure!(cwd.is_dir(), "Pasta indisponível: {}", cwd.display());
     let executable = which::which(program).with_context(|| {
         format!(
-            "Executável não encontrado: {}. Confira Preferências → Caminhos CLI.",
+            "Executável não encontrado: {}. Confira Preferências → Agentes e ferramentas.",
             program.to_string_lossy()
         )
     })?;
@@ -457,7 +457,7 @@ mod transport_tests {
         let session = ChatSession::open(Agent::Omp, missing.as_os_str(), folder.path(), false).unwrap();
         assert!(
             matches!(session.events.recv_blocking().unwrap(), Event::Closed(reason)
-            if reason.contains("missing-agent.exe") && reason.contains("Caminhos CLI"))
+            if reason.contains("missing-agent.exe") && reason.contains("Agentes e ferramentas"))
         );
         assert_eq!(session.pid(), None);
     }

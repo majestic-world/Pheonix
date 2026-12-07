@@ -1,5 +1,6 @@
 //! Application preferences displayed in the center panel.
 pub(crate) mod fonts;
+mod tools;
 
 use crate::{
     Phoenix, TOOLS,
@@ -161,31 +162,6 @@ impl Phoenix {
         cx.notify();
     }
 
-    fn agent_access_card(&self, cx: &Context<Self>) -> Div {
-        let mut rows = div().flex().flex_col();
-        for (index, &(name, command)) in TOOLS.iter().enumerate().skip(1) {
-            let on = self.prefs.full_access_agents.contains(command);
-            let terminal_only = crate::chat::Agent::for_command(command).is_none_or(|a| !a.supports_full_chat());
-            rows = rows.child(
-                div().id(("agent-access", index)).role(Role::Switch)
-                    .aria_label(format!("Acesso completo: {name}"))
-                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                    .tab_index(0).flex().items_center().justify_between()
-                    .px(px(10.)).py(px(7.)).rounded(px(6.)).cursor_pointer()
-                    .hover(|s| s.bg(rgb(palette().selected))).focus_visible(|s| s.bg(rgb(palette().selected)))
-                    .on_click(cx.listener(move |v, _, w, cx| v.change_agent_access(index, !on, false, w, cx)))
-                    .child(div().flex().items_center().gap(px(8.))
-                        .child(div().text_size(px(13.)).child(name))
-                        .when(terminal_only, |d| d.child(div().text_size(px(11.)).text_color(rgb(palette().muted)).child("Somente no terminal"))))
-                    .child(div().w(px(30.)).h(px(17.)).rounded_full().px(px(3.))
-                        .flex().items_center().when(on, |s| s.justify_end())
-                        .bg(rgb(if on { palette().warning } else { palette().selected }))
-                        .child(div().size(px(11.)).rounded_full().bg(rgb(if on { palette().panel } else { palette().muted })))),
-            );
-        }
-        card("Acesso completo", "Desligado: o agente segue suas próprias regras de aprovação. A escolha vale para novas sessões em todos os projetos. No chat, depende do suporte nativo do agente.").child(rows)
-    }
-
     fn powershell_card(&self, cx: &Context<Self>) -> Div {
         let scanning = self.shells.is_none();
         let found = |family: Family| {
@@ -282,7 +258,7 @@ impl Phoenix {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(palette().warning))
-                    .child("Um executável próprio está definido em Caminhos CLI e tem prioridade sobre esta escolha."),
+                    .child("O executável escolhido em Agentes e ferramentas tem prioridade sobre a família de PowerShell."),
             );
         }
         card
@@ -478,7 +454,7 @@ impl Phoenix {
         )
     }
 
-    pub fn settings_page(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
+    pub fn settings_page(&mut self, scale: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("settings-page")
             .role(Role::Group)
@@ -516,16 +492,9 @@ impl Phoenix {
                             ),
                     )
                     .child(self.agent_mode_card(cx))
-                    .child(self.agent_access_card(cx))
+                    .child(self.tools_card(scale, cx))
                     .child(self.powershell_card(cx))
                     .child(self.worktree_card(cx))
-                    .child(
-                        card(
-                            "Caminhos CLI",
-                            "Executável de cada ferramenta. Sem escolha, o Phoenix procura no PATH.",
-                        )
-                        .child(self.cli_paths(cx)),
-                    )
                     .child(self.theme_card(cx))
                     .when_some(self.accent_pickers.as_ref(), |d, pickers| d.child(self.accent_settings(pickers, cx)))
                     .child(self.font_settings(cx)),
