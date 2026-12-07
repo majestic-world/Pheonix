@@ -23,19 +23,25 @@ pub(super) fn allowed(s: &str) -> bool {
     Url::parse(s).is_ok_and(|url| matches!(url.scheme(), "http" | "https") && url.has_host())
 }
 
-// Only the address bar supplies a default scheme. Page navigations remain HTTP(S)-only.
+// Interpret only submitted address-bar text; page-initiated navigations never become searches.
 pub(super) fn typed_url(input: &str) -> Option<Url> {
     let input = input.trim();
     let authority = input.split(['/', '?', '#']).next()?;
-    let url = if authority.eq_ignore_ascii_case("http:") || authority.eq_ignore_ascii_case("https:") {
-        Url::parse(input).ok()?
-    } else {
-        if authority.is_empty() || authority.ends_with(':') || authority.contains(['@', '\\']) {
-            return None;
+    if input.is_empty() || input.starts_with(['/', '\\']) { return None; }
+    if authority.eq_ignore_ascii_case("http:") || authority.eq_ignore_ascii_case("https:") {
+        return Url::parse(input).ok().filter(Url::has_host);
+    }
+    if !authority.contains(char::is_whitespace) {
+        if authority.ends_with(':') || authority.contains(['@', '\\']) { return None; }
+        if authority.eq_ignore_ascii_case("localhost") || authority.contains(['.', ':', '['])
+            || input.strip_prefix(authority).is_some_and(|tail| tail.starts_with('/'))
+        {
+            return Url::parse(&format!("http://{input}")).ok().filter(Url::has_host);
         }
-        Url::parse(&format!("http://{input}")).ok()?
-    };
-    url.has_host().then_some(url)
+    }
+    let mut search = Url::parse("https://www.google.com/search").expect("valid Google search URL");
+    search.query_pairs_mut().append_pair("q", input);
+    Some(search)
 }
 
 #[cfg(test)]
@@ -55,6 +61,16 @@ mod tests {
         }
         for input in ["", "file:///C:/Windows", "javascript:alert(1)", "about:blank", "/path"] {
             assert!(typed_url(input).is_none(), "{input}");
+        }
+    }
+
+    #[test]
+    fn text_is_a_single_google_query_parameter() {
+        for query in ["ferrugem", "programação em Rust", "C# & C++", "como abrir google.com?"] {
+            let url = typed_url(query).unwrap();
+            assert_eq!(url.origin().ascii_serialization(), "https://www.google.com");
+            assert_eq!(url.path(), "/search");
+            assert_eq!(url.query_pairs().collect::<Vec<_>>(), vec![("q".into(), query.into())]);
         }
     }
 }
