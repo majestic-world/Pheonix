@@ -1,5 +1,7 @@
 import assert from 'node:assert/strict';
 import { createServer } from 'node:http';
+import { readFile } from 'node:fs/promises';
+import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { pressButton } from './window-controls.mjs';
 
@@ -62,4 +64,27 @@ export async function verifyPicker(win, after) {
     assert.ok(!tree.includes('Checkout/submitted'), 'Selection must not submit the form');
     if (after) await after(base);
   } finally { await server.close(); }
+}
+
+export async function verifyDelivery(win, profile) {
+  const frames = async () => (await readFile(join(profile,'rpc.jsonl'),'utf8')).trim().split('\n').map(line=>JSON.parse(line)).filter(f=>f.method==='session/prompt');
+  await verifyPicker(win,async base=>{
+    assert.equal((await frames()).length,0,'Picking must not send a message');
+    await win.type(' Alinhe este botão.');
+    await waitFor(win,'Alinhe este botão.');
+    await pressButton(win,'Seleção: button Salvar');
+    await waitFor(win,'Contexto do elemento');
+    await go(win,base+'/next');await waitFor(win,'Checkout/next');
+    await pressButton(win,'Enviar');
+    const end=Date.now()+5000;
+    let turns=await frames();
+    while(!turns.length && Date.now()<end) {await delay(50);turns=await frames();}
+    assert.equal(turns.length,1);
+    const parts=turns[0].params.prompt;
+    assert.equal(parts.length,2);assert.ok(parts[0].text.includes(`Página: ${base}/checkout\n`));
+    assert.ok(parts[0].text.includes('<button>Salvar</button>'));
+    assert.doesNotMatch(parts[0].text,/private-query|private-form-value|#secret|Texto fora da seleção/);
+    assert.ok(Buffer.byteLength(parts[0].text)<=8192);
+    assert.equal(parts[1].text.trim(),'Alinhe este botão.');
+  });
 }

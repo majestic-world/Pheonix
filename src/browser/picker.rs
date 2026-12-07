@@ -1,7 +1,8 @@
 use super::Browser;
 use crate::Phoenix;
-use gpui::{prelude::*, Window};
+use gpui::Window;
 use std::rc::Rc;
+use windows::Win32::UI::{Input::KeyboardAndMouse::SetFocus, WindowsAndMessaging::GetForegroundWindow};
 use anyhow::{Context, Result, ensure};
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -95,22 +96,29 @@ impl Browser {
         let destination = host.active;
         let document = self.document.get();
         let session = Rc::downgrade(self);
-        self.capture.take();
         self.error.take();
         let task = cx.spawn_in(w, async move |owner,cx| {
             let result = pick(web).await;
             let Some(browser) = session.upgrade() else { return };
+            let mut restore_focus = false;
             let _ = owner.update_in(cx, |v,w,cx| {
                 browser.selection.take();
                 if !v.browser.as_ref().is_some_and(|b| Rc::ptr_eq(b,&browser)) || destination != v.active || v.active_chat() != Some(&chat)
                     || v.launcher_open || v.settings || document != browser.document.get() { return; }
                 match result {
-                    Ok(Some(selection)) => { browser.capture.replace(Some(selection)); chat.update(cx, |c,cx| c.focus(w,cx)); }
+                    Ok(Some(selection)) => match chat.update(cx, |c,cx| c.attach_element(selection,w,cx)) {
+                        Ok(()) => restore_focus = true,
+                        Err(error) => v.notice = error.to_string(),
+                    },
                     Ok(None) => {}
                     Err(error) => { v.notice = format!("Não foi possível inspecionar o elemento: {error}"); }
                 }
                 cx.notify();
             });
+            // GPUI focus selects the composer; Win32 focus must also leave the Chromium child.
+            if restore_focus && unsafe { GetForegroundWindow() } == browser.hwnd {
+                let _ = unsafe { SetFocus(Some(browser.hwnd)) };
+            }
         });
         self.selection.replace(Some((destination, task)));
         cx.notify();

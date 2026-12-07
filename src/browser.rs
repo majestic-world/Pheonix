@@ -9,6 +9,7 @@ use webview2_com::{CreateCoreWebView2ControllerCompletedHandler, CreateCoreWebVi
 use windows::{Win32::Foundation::{E_POINTER, HWND, RECT}, core::{Error, HSTRING, PCWSTR, w}};
 
 pub(crate) struct Browser {
+    hwnd: HWND,
     controller: OnceCell<ICoreWebView2Controller>,
     geometry: Cell<Option<RECT>>,
     visible: Cell<bool>,
@@ -16,7 +17,6 @@ pub(crate) struct Browser {
     error: RefCell<Option<&'static str>>,
     _enter: Subscription,
     selection: RefCell<Option<(u64, Task<()>)>>,
-    capture: RefCell<Option<Capture>>,
     document: Rc<Cell<u64>>,
 }
 
@@ -34,7 +34,7 @@ impl Browser {
             }
         });
         let document = Rc::new(Cell::new(0));
-        let browser = Rc::new(Self { controller: OnceCell::new(), geometry: Cell::new(None), visible: Cell::new(false), address, error: RefCell::default(), _enter: enter, selection: RefCell::default(), capture: RefCell::default(), document: document.clone() });
+        let browser = Rc::new(Self { hwnd, controller: OnceCell::new(), geometry: Cell::new(None), visible: Cell::new(false), address, error: RefCell::default(), _enter: enter, selection: RefCell::default(), document: document.clone() });
         let (events, changes) = async_channel::unbounded();
         let session = Rc::downgrade(&browser);
         cx.spawn_in(window, async move |owner, cx| {
@@ -130,8 +130,6 @@ impl Browser {
             .child(svg().path("icons/mouse-pointer-2.svg").size(px(16.)))
             .on_click(cx.listener(|v,_,w,cx| { if let Some(browser) = v.browser.clone() { browser.toggle_selection(v,w,cx); } })));
         div().flex().flex_col().child(bar).children(self.error.borrow().map(|s| div().id("browser-alert").role(Role::Status).aria_label(s).child(s)))
-            .children(self.capture.borrow().as_ref().map(|s| div().id("selection-preview").role(Role::Group)
-                .aria_label(format!("Seleção: {}",s.title)).aria_description(s.text.clone()).max_h(px(160.)).overflow_y_scroll().child(s.text.clone())))
     }
 
 
