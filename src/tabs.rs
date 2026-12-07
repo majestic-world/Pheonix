@@ -222,14 +222,10 @@ impl Phoenix {
     }
 
     pub(crate) fn open_browser(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let id = if let Some(tab) = self.tabs.iter().find(|t| matches!(t.content, Content::Browser(_))) {
-            tab.id
-        } else {
-            self.next += 1;
-            let tab = BrowserTab::open(self.next, w, cx);
-            self.tabs.push(Tab { id: self.next, content: Content::Browser(tab) });
-            self.next
-        };
+        self.next += 1;
+        let id = self.next;
+        let tab = BrowserTab::open(id, w, cx);
+        self.tabs.push(Tab { id, content: Content::Browser(tab) });
         self.activate_tab(id, w, cx);
     }
 

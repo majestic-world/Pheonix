@@ -38,6 +38,11 @@ export async function verifyNavigation(win) {
     await go(win,base+'/redirect');await waitFor(win,'Alpha/checkout');
     await pressButton(win,'Voltar');await waitFor(win,'Alpha/first');
     await pressButton(win,'Avançar');await waitFor(win,'Alpha/checkout');
+    await pressButton(win,'Navegador do projeto');await waitFor(win,'Sobre o preview');
+    await go(win,base+'/second-tab');await waitFor(win,'Alpha/second-tab');
+    await pressButton(win,'Navegador: Alpha/checkout');await waitFor(win,'Salvar');
+    assert.equal(await (await win.find({title:'Endereço do navegador',role:'textfield'}))[0].value(),base+'/checkout');
+    await pressButton(win,'Fechar aba 3');
     await pressButton(win,'Abrir: Beta');await pressButton(win,'Navegador do projeto');await waitFor(win,'Sobre o preview');
     await go(win,`http://127.0.0.1:${b.port}/other`);await waitFor(win,'Beta/other');
     await pressButton(win,'Abrir: project');await waitFor(win,'Alpha/checkout');
@@ -101,7 +106,7 @@ export async function verifyCancellation(win) {
     const arm=async()=>{await pressButton(win,'Selecionar elemento');await waitFor(win,'Cancelar seleção');};
     await arm();await win.press('escape');await waitFor(win,'Selecionar elemento');
     await arm();await pressButton(win,'Recarregar');await waitFor(win,'Selecionar elemento');
-    await arm();await pressButton(win,'Chat 1: Oh My Pi');await pressButton(win,'Navegador do projeto');await waitFor(win,'Selecionar elemento');
+    await arm();await pressButton(win,'Chat 1: Oh My Pi');await pressButton(win,'Navegador: Guard/checkout');await waitFor(win,'Selecionar elemento');
     await clickWeb(win,'Salvar');await waitFor(win,'Guard/submitted');
   }finally{await server.close();}
 }

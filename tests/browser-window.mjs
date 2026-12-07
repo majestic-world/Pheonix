@@ -75,7 +75,11 @@ export async function verifyBrowserPanel(computer, executable, { missingRuntime 
     assert.notEqual(maximizedX, restoredX, 'The page must follow the resized layout');
     assert.ok(runtimeCount(app.pid)>0,'The fixture owns a running WebView2');
     await pressButton(win,'Navegador do projeto');
-    assert.equal((await win.find({role:'button',title:'Navegador: Preview do projeto'})).length,1,'Refocusing does not duplicate the tab');
+    await waitFor(win,'Fechar aba 3');
+    await waitFor(win,'Sobre o preview');
+    assert.equal((await win.find({role:'button',title:'Navegador: Preview do projeto'})).length,2);
+    await pressButton(win,'Fechar aba 3');
+    await waitFor(win,'Sobre o preview');
     await pressButton(win,'Chat 1: Oh My Pi');
     assert.equal(await welcome(),false,'Inactive browser must not intercept the chat');
     await pressButton(win,'Navegador: Preview do projeto');
@@ -99,7 +103,7 @@ export async function verifyBrowserPanel(computer, executable, { missingRuntime 
     const reopened = Date.now() + 12000;
     while (!await welcome() && Date.now() < reopened) await delay(100);
     assert.ok(await welcome(), 'Closed browser must reopen');
-    await pressButton(win,'Fechar aba 3');
+    await pressButton(win,'Fechar aba 4');
   } finally {
     if (app && app.exitCode === null && app.signalCode === null) {
       const exited = new Promise(resolve => app.once('exit', resolve));

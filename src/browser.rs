@@ -58,7 +58,7 @@ impl Browser {
                 .as_os_str(),
         );
         let address =
-            cx.new(|cx| InputState::new(window, cx).placeholder("https:// ou http://localhost:…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("Pesquise ou digite uma URL"));
         let enter = cx.subscribe_in(&address, window, |v, field, event: &InputEvent, _, cx| {
             if matches!(event, InputEvent::PressEnter { .. })
                 && let Some(b) = &v.browser
