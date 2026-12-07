@@ -1,12 +1,15 @@
 //! Names in the rail: projects the user renamed and workspaces that group projects.
 //! Only the profile changes; folders on disk keep their names and places.
-use super::{Entry, Preferences, button, folder_name, live_count, menu_entry, project_places, wash};
+use super::{
+    Entry, Preferences, button, folder_name, live_count, menu_entry, project_places, small_button, wash,
+};
 use crate::{Phoenix, modal, theme::palette};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     button::{Button, ButtonVariants},
     input::{Input, InputEvent, InputState},
     menu::{ContextMenuExt, PopupMenu},
+    tooltip::Tooltip,
 };
 use std::{
     collections::HashMap,
@@ -377,6 +380,17 @@ impl Phoenix {
                     .text_color(rgb(palette().faint))
                     .child(members.len().to_string()),
             )
+            .child({
+                let workspace = name.to_owned();
+                small_button(format!("add-project-{k}"), format!("Adicionar projeto em {name}"), "icons/plus.svg")
+                    .invisible()
+                    .group_hover(id.clone(), |s| s.visible())
+                    .tooltip(|w, cx| Tooltip::new("Adicionar projeto").build(w, cx))
+                    .on_click(cx.listener(move |v, _, w, cx| {
+                        cx.stop_propagation();
+                        v.add_project(Some(workspace.clone()), w, cx);
+                    }))
+            })
             .child(
                 div()
                     .flex_none()
