@@ -2,6 +2,10 @@
 
 ## 0.3
 
+### Navegador de projeto
+- Preview HTTP(S) ao lado do chat, usando o WebView2 Evergreen do Windows. Cada projeto mantém sua navegação durante a sessão.
+- **Selecionar elemento** anexa ao rascunho um recorte revisável de HTML, estilos e seletor, sem enviar até você confirmar.
+
 ### Projetos e workspaces
 - Renomear projetos apenas no painel (a pasta no disco não muda).
 - Workspaces para agrupar projetos: podem ser recolhidos, renomeados e excluídos; projetos se movem entre workspaces e a raiz pelo menu de contexto.

@@ -47,6 +47,7 @@ Name: "brazilianportuguese"; MessagesFile: "compiler:Languages\BrazilianPortugue
 
 [Tasks]
 Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"; Flags: unchecked
+Name: "webview"; Description: "{cm:RuntimeTask}"; Check: NeedsWebView; Flags: unchecked
 
 [Files]
 Source: "{#SourcePath}target\release\{#MyAppExeName}"; DestDir: "{app}"; Flags: ignoreversion
@@ -58,4 +59,48 @@ Name: "{autodesktop}\{#MyAppName}"; Filename: "{app}\{#MyAppExeName}"; Tasks: de
 
 [Run]
 Filename: "{app}\{#MyAppExeName}"; Description: "{cm:LaunchProgram,{#StringChange(MyAppName, '&', '&&')}}"; Flags: nowait postinstall skipifsilent
+
+[CustomMessages]
+english.RuntimeTask=Install the optional Microsoft Edge WebView2 Runtime for the project browser
+brazilianportuguese.RuntimeTask=Instalar o Microsoft Edge WebView2 Runtime para o navegador de projeto (opcional)
+english.RuntimeFailed=WebView2 could not be installed. Phoenix will continue without the project browser.
+brazilianportuguese.RuntimeFailed=Não foi possível instalar o WebView2. O Phoenix continuará sem o navegador de projeto.
+
+[Code]
+const
+  RuntimeKey = 'Software\Microsoft\EdgeUpdate\Clients\{F3017226-FE2A-4295-8BDF-00C3A9A7E4C5}';
+
+function HasVersion(Root: Integer): Boolean;
+var
+  Text: String;
+  Version: Int64;
+begin
+  Result := RegQueryStringValue(Root, RuntimeKey, 'pv', Text) and
+    StrToVersion(Text, Version) and (Version > 0);
+end;
+
+function NeedsWebView: Boolean;
+begin
+  Result := not (HasVersion(HKLM32) or HasVersion(HKCU));
+end;
+
+procedure CurStepChanged(Step: TSetupStep);
+var
+  Code: Integer;
+  Verify, Bootstrapper: String;
+begin
+  if (Step <> ssPostInstall) or WizardSilent or not WizardIsTaskSelected('webview') or not NeedsWebView then Exit;
+  try
+    DownloadTemporaryFile('https://go.microsoft.com/fwlink/p/?LinkId=2124703', 'MicrosoftEdgeWebview2Setup.exe', '', nil);
+    Bootstrapper := ExpandConstant('{tmp}\MicrosoftEdgeWebview2Setup.exe');
+    { Verify using the system trust store before running the separately updated bootstrapper. }
+    Verify := '-NoProfile -NonInteractive -Command "$s=Get-AuthenticodeSignature -LiteralPath ''.\MicrosoftEdgeWebview2Setup.exe''; ' +
+      'if ($s.Status -ne ''Valid'' -or $s.SignerCertificate.GetNameInfo(''SimpleName'',$false) -ne ''Microsoft Corporation'') {exit 1}"';
+    if not Exec(ExpandConstant('{sys}\WindowsPowerShell\v1.0\powershell.exe'), Verify, ExpandConstant('{tmp}'), SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then RaiseException('Signature verification failed');
+    if not ExecAsOriginalUser(Bootstrapper, '/silent /install', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then RaiseException('Runtime setup failed');
+  except
+    Log(GetExceptionMessage);
+    MsgBox(CustomMessage('RuntimeFailed'), mbInformation, MB_OK);
+  end;
+end;
 

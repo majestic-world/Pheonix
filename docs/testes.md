@@ -6,6 +6,8 @@ Os cenários em `tests/*.mjs` recebem o adaptador de automação de janela `comp
 `verifyChat` usa um agente ACP de teste local, sem rede ou credenciais, para verificar os dois modos de abertura, a mudança de configuração, uma rajada de 1.000 fragmentos, a recusa de uma permissão e o cancelamento de um turno.
 `verifyChatPermission` usa um Claude simulado localmente para verificar quatro etapas de raciocínio, as prévias de `Write` e `Edit` antes de os últimos fragmentos chegarem e a recusa de um pedido que oferece aprovação por sessão.
 
+`verifyBrowserPanel` usa perfil temporário e agente local. Passe `verifyNavigation`, `verifyDelivery` ou `verifyCancellation` como `scenario` para testar, respectivamente, histórico entre projetos e recuperação HTTP, seleção até a mensagem recebida pelo agente, ou cancelamento. A opção `missingRuntime: true` muda o caminho de runtime somente para o processo de teste; não remova o Evergreen da máquina de desenvolvimento. A instalação aceita, recusada e offline precisa ser exercitada com o instalador real em Windows descartável.
+
 Para medir abertura a quente sem agentes, forneça uma pasta de trabalho e um diretório temporário de preferências vazio:
 
 ```powershell
