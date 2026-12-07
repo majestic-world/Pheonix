@@ -9,6 +9,11 @@
 ### Executar
 - O indicador do `F1` gira apenas durante a preparação da tarefa. O botão volta a mostrar o ícone de execução verde quando a tarefa entra em execução ou termina com sucesso; em caso de falha, o ícone fica vermelho.
 
+### Skills para agentes
+- Cinco skills para configurar repositórios (`phoenix-start-repository`), planejar (`phoenix-create-plan`), implementar planos (`phoenix-implement-plan`), revisar código (`phoenix-code-review`) e limpar a pasta `.scratch` (`phoenix-clean-repository`).
+- Instale com `npx skills add majestic-world/Phoenix` e atualize com `npx skills update`.
+- A partir da versão 1.1.0, `phoenix-start-repository` inclui `@AGENTS.md` no `CLAUDE.md` para compartilhar as instruções com o Claude sem duplicá-las. Se o arquivo já existir, seu conteúdo é preservado.
+
 ## 0.3
 
 ### Projetos e workspaces
