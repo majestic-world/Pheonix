@@ -60,6 +60,8 @@ export async function verifyMerge(computer, executable) {
     const choices = await win.ax(); assert.ok(!choices.includes('menuitem "alias"'));
     await click('menuitem','main'); await click('button','Verificar e fazer merge');
     await until(() => git(root,'rev-parse','main') !== old, 'Selected target did not advance');
+    await until(async () => (await win.ax()).includes('Merge local concluído: dev → main.'), 'Merge result was not shown');
+    await click('button','Fechar resultado do merge');
     assert.equal(git(root,'branch','--show-current'), 'dev');
     assert.equal(git(root,'rev-parse','main'), git(root,'rev-parse','dev'));
     assert.equal(git(foreign,'show-ref'), unrelated);

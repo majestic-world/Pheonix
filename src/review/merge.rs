@@ -15,6 +15,7 @@ struct MergeForm {
     picker_focus: FocusHandle,
     cancel_focus: FocusHandle,
     picker_open: bool,
+    status: Option<String>,
 }
 
 fn same_source(before: &Snapshot, after: &Snapshot) -> bool {
@@ -115,6 +116,7 @@ impl Review {
             }).detach();
             MergeForm {
                 review, source, target: Destination::Empty, picker_open: false,
+                status: None,
                 picker_focus: picker_focus.clone(), cancel_focus: cancel_focus.clone(),
             }
         });
@@ -124,15 +126,34 @@ impl Review {
 
 impl MergeForm {
     fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.review.update(cx, |v, cx| {
+        if self.status.is_some() { return; }
+        let (send, receive) = async_channel::bounded(1);
+        let review = self.review.clone();
+        review.update(cx, |v, cx| {
             let Some(target) = self.target.validate(choices(&self.source, v, cx)) else { return };
             let folder = v.folder.clone();
             let checkout_id = self.source.checkout_id;
             let (root, source, target) = (self.source.root.clone(), self.source.branch.clone(), target.to_owned());
-            modal::cancel(window, cx);
-            v.info = format!("Verificando o merge de {source} em {target}…");
-            v.modify(cx, move || repository::merge_into(&folder, &root, checkout_id, &source, &target));
+            let progress = format!("Verificando o merge de {source} em {target}…");
+            self.status = Some(progress.clone());
+            v.info = progress;
+            v.modify(cx, move || {
+                let result = repository::merge_into(&folder, &root, checkout_id, &source, &target);
+                let message = match &result {
+                    Ok(message) => message.clone(),
+                    Err(error) => error.to_string(),
+                };
+                let _ = send.try_send(message);
+                result
+            });
         });
+        if self.status.is_none() { return; }
+        window.focus(&self.cancel_focus, cx);
+        cx.spawn(async move |form, cx| {
+            if let Ok(message) = receive.recv().await {
+                let _ = form.update(cx, |form, cx| { form.status = Some(message); cx.notify(); });
+            }
+        }).detach();
         cx.notify();
     }
 }
@@ -140,6 +161,16 @@ impl MergeForm {
 impl Render for MergeForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
+        if let Some(status) = &self.status {
+            return div().flex().flex_col().text_color(rgb(p.text))
+                .child(div().p(px(20.)).flex().flex_col().gap(px(12.))
+                    .child(div().text_size(px(18.)).font_weight(FontWeight::SEMIBOLD).child("Merge local"))
+                    .child(div().id("merge-result").role(Role::Status).aria_label(status.clone())
+                        .max_h(px(220.)).overflow_y_scroll().child(status.clone())))
+                .child(div().border_t_1().border_color(rgb(p.line)).px(px(20.)).py(px(12.)).flex().justify_end()
+                    .child(Button::new("close-merge").primary().label("Fechar").accessibility_label("Fechar resultado do merge")
+                        .cursor_pointer().track_focus(&self.cancel_focus).on_click(|_, w, cx| modal::cancel(w, cx))));
+        }
         let available = choices(&self.source, self.review.read(cx), cx);
         let source = self.source.current_branch();
         let picker_enabled = can_pick(available);
