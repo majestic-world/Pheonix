@@ -29,6 +29,7 @@ pub(crate) struct Usage {
 
 pub(crate) struct Snapshot {
     pub app: Usage,
+    pub browser: Option<Usage>,
     pub sessions: Vec<(TerminalRoot, Usage)>,
 }
 
@@ -39,6 +40,7 @@ struct Process {
     born: i64,
     ticks: u64, // Kernel + user time in 100 ns units.
     bytes: u64,
+    browser_root: bool,
 }
 
 #[derive(Default)]
@@ -50,11 +52,15 @@ pub(crate) struct Sampler {
     history: History,
 }
 
+pub(super) fn system_timestamp() -> i64 {
+    let stamp = unsafe { GetSystemTimePreciseAsFileTime() };
+    (i64::from(stamp.dwHighDateTime) << 32) | i64::from(stamp.dwLowDateTime)
+}
+
 impl Sampler {
-    pub(crate) fn sample(&mut self, jobs: Vec<(TerminalRoot, Arc<Job>, bool)>) -> Result<Snapshot> {
+    pub(crate) fn sample(&mut self, jobs: Vec<(TerminalRoot, Arc<Job>, bool)>, browser: Option<(u32, i64)>) -> Result<Snapshot> {
         // Never apply a sampled job PID to a newer process in the counter snapshot.
-        let stamp = unsafe { GetSystemTimePreciseAsFileTime() };
-        let membership_time = (i64::from(stamp.dwHighDateTime) << 32) | i64::from(stamp.dwLowDateTime);
+        let membership_time = system_timestamp();
         let mut roots = Vec::with_capacity(jobs.len());
         self.members.clear();
         for (root, job, running) in jobs {
@@ -64,7 +70,7 @@ impl Sampler {
             self.members.extend(pids.iter().map(|&pid| (pid as u32, index)));
             roots.push(root);
         }
-        read_processes(&mut self.buffer, &mut self.processes)?;
+        read_processes(&mut self.buffer, &mut self.processes, browser)?;
         let now = Instant::now();
         let pid = std::process::id();
         ensure!(
@@ -79,7 +85,7 @@ impl Sampler {
     }
 }
 
-fn read_processes(buffer: &mut Vec<u64>, processes: &mut Vec<Process>) -> Result<()> {
+fn read_processes(buffer: &mut Vec<u64>, processes: &mut Vec<Process>, browser: Option<(u32, i64)>) -> Result<()> {
     if buffer.is_empty() {
         buffer.resize(64 * 1024, 0);
     }
@@ -126,12 +132,15 @@ fn read_processes(buffer: &mut Vec<u64>, processes: &mut Vec<Process>) -> Result
                 .cast::<u8>()
                 .add(offset)
                 .cast::<SYSTEM_PROCESS_INFORMATION>();
+            let pid = (*p).UniqueProcessId as usize as u32;
+            let born = *(*p).CreateTime.QuadPart();
             (
                 (*p).NextEntryOffset as usize,
                 Process {
-                    pid: (*p).UniqueProcessId as usize as u32,
+                    pid,
+                    browser_root: browser.is_some_and(|(id, observed)| id == pid && born <= observed),
                     parent: (*p).InheritedFromUniqueProcessId as usize as u32,
-                    born: *(*p).CreateTime.QuadPart(),
+                    born,
                     ticks: (*(*p).KernelTime.QuadPart() + *(*p).UserTime.QuadPart()) as u64,
                     // Resident pages, including shared pages; NOT PrivatePageCount
                     // (commit) or WorkingSetPrivateSize (private resident pages).
@@ -155,6 +164,7 @@ fn read_processes(buffer: &mut Vec<u64>, processes: &mut Vec<Process>) -> Result
 enum Group {
     Outside,
     App,
+    Browser,
     Session(usize),
 }
 
@@ -191,6 +201,7 @@ impl History {
 
         let mut result = Snapshot {
             app: Usage::default(),
+            browser: None,
             sessions: roots
                 .into_iter()
                 .map(|root| (root, Usage::default()))
@@ -211,6 +222,7 @@ impl History {
                 if p.pid == app {
                     break Group::App;
                 }
+                if p.browser_root { break Group::Browser; }
                 if p.born <= membership_time && let Some(&session) = members.get(&p.pid) {
                     break Group::Session(session);
                 }
@@ -237,6 +249,7 @@ impl History {
                 let (usage, session) = match group {
                     Group::Outside => continue,
                     Group::App => (&mut result.app, None),
+                    Group::Browser => (result.browser.get_or_insert_with(Usage::default), None),
                     Group::Session(i) => {
                         let (root, usage) = &mut result.sessions[i];
                         (usage, Some(root.id))
@@ -276,7 +289,24 @@ mod tests {
     }
 
     fn process(pid: u32, parent: u32, born: i64, ticks: u64, bytes: u64) -> Process {
-        Process { pid, parent, born, ticks, bytes }
+        Process { pid, parent, born, ticks, bytes, browser_root: false }
+    }
+
+    #[test]
+    fn separates_the_shared_browser_and_its_workers_from_the_app() {
+        let mut history = History::default();
+        let now = Instant::now();
+        let mut rows = [process(4, 3, 4, 0, 40), process(1, 0, 1, 0, 10),
+            process(3, 1, 3, 0, 30), process(5, 0, 5, 0, 50)];
+        rows[2].browser_root = true;
+        let first = history.snapshot(&rows, vec![], &HashMap::new(), 5, 1, now, 1);
+        assert_eq!(first.app.bytes, 10);
+        assert_eq!(first.browser.unwrap().bytes, 70);
+        rows[0].ticks = 1_000_000;
+        let later = history.snapshot(&rows, vec![], &HashMap::new(), 5, 1, now + Duration::from_secs(1), 1);
+        assert_eq!(later.browser.unwrap().cpu, Some(10.));
+        let closed = history.snapshot(&rows[1..2], vec![], &HashMap::new(), 5, 1, now + Duration::from_secs(2), 1);
+        assert!(closed.browser.is_none());
     }
 
     #[test]

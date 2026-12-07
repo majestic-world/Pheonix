@@ -4,6 +4,7 @@
 
 ### Interface
 - As abas do projeto agora têm cantos com raio de 4 px, inclusive no foco pelo teclado.
+- O Gerenciador de recursos mostra a CPU e a memória do navegador WebView2 separadas do Phoenix, sem contar os processos compartilhados mais de uma vez.
 
 ### Navegador de projeto
 - A barra preserva o que você está digitando ao receber redirecionamentos e aceita o primeiro endereço durante a inicialização. Caminhos como `C:\Meu Projeto\README.md` não vão para o Google; buscas como `CI/CD para iniciantes` continuam funcionando.

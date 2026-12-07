@@ -49,14 +49,16 @@ fn usage_row(label: impl IntoElement, usage: Usage) -> Div {
 }
 
 fn memory_summary(snapshot: &Snapshot) -> Div {
-    let mut bytes = [snapshot.app.bytes, 0, 0];
+    let mut bytes = [snapshot.app.bytes, 0, 0, snapshot.browser.map_or(0, |u| u.bytes)];
     for (root, usage) in &snapshot.sessions {
         bytes[if root.tool == "PowerShell" { 2 } else { 1 }] += usage.bytes;
     }
     let total = bytes.iter().sum::<u64>();
     let mut bar = div().flex().h(px(7.)).rounded(px(4.)).bg(rgb(palette().line)).overflow_hidden();
     let mut labels = div().flex().w_full().gap(px(10.));
-    for ((label, tint), value) in [("Phoenix", palette().accent), ("Agentes", palette().git_renamed), ("Terminais", palette().git_added)].into_iter().zip(bytes) {
+    for ((label, tint), value) in [("Phoenix", palette().accent), ("Agentes", palette().git_renamed),
+        ("Terminais", palette().git_added), ("Navegador", palette().warning)].into_iter().zip(bytes)
+        .take(if snapshot.browser.is_some() { 4 } else { 3 }) {
         if value != 0 {
             bar = bar.child(div().h_full().w(relative((value as f64 / total as f64) as f32)).bg(rgb(tint)));
         }
@@ -107,6 +109,12 @@ impl Render for ResourceManager {
         let mut rows = div().id("resources-list").min_h_0().overflow_y_scrollbar()
             .child(usage_row(div().flex().gap(px(8.)).items_center()
                 .child(glyph("icons/cpu.svg", palette().accent, 14.)).child("Phoenix IDE"), snapshot.app));
+        if let Some(usage) = snapshot.browser {
+            rows = rows.child(usage_row(div().flex().gap(px(8.)).items_center()
+                .child(glyph("icons/globe.svg", palette().warning, 14.)).child("Navegador (WebView2)"), usage)
+                .id("resource-browser").role(Role::Group)
+                .aria_label(format!("Navegador (WebView2): {}", memory(usage.bytes))));
+        }
         let mut groups: BTreeMap<&Path, Vec<&(TerminalRoot, Usage)>> = BTreeMap::new();
         for session in &snapshot.sessions {
             groups.entry(&session.0.folder).or_default().push(session);
@@ -151,7 +159,8 @@ impl Render for ResourceManager {
             }
         }
         panel.child(rows).child(div().flex_none().border_t_1().border_color(rgb(palette().line))
-            .child(message(if snapshot.app.cpu.is_none() || snapshot.sessions.iter().any(|(_, u)| u.cpu.is_none()) {
+            .child(message(if snapshot.app.cpu.is_none() || snapshot.browser.is_some_and(|u| u.cpu.is_none())
+                || snapshot.sessions.iter().any(|(_, u)| u.cpu.is_none()) {
                 "CPU: aguardando a próxima amostra (—)."
             } else {
                 "CPU: % do sistema. WS: memória residente."

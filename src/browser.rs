@@ -279,6 +279,12 @@ impl Browser {
         unsafe { self.controller.get()?.CoreWebView2().ok() }
     }
 
+    pub(crate) fn process_id(&self) -> Option<u32> {
+        let mut pid = 0;
+        unsafe { self.web()?.BrowserProcessId(&mut pid).ok()?; }
+        (pid != 0).then_some(pid)
+    }
+
     pub(crate) fn last_url(&self) -> Option<String> { self.current_url.borrow().as_ref().map(ToString::to_string) }
 
     pub(crate) fn restore_url(&self, url: String) {

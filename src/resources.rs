@@ -40,13 +40,20 @@ impl ResourceManager {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.loading { return; }
         let Some(owner) = self.owner.upgrade() else { return };
-        let roots = owner.read(cx).session_jobs(cx).map(|(folder, id, tool, job, live)| {
+        let app = owner.read(cx);
+        // All project tabs use the same WebView2 user data folder and browser process.
+        let observed = crate::usage::system_timestamp();
+        let browser = app.tab_groups().flat_map(|(_, tabs)| tabs).find_map(|tab| match &tab.content {
+            crate::tabs::Content::Browser(tab) => tab.0.as_ref().ok()?.process_id(),
+            _ => None,
+        }).map(|pid| (pid, observed));
+        let roots = app.session_jobs(cx).map(|(folder, id, tool, job, live)| {
             (TerminalRoot { id, folder: folder.to_owned(), tool }, job.clone(), live)
         }).collect();
         self.loading = true;
         let mut sampler = std::mem::take(&mut self.sampler);
         let task = cx.background_spawn(async move {
-            let result = sampler.sample(roots);
+            let result = sampler.sample(roots, browser);
             (sampler, result)
         });
         cx.spawn(async move |this, cx| {

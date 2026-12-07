@@ -538,7 +538,7 @@ mod transport_tests {
         assert!(job.has_active_members().unwrap());
         for _ in 0..2 {
             let root = TerminalRoot { id: 1, folder: folder.path().into(), tool: "PowerShell" };
-            let snapshot = Sampler::default().sample(vec![(root, job.clone(), false)]).unwrap();
+            let snapshot = Sampler::default().sample(vec![(root, job.clone(), false)], None).unwrap();
             assert!(snapshot.sessions[0].1.bytes > 0);
             assert_eq!(snapshot.sessions[0].1.cpu, None);
         }
