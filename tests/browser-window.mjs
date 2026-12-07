@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { gitEnvironment } from './git-environment.mjs';
 import { pressButton } from './window-controls.mjs';
 
-export async function verifyBrowserPanel(computer, executable, { missingRuntime = false, scenario } = {}) {
+export async function verifyBrowserPanel(computer, executable, { missingRuntime = false, installed = false, scenario } = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix browser '));
   const config = join(profile, 'Phoenix IDE');
   let app;
@@ -21,8 +21,8 @@ export async function verifyBrowserPanel(computer, executable, { missingRuntime 
     await writeFile(join(config, 'projects.json'), JSON.stringify({folders:[project,beta], current:project, agent_chat:true, programs:[null,null,null,shim]}));
     const env = {...gitEnvironment(profile), PHOENIX_CHAT_TRACE:join(profile,'rpc.jsonl')};
     if (missingRuntime) env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER = join(profile, 'missing-runtime');
-    const isolatedExe = join(profile, 'phoenix.exe');
-    await copyFile(executable, isolatedExe);
+    const isolatedExe = installed ? executable : join(profile, 'phoenix.exe');
+    if (!installed) await copyFile(executable, isolatedExe);
     app = spawn(isolatedExe, [], { cwd: project, env, stdio: 'ignore' });
     const deadline = Date.now() + 12000;
     let record;

@@ -1,5 +1,5 @@
 use super::{Driver, Event, Wire, rows, s};
-use crate::chat::{Agent, ChatCommand, Prompt};
+use crate::chat::{Agent, ChatCommand, Prompt, PromptPart};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -57,13 +57,13 @@ impl Driver {
     }
 
     pub(super) fn turn_input(&self, prompt: Prompt) -> Value {
-        let mut content = prompt.into_content(Agent::Codex);
-        if !self.skills.is_empty()
-            && let Some(blocks) = content.as_array_mut()
-            && blocks.iter().any(|part| part["text"].as_str().is_some_and(|s| s.contains('$')))
-        {
-            let mut selected = Vec::new();
-            for word in blocks.iter().filter_map(|part| part["text"].as_str()).flat_map(str::split_whitespace) {
+        let mut selected = Vec::new();
+        if !self.skills.is_empty() {
+            let authored = prompt.0.iter().filter_map(|part| match part {
+                PromptPart::Text(text) if text.contains('$') => Some(text.as_str()),
+                _ => None,
+            });
+            for word in authored.flat_map(str::split_whitespace) {
                 if let Some(name) = word.strip_prefix('$')
                     && let Ok(i) = self.skills.binary_search_by(|(known, _)| known.as_str().cmp(name))
                     && !selected.contains(&i)
@@ -71,6 +71,9 @@ impl Driver {
                     selected.push(i);
                 }
             }
+        }
+        let mut content = prompt.into_content(Agent::Codex);
+        if !selected.is_empty() && let Some(blocks) = content.as_array_mut() {
             for i in selected {
                 let (name, path) = &self.skills[i];
                 blocks.push(json!({"type":"skill","name":name,"path":path}));

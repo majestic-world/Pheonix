@@ -26,11 +26,8 @@ function () {
     for (let p = n.previousElementSibling; p; p = p.previousElementSibling) ++ordinal;
     path.unshift(`${CSS.escape(n.localName)}:nth-child(${ordinal})`);
     if (path.length > 96) return null;
-    const selector = path.join(' > ');
-    const matches = document.querySelectorAll(selector);
-    if (matches.length === 1 && matches[0] === element) break;
   }
-  const role = clip(element.getAttribute('role') || ({button:'button',a:'link',textarea:'textbox',select:'combobox',h1:'heading',h2:'heading'}[tag]) || tag,64);
+  const role = clip(element.getAttribute('role') || tag,64);
   const shell = document.createElement('span');
   // Serialize inert strings, never clone a custom element or its subtree.
   const escape = s => { shell.textContent = s; return shell.innerHTML.replace(/"/g,'&quot;'); };

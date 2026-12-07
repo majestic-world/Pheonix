@@ -491,6 +491,7 @@ impl Phoenix {
         let compact = width < 780.;
         if self.context_folder.as_ref() != Some(&self.directory) {
             let previous = self.context_folder.replace(self.directory.clone());
+            self.browser_failure = None;
             if let Some(previous) = &previous && let Some(browser) = self.browser.take() {
                 browser.hide();
                 self.parked_browsers.insert(previous.clone(), browser);
@@ -615,9 +616,10 @@ impl Phoenix {
                     .child(tool_button("browser", "Navegador do projeto", "icons/globe.svg", self.browser.is_some())
                         .on_click(cx.listener(|v, _, w, cx| {
                             if v.browser.take().is_none() {
+                                v.browser_failure = None;
                                 match crate::browser::Browser::open(w, cx) {
                                     Ok(browser) => v.browser = Some(browser),
-                                    Err(error) => v.notice = format!("Não foi possível abrir o WebView2: {error}"),
+                                    Err(error) => v.browser_failure = Some(format!("Não foi possível abrir o WebView2: {error}")),
                                 }
                             }
                             cx.notify();
@@ -650,6 +652,7 @@ impl Phoenix {
                             inspect,
                         )
                         .on_click(cx.listener(move |v, _, _, cx| {
+                            if let Some(browser) = v.browser.take() { browser.hide(); }
                             v.show_inspector = Some(!inspect);
                             if compact && !inspect {
                                 v.show_nav = Some(false)
@@ -699,6 +702,12 @@ impl Phoenix {
             .bg(rgb(palette().panel))
             .overflow_hidden()
             .child(header)
+            .when_some(self.browser_failure.as_ref(), |d, message| d.child(div().id("webview-error")
+                .role(Role::Status).aria_label(message.clone()).p_2().child(message.clone())
+                .child(div().id("get-webview").role(Role::Button).tab_index(0).cursor_pointer()
+                    .aria_label("Obter WebView2 da Microsoft").child("Obter WebView2 da Microsoft")
+                    .on_click(|_, _, cx| cx.open_url("https://developer.microsoft.com/microsoft-edge/webview2/#download")))
+                .child(" Depois, abra o navegador do projeto novamente.")))
             .when(!self.notice.is_empty(), |d| {
                 d.child(
                     div()
@@ -740,8 +749,10 @@ impl Phoenix {
             );
         }
         layout = layout.child(center);
+        let update_notice = self.render_update_notice(cx);
         if let Some(browser) = &self.browser {
-            let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some();
+            let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some() || update_notice.is_some();
+            if obscured || self.settings || self.launcher_open || !browser.targets(self.active) { browser.cancel_selection(); }
             layout = layout.child(div().id("project-browser").role(Role::Group).aria_label("Navegador")
                 .w(px((width * 0.35).max(180.))).h_full().flex_none().flex().flex_col()
                 .child(browser.toolbar(cx)).child(div().flex_1().min_h_0().child(browser.surface(obscured))));
@@ -855,7 +866,7 @@ impl Phoenix {
         frame.child(
             layout
                 .relative()
-                .children(self.render_update_notice(cx))
+                .children(update_notice)
                 .children(self.resources_overlay(cx))
                 .children(self.creator_overlay(cx))
                 .children(crate::modal::overlay(cx)),

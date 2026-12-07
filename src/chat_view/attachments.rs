@@ -29,7 +29,7 @@ fn token(id: usize) -> InlineToken {
     InlineToken::new(id.to_string(), format!("[Imagem #{id}]"))
 }
 
-fn image_id(span: &InlineTokenSpan) -> Option<usize> {
+fn attachment_id(span: &InlineTokenSpan) -> Option<usize> {
     span.token().id().parse().ok()
 }
 
@@ -48,7 +48,7 @@ fn clipboard_images(item: &ClipboardItem) -> Option<impl Iterator<Item = &Image>
 
 impl Attachments {
     pub(super) fn sync(&mut self, spans: &[InlineTokenSpan]) -> bool {
-        let ids = spans.iter().filter_map(image_id);
+        let ids = spans.iter().filter_map(attachment_id);
         if ids.clone().eq(self.visible.iter().copied()) {
             return false;
         }
@@ -86,13 +86,13 @@ impl Attachments {
         let mut start = 0;
         let mut remaining = MAX_PROMPT_IMAGE_BYTES;
         for span in spans {
-            let Some(id) = image_id(span) else { continue };
+            let Some(id) = attachment_id(span) else { continue };
             let range = span.range();
             if start < range.start {
                 parts.push(PromptPart::Text(text[start..range.start].to_owned()));
             }
             match &self.slots[id-1] {
-                Slot::Element(capture) => parts.push(PromptPart::Text(capture.text.clone())),
+                Slot::Element(capture) => parts.push(PromptPart::PageContext(capture.text.clone())),
                 _ => {
                     let image = self.image(id)?.expect("image slot");
                     remaining = remaining.checked_sub(image.bytes.len()).ok_or(
@@ -173,9 +173,10 @@ impl ChatView {
                     .on_click(cx.listener(move |v,_,_,cx| { v.attachments.expanded = (!expanded).then_some(id); cx.notify(); })))
                 .when(!self.draft_locked(), |row| row.child(div().id(("remove-element",id)).role(Role::Button)
                     .aria_label(format!("Remover elemento #{id}")).tab_index(0).cursor_pointer().child("×")
-                    .on_click(cx.listener(move |v,_,w,cx| { v.delete_image_token(id,w,cx); v.focus(w,cx); })))))
+                    .on_click(cx.listener(move |v,_,w,cx| { v.delete_attachment_token(id,w,cx); v.focus(w,cx); })))))
                 .when(expanded, |d| d.child(div().id(("element-text",id)).role(Role::Group)
-                    .aria_label("Contexto do elemento").aria_description(el.text.clone()).child(el.text.clone())))
+                    .aria_label("Contexto do elemento").child(div().id(("element-content",id)).role(Role::Paragraph)
+                        .aria_label(el.text.clone()).child(el.text.clone()))))
         })))
     }
 
@@ -229,7 +230,7 @@ impl ChatView {
                         Ok(image) => *slot = Slot::Ready(image),
                         Err(err) => {
                             *slot = Slot::Failed;
-                            if v.delete_image_token(id, w, cx) {
+                            if v.delete_attachment_token(id, w, cx) {
                                 v.timeline.text(
                                     Kind::Error,
                                     String::new(),
@@ -259,21 +260,21 @@ impl ChatView {
             removable.then(|| Rc::new(move |id, w: &mut Window, cx: &mut App| {
                 let _ = view.update(cx, |v, cx| {
                     if v.draft_locked() { return; }
-                    v.delete_image_token(id, w, cx);
+                    v.delete_attachment_token(id, w, cx);
                     v.focus(w, cx);
                 });
             }) as _),
         ))
     }
 
-    fn delete_image_token(
+    fn delete_attachment_token(
         &mut self,
         target: usize,
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> bool {
         self.composer.update(cx, |s, cx| {
-            let Some(span) = s.tokens().iter().find(|span| image_id(span) == Some(target)) else {
+            let Some(span) = s.tokens().iter().find(|span| attachment_id(span) == Some(target)) else {
                 return false;
             };
             let range = span.range();
@@ -317,11 +318,11 @@ mod tests {
             .with_token(5..6,InlineToken::new("1","A")).unwrap();
         draft.sync(content.tokens());
         let Prompt(parts)=draft.prompt("aCbIcA",content.tokens()).unwrap();
-        assert!(matches!(parts.as_slice(),[PromptPart::Text(a),PromptPart::Text(c),PromptPart::Text(b),PromptPart::Image{..},PromptPart::Text(d),PromptPart::Text(e)] if a=="a" && c=="snapshot last" && b=="b" && d=="c" && e=="snapshot first"));
+        assert!(matches!(parts.as_slice(),[PromptPart::Text(a),PromptPart::PageContext(c),PromptPart::Text(b),PromptPart::Image{..},PromptPart::Text(d),PromptPart::PageContext(e)] if a=="a" && c=="snapshot last" && b=="b" && d=="c" && e=="snapshot first"));
         let only=InputContent::new("C").with_token(0..1,InlineToken::new("3","C")).unwrap();
         draft.sync(only.tokens());
         assert_eq!(draft.problem(Some(false)),None);
-        assert!(matches!(draft.prompt("C",only.tokens()).unwrap().0.as_slice(),[PromptPart::Text(s)] if s=="snapshot last"));
+        assert!(matches!(draft.prompt("C",only.tokens()).unwrap().0.as_slice(),[PromptPart::PageContext(s)] if s=="snapshot last"));
     }
 
     #[test]

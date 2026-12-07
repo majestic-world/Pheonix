@@ -65,6 +65,7 @@ enum InspectorMode {
 struct Phoenix {
     browser: Option<std::rc::Rc<browser::Browser>>,
     parked_browsers: HashMap<PathBuf, std::rc::Rc<browser::Browser>>,
+    browser_failure: Option<String>,
     focus: FocusHandle,
     focused_terminal: Option<u64>,
     directory: PathBuf,
@@ -322,6 +323,11 @@ impl Render for Phoenix {
         self.sync_project_pickers(window, cx);
         self.render_workspace(window, cx)
             .track_focus(&self.workspace_focus)
+            .capture_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
+                if e.keystroke.key == "escape" && v.browser.as_ref().is_some_and(|b| b.cancel_selection()) {
+                    cx.stop_propagation(); cx.notify();
+                }
+            }))
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
                 let k = &e.keystroke;
                 if v.workspace_focus.is_focused(w)
@@ -424,6 +430,7 @@ fn main() {
                     let mut phoenix = Phoenix {
                         browser: None,
                         parked_browsers: HashMap::new(),
+                        browser_failure: None,
                         focus,
                         focused_terminal: None,
                         terminal_focus_on_return: false,
