@@ -158,6 +158,7 @@ pub struct Review {
     pub(crate) repo: Option<Arc<Snapshot>>,
     owner: WeakEntity<Phoenix>,
     message: Entity<InputState>,
+    more_focus: FocusHandle,
     selected: Option<Change>,
     pub(crate) info: String,
     visible: bool,
@@ -247,6 +248,7 @@ impl Review {
             owner,
             repo: None,
             message,
+            more_focus: cx.focus_handle(),
             selected: None,
             info: String::new(),
             visible: false,
@@ -1666,13 +1668,15 @@ impl Review {
         let discardable = repo.can_discard_all;
         let stashed = repo.stashed;
         Button::new("git-more")
+            .track_focus(&self.more_focus)
             .ghost()
             .xsmall()
             .icon(Icon::empty().path("icons/ellipsis.svg"))
             .accessibility_label("Mais ações do Git")
             .tooltip("Mais ações")
             .cursor_pointer()
-            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
+                let can_merge = this.upgrade().is_some_and(|review| review.read(cx).can_open_merge(cx));
                 let item = |label: &'static str,
                             glyph: &'static str,
                             entry: Entry,
@@ -1687,7 +1691,7 @@ impl Review {
                     .item(item("Nova branch…", "icons/git-branch-plus.svg", Entry::Normal, |v, w, cx| {
                         v.start_new_branch(w, cx)
                     }))
-                    .item(item("Merge local…", "icons/git-merge.svg", Entry::Normal, Review::open_merge))
+                    .item(item("Merge local…", "icons/git-merge.svg", enabled(can_merge), Review::open_merge))
                     .separator()
                     .item(item("Guardar alterações", "icons/archive.svg", enabled(changed), |v, _, cx| {
                         v.stash(cx)

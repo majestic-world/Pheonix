@@ -4,7 +4,7 @@
 use crate::{
     Phoenix,
     modal::confirm,
-    repository::{run, text},
+    repository::{checkout_guard, run, text},
     tabs::{Content, RemovalPlan, RemovalTarget},
     theme::*,
     workspace::{action, folder_name, primary_action},
@@ -209,11 +209,13 @@ fn create(root: &Path, name: &str, base: &str, dest: &Path) -> Result<()> {
             .with_context(|| format!("Não foi possível criar {}", parent.display()))?;
     }
     let path = dest.to_str().context("Local inválido.")?;
+    let _guard = checkout_guard(root)?;
     run(root, &["worktree", "add", "-b", &branch, "--", path, &commit])?;
     Ok(())
 }
 
 fn remove(root: &Path, target: &Tree) -> Result<()> {
+    let _guard = checkout_guard(root)?;
     crate::files::with_recovery_guard(|| remove_checked(root, target))
 }
 

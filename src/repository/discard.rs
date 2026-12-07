@@ -14,6 +14,20 @@ use windows::Win32::{
     },
 };
 
+/// The volume and file index of this worktree's Git administration directory.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CheckoutId(u32, u64);
+
+impl CheckoutId {
+    pub(super) fn read(admin: &Path) -> io::Result<Self> {
+        let file = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0).open(admin)?;
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info)?; }
+        Ok(Self(info.dwVolumeSerialNumber, u64::from(info.nFileIndexHigh) << 32 | u64::from(info.nFileIndexLow)))
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum DiskVersion {
     Missing,

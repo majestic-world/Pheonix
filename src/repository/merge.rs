@@ -8,19 +8,8 @@ use std::{
     process::{Child, Command, Stdio},
 };
 
-// This operation uses two different worktrees. An inherited GIT_INDEX_FILE or
-// GIT_DIR must not redirect either half to the launching terminal's checkout.
 fn local_git(dir: &Path) -> Command {
     let mut cmd = git_globbing(dir);
-    for key in [
-        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
-        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-        "GIT_NAMESPACE", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_CONFIG",
-        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_PREFIX",
-        "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
-    ] {
-        cmd.env_remove(key);
-    }
     cmd.args(["-c", "core.hooksPath=/dev/null", "-c", "core.fsmonitor=false"])
         .env("GIT_LFS_SKIP_SMUDGE", "1")
         .env("GIT_NO_LAZY_FETCH", "1")
@@ -166,76 +155,20 @@ impl Drop for Transaction {
     }
 }
 
-fn merged_commit(dir: &Path, from: &str, into: &str, source: &str, target: &str) -> Result<String> {
-    let out = command_output(local_git(dir).args([
-        "merge-tree", "--write-tree", "--name-only", "--no-messages", "-z", into, from,
-    ]))?;
-    let mut fields = out.stdout.split(|&c| c == 0);
-    let tree = fields.next().context("O Git não retornou a árvore de merge.")?;
-    if out.status.code() == Some(1) {
-        let paths: Vec<_> = fields.take_while(|f| !f.is_empty()).take(5).map(String::from_utf8_lossy).collect();
-        let detail = if paths.is_empty() { String::new() } else { format!(": {}", paths.join(", ")) };
-        bail!("Conflito ao integrar {source} em {target}{detail}. Nenhuma branch foi alterada.");
-    }
-    ensure!(out.status.success(), "Não foi possível verificar conflitos: {}", String::from_utf8_lossy(&out.stderr).trim());
-    value(dir, &["commit-tree", std::str::from_utf8(tree)?, "-p", into, "-p", from, "-m",
-        &format!("Merge de {source} em {target}")])
-        .map_err(|e| anyhow::anyhow!("Não foi possível criar o commit de merge: {e}"))
-}
+mod policy;
 
-fn advance_files(dir: &Path, old: &str, new: &str) -> Result<()> {
-    // Two-tree read-tree won't switch a submodule's checkout and may silently
-    // overwrite ignored obstructions. Inspect just the paths at risk.
-    let changes = value(dir, &["diff-tree", "-r", "--no-renames", "--no-commit-id", "--raw", "-z", old, new])?;
-    let mut fields = changes.split_terminator('\0');
-    while let Some(header) = fields.next() {
-        let path = fields.next().context("Caminho ausente na comparação Git.")?;
-        let mut modes = header.trim_start_matches(':').split(' ');
-        let (old_mode, new_mode) = (modes.next(), modes.next());
-        if old_mode == Some("160000") || new_mode == Some("160000") {
-            let location = dir.join(path);
-            match fs::symlink_metadata(&location) {
-                Ok(m) if m.is_dir() && !m.file_type().is_symlink() && fs::read_dir(location)?.next().is_none() => (),
-                Ok(_) => bail!("O submódulo {path} está presente no destino. O merge exigiria modificar seu checkout."),
-                Err(e) if e.kind() == ErrorKind::NotFound => (),
-                Err(e) => return Err(e.into()),
-            }
-        }
-        if !matches!(modes.next_back(), Some("A" | "T")) {
-            continue;
-        }
-        let mut absolute = dir.to_owned();
-        let mut parts = path.split('/').peekable();
-        while let Some(part) = parts.next() {
-            absolute.push(part);
-            match fs::symlink_metadata(&absolute) {
-                Err(e) if e.kind() == ErrorKind::NotFound => break,
-                Err(e) => return Err(e.into()),
-                Ok(m) if parts.peek().is_some() && m.is_dir() && !m.file_type().is_symlink() => (),
-                Ok(_) => {
-                    // Without --exclude-standard, ls-files includes ignored
-                    // files, even inside a directory that will become a file.
-                    let relative = absolute.strip_prefix(dir)?.to_str().context("Caminho de destino inválido.")?;
-                    let spec = format!(":(literal,icase){}", relative.replace('\\', "/"));
-                    let entries = output(local_git(dir), &[
-                        "ls-files", "--cached", "--others", "--directory", "-t", "-z", "--", &spec,
-                    ])?;
-                    // Fail closed if the filesystem saw an obstruction Git
-                    // cannot identify (e.g. a different Unicode spelling).
-                    ensure!(!entries.is_empty() && !entries.split(|&c| c == 0).any(|e| e.starts_with(b"? ")),
-                        "Colisão com arquivo local não rastreado: {relative}.");
-                    break;
-                }
-            }
-        }
-    }
-    output(local_git(dir), &["read-tree", "--no-recurse-submodules", "-u", "-m", old, new]).map(drop)
-}
+mod materialize;
 
 /// Integrate only committed history into another local branch. No checkout,
 /// temporary worktree, network transport or merge state is involved.
-pub fn merge_into(dir: &Path, source: &str, target: &str) -> Result<String> {
-    merge(dir, source, target).map_err(|e| anyhow::anyhow!("Não foi possível fazer o merge local: {e:#}"))
+pub fn merge_into(folder: &Path, shown_root: &Path, shown_id: super::CheckoutId, source: &str, target: &str) -> Result<String> {
+    let _guard = super::checkout_guard(folder)?;
+    let paths = value(folder, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+    let (root, admin) = paths.split_once('\n').context("Git não identificou a worktree.")?;
+    let root = Path::new(root.trim_end_matches('\r'));
+    ensure!(same_file::is_same_file(root, shown_root)? && super::CheckoutId::read(Path::new(admin))? == shown_id,
+        "O repositório da pasta selecionada mudou. Atualize o painel antes de fazer merge.");
+    merge(root, source, target).map_err(|e| anyhow::anyhow!("Não foi possível fazer o merge local: {e:#}"))
 }
 
 fn merge(dir: &Path, source: &str, target: &str) -> Result<String> {
@@ -256,11 +189,7 @@ fn merge(dir: &Path, source: &str, target: &str) -> Result<String> {
     if let Some(path) = worktree.as_deref() {
         check_worktree(path, &common, &target_ref)?;
     }
-    let commit;
-    let new = if base == into { &from } else {
-        commit = merged_commit(dir, &from, &into, source, target)?;
-        &commit
-    };
+    let new = &*policy::merge_tip(dir, worktree.as_deref(), &from, &into, source, target, base == into)?;
     let (tx_dir, dest) = worktree.as_deref().map_or((dir, target_ref.as_str()), |w| (w, "HEAD"));
     let tx = Transaction::prepare(tx_dir, &source_ref, &from, dest, &into, new)?;
     check_head(dir, &source_ref)?;
@@ -269,32 +198,60 @@ fn merge(dir: &Path, source: &str, target: &str) -> Result<String> {
         "As branches mudaram. Atualize o painel Git.");
     check_reserved(&common, &target_ref)?;
     ensure!(checkout(dir, &target_ref)? == worktree, "A worktree de destino mudou. Atualize o painel Git.");
-    if let Some(path) = worktree.as_deref() {
+    let cleanup_warning = if let Some(path) = worktree.as_deref() {
         check_worktree(path, &common, &target_ref)?;
-        advance_files(path, &into, new).map_err(|e| anyhow::anyhow!(
-            "Não foi possível atualizar os arquivos de {target}. Verifique alterações ou arquivos locais em colisão: {e}"))?;
-    }
+        materialize::advance_files(path, &into, new).with_context(|| format!(
+            "Não foi possível atualizar a worktree de {target} em {} ({into} → {new})", path.display()))?
+    } else { None };
+    let warning = cleanup_warning.map(|message| format!(" {message}")).unwrap_or_default();
     if let Err(error) = tx.commit() {
         if let Some(path) = worktree.as_deref() {
             // The transaction is no longer holding locks. Another writer may
             // already own these files; never issue an unconditional rollback.
-            bail!("{error}. Os arquivos e o índice em {} foram atualizados para {new}, mas a referência não foi confirmada. Se a branch em checkout ainda for {target}, HEAD for {into} e `git diff` e `git diff --cached {new}` estiverem vazios, finalize ali com `git update-ref HEAD {new} {into}`. Caso contrário, preserve as alterações locais e confira `git status`.",
+            bail!("{error}. Os arquivos e o índice em {} foram atualizados para {new}, mas a referência não foi confirmada. Se a branch em checkout ainda for {target}, HEAD for {into} e `git diff` e `git diff --cached {new}` estiverem vazios, finalize ali com `git update-ref HEAD {new} {into}`. Caso contrário, preserve as alterações locais e confira `git status`.{warning}",
                 path.display());
         }
         return Err(error);
     }
-    Ok(format!("Merge local concluído: {source} → {target}."))
+    // External Git processes do not take Phoenix's coordination lock. Never
+    // reset a checkout which appeared or moved around the publication.
+    match checkout(dir, &target_ref) {
+        Ok(None) if worktree.is_none() => (),
+        Ok(Some(path)) if check_worktree(&path, &common, &target_ref).is_ok() => (),
+        _ => return Ok(format!("O merge em {target} foi publicado, mas a worktree de destino mudou durante a operação. Confira `git status` nela antes de continuar; nenhum reset foi feito.{warning}")),
+    }
+    Ok(format!("Merge local concluído: {source} → {target}.{warning}"))
 }
 
 #[cfg(test)]
 mod tests {
-    use super::merge_into;
-    use crate::repository::{init, run, text};
+    use crate::repository::{Snapshot, checkout_guard, init, run, switch_branch, text};
     use anyhow::Result;
-    use std::{fs, path::Path};
+    use std::{fs, path::Path, sync::mpsc, thread, time::Duration};
     use tempfile::{TempDir, tempdir};
 
-    fn repo() -> Result<TempDir> {
+    pub(super) fn merge_into(dir: &Path, shown_root: &Path, source: &str, target: &str) -> Result<String> {
+        let admin = text(shown_root, &["rev-parse", "--absolute-git-dir"])?;
+        super::merge_into(dir, shown_root, super::super::CheckoutId::read(Path::new(&admin))?, source, target)
+    }
+
+    #[test]
+    fn replacing_git_directory_invalidates_open_merge_even_at_same_path() -> Result<()> {
+        let repo_a = repo()?;
+        let repo_b = repo()?;
+        let root = repo_a.path();
+        let shown = Snapshot::load(root, None, false)?;
+        commit_file(repo_b.path(), "another-file", "separate project")?;
+        fs::rename(root.join(".git"), root.join("previous-admin"))?;
+        fs::rename(repo_b.path().join(".git"), root.join(".git"))?;
+        let before = run(root, &["show-ref"])?;
+        let err = super::merge_into(root, &shown.root, shown.checkout_id, "dev", "main").unwrap_err();
+        assert!(err.to_string().contains("repositório"));
+        assert_eq!(run(root, &["show-ref"])?, before);
+        Ok(())
+    }
+
+    pub(super) fn repo() -> Result<TempDir> {
         let repo = tempdir()?;
         let dir = repo.path();
         init(dir)?;
@@ -305,14 +262,14 @@ mod tests {
         Ok(repo)
     }
 
-    fn commit_file(dir: &Path, path: &str, contents: &str) -> Result<String> {
+    pub(super) fn commit_file(dir: &Path, path: &str, contents: &str) -> Result<String> {
         fs::write(dir.join(path), contents)?;
         run(dir, &["add", "--", path])?;
         run(dir, &["commit", "-m", path])?;
         text(dir, &["rev-parse", "HEAD"])
     }
 
-    fn open_branch(dir: &Path, branch: &str) -> Result<TempDir> {
+    pub(super) fn open_branch(dir: &Path, branch: &str) -> Result<TempDir> {
         let checkout = tempdir()?;
         run(dir, &["worktree", "add", checkout.path().to_str().unwrap(), branch])?;
         Ok(checkout)
@@ -321,6 +278,31 @@ mod tests {
     fn index(dir: &Path) -> Result<Vec<u8>> {
         let path = text(dir, &["rev-parse", "--path-format=absolute", "--git-path", "index"])?;
         Ok(fs::read(path)?)
+    }
+
+    #[test]
+    fn switch_in_linked_worktree_waits_for_repository_checkout_guard() -> Result<()> {
+        let repo = repo()?;
+        let root = repo.path();
+        run(root, &["branch", "other", "main"])?;
+        let linked = open_branch(root, "main")?;
+        let path = linked.path();
+        let guard = checkout_guard(root)?;
+        thread::scope(|scope| -> Result<()> {
+            let (started, ready) = mpsc::channel();
+            let (finished, done) = mpsc::channel();
+            scope.spawn(move || {
+                started.send(()).unwrap();
+                finished.send(switch_branch(path, "other", false)).unwrap();
+            });
+            ready.recv()?;
+            let waiting = matches!(done.recv_timeout(Duration::from_millis(250)), Err(mpsc::RecvTimeoutError::Timeout));
+            drop(guard);
+            assert!(waiting, "switch must wait for the other worktree's merge");
+            done.recv_timeout(Duration::from_secs(5))??;
+            assert_eq!(text(path, &["branch", "--show-current"])?, "other");
+            Ok(())
+        })
     }
 
     #[test]
@@ -333,7 +315,11 @@ mod tests {
         run(dir, &["add", "file"])?;
         fs::write(dir.join("file"), "unstaged")?;
         let index = fs::read(dir.join(".git/index"))?;
-        merge_into(dir, "dev", "main")?;
+        let subfolder = dir.join("project");
+        fs::create_dir(&subfolder)?;
+        assert!(merge_into(&subfolder, target.path(), "dev", "main").is_err());
+        assert_ne!(text(target.path(), &["rev-parse", "HEAD"])?, tip);
+        merge_into(&subfolder, dir, "dev", "main")?;
         assert_eq!(text(target.path(), &["rev-parse", "HEAD"])?, tip);
         assert_eq!(text(target.path(), &["symbolic-ref", "HEAD"])?, "refs/heads/main");
         assert_eq!(fs::read(target.path().join("file"))?, b"committed");
@@ -353,7 +339,7 @@ mod tests {
         let linked = open_branch(main, "dev")?;
         let dev = linked.path();
         let source_tip = commit_file(dev, "source-only", "integrated")?;
-        merge_into(dev, "dev", "main")?;
+        merge_into(dev, dev, "dev", "main")?;
         assert_eq!(text(main, &["show", "-s", "--format=%P", "HEAD"])?, format!("{target_tip} {source_tip}"));
         assert_eq!(text(main, &["rev-parse", "dev"])?, source_tip);
         assert_eq!(fs::read(main.join("target-only"))?, b"preserved");
@@ -361,7 +347,7 @@ mod tests {
         assert!(run(main, &["status", "--porcelain"])?.is_empty());
         assert!(!dev.join("target-only").exists());
         let refs = run(main, &["show-ref"])?;
-        assert!(merge_into(dev, "dev", "main")?.contains("já contém"));
+        assert!(merge_into(dev, dev, "dev", "main")?.contains("já contém"));
         assert_eq!(run(main, &["show-ref"])?, refs);
         Ok(())
     }
@@ -378,7 +364,7 @@ mod tests {
         let refs = run(dev, &["show-ref", "--head"])?;
         let trees = run(dev, &["worktree", "list", "--porcelain", "-z"])?;
         let before = (index(main)?, index(dev)?);
-        let error = merge_into(dev, "dev", "main").unwrap_err().to_string();
+        let error = merge_into(dev, dev, "dev", "main").unwrap_err().to_string();
         assert!(error.contains("Conflito") && error.contains("base"), "{error}");
         assert_eq!(run(dev, &["show-ref", "--head"])?, refs);
         assert_eq!(run(dev, &["worktree", "list", "--porcelain", "-z"])?, trees);
@@ -402,14 +388,14 @@ mod tests {
         let refs = run(main, &["show-ref"])?;
         let before = index(main)?;
         fs::write(main.join("cache"), "untracked file")?;
-        assert!(merge_into(dev, "dev", "main").unwrap_err().to_string().contains("colisão"));
+        assert!(merge_into(dev, dev, "dev", "main").unwrap_err().to_string().contains("colisão"));
         assert_eq!(fs::read(main.join("cache"))?, b"untracked file");
         fs::remove_file(main.join("cache"))?;
         fs::write(dev.join(".git/info/exclude"), "cache/\n")?;
         fs::create_dir(main.join("cache"))?;
         fs::write(main.join("cache/user-data"), "ignored file")?;
         assert!(run(main, &["status", "--porcelain"])?.is_empty());
-        assert!(merge_into(dev, "dev", "main").unwrap_err().to_string().contains("colisão"));
+        assert!(merge_into(dev, dev, "dev", "main").unwrap_err().to_string().contains("colisão"));
         assert_eq!(fs::read(main.join("cache/user-data"))?, b"ignored file");
         assert_eq!(index(main)?, before);
         assert_eq!(run(main, &["show-ref"])?, refs);
@@ -428,7 +414,7 @@ mod tests {
         for staged in [false, true] {
             if staged { run(main, &["add", "base"])?; }
             let before = index(main)?;
-            assert!(merge_into(dev, "dev", "main").unwrap_err().to_string().contains("alterações locais"));
+            assert!(merge_into(dev, dev, "dev", "main").unwrap_err().to_string().contains("alterações locais"));
             assert_eq!(index(main)?, before);
             assert_eq!(fs::read(main.join("base"))?, b"draft");
             assert!(!main.join("incoming").exists());
@@ -440,7 +426,7 @@ mod tests {
         run(other.path(), &["commit", "--allow-empty", "-m", "empty"])?;
         run(main, &["merge", "--no-commit", "--no-ff", "empty"])?;
         assert!(run(main, &["status", "--porcelain"])?.is_empty());
-        assert!(merge_into(dev, "dev", "main").unwrap_err().to_string().contains("andamento"));
+        assert!(merge_into(dev, dev, "dev", "main").unwrap_err().to_string().contains("andamento"));
         assert_eq!(text(main, &["rev-parse", "HEAD"])?, initial);
         assert!(!main.join("incoming").exists());
         Ok(())
@@ -453,16 +439,21 @@ mod tests {
         let tip = commit_file(dev, "incoming", "new")?;
         run(dev, &["update-ref", "refs/remotes/origin/remote-only", "main"])?;
         run(dev, &["symbolic-ref", "refs/heads/alias", "refs/heads/main"])?;
+        let snapshot = Snapshot::load(dev, None, false)?;
+        assert!(snapshot.branches.iter().any(|name| name == "alias"));
+        let branches = snapshot.merge_targets;
+        assert!(branches.iter().any(|name| name == "main"));
+        assert!(!branches.iter().any(|name| name == "alias"));
         let refs = run(dev, &["show-ref"])?;
         for (source, target) in [("dev", "dev"), ("dev", "origin/remote-only"), ("dev", "alias"),
                                  ("dev", "main~0"), ("main", "dev"), ("dev", "*")] {
-            assert!(merge_into(dev, source, target).is_err());
+            assert!(merge_into(dev, dev, source, target).is_err());
         }
         run(dev, &["switch", "--detach", "dev"])?;
-        assert!(merge_into(dev, "dev", "main").is_err());
+        assert!(merge_into(dev, dev, "dev", "main").is_err());
         assert_eq!(run(dev, &["show-ref"])?, refs);
         run(dev, &["switch", "dev"])?;
-        merge_into(dev, "dev", "main")?;
+        merge_into(dev, dev, "dev", "main")?;
         assert_eq!(text(dev, &["rev-parse", "main"])?, tip);
         assert_ne!(text(dev, &["rev-parse", "origin/remote-only"])?, tip);
         Ok(())
@@ -478,7 +469,7 @@ mod tests {
         let refs = run(dev, &["show-ref"])?;
         let before = index(main)?;
         fs::write(dev.join(".git/refs/heads/main.lock"), "another writer")?;
-        assert!(merge_into(dev, "dev", "main").is_err());
+        assert!(merge_into(dev, dev, "dev", "main").is_err());
         assert_eq!(run(dev, &["show-ref"])?, refs);
         assert_eq!(index(main)?, before);
         assert!(!main.join("incoming").exists());
@@ -497,7 +488,7 @@ mod tests {
         assert!(run(main, &["rebase", "--force-rebase", "--exec", "exit 1", "HEAD~1"]).is_err());
         assert!(run(main, &["symbolic-ref", "-q", "HEAD"]).is_err());
         let before = index(main)?;
-        let error = merge_into(dir, "dev", "main").unwrap_err().to_string();
+        let error = merge_into(dir, dir, "dev", "main").unwrap_err().to_string();
         assert!(error.contains("rebase"), "{error}");
         assert_eq!(text(dir, &["rev-parse", "main"])?, original);
         assert_eq!(index(main)?, before);
@@ -525,7 +516,7 @@ mod tests {
         run(dev, &["commit", "-m", "remove component"])?;
         let refs = run(dev, &["show-ref"])?;
         let before = index(main)?;
-        assert!(merge_into(dev, "dev", "main").unwrap_err().to_string().contains("submódulo"));
+        assert!(merge_into(dev, dev, "dev", "main").unwrap_err().to_string().contains("submódulo"));
         assert_eq!(text(&main.join("component"), &["rev-parse", "HEAD"])?, sub_tip);
         assert_eq!(fs::read(main.join("component/valuable"))?, b"content");
         assert_eq!(index(main)?, before);
@@ -552,7 +543,7 @@ mod tests {
             fs::write(dir.join(".git/info/attributes"), "base merge=concurrent\n")?;
             run(dir, &["config", "merge.concurrent.driver", action])?;
             let before = index(dir)?;
-            assert!(merge_into(dir, "dev", "main").is_err());
+            assert!(merge_into(dir, dir, "dev", "main").is_err());
             assert_eq!(&text(dir, &["rev-parse", "main"])?, if moved == "main" { &initial } else { &main });
             assert_eq!(&text(dir, &["rev-parse", "dev"])?, if moved == "dev" { &initial } else { &dev });
             assert_eq!(index(dir)?, before);

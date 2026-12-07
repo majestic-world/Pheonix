@@ -4,6 +4,7 @@ use gpui_kit::component::diff::DiffFile;
 use std::{
     collections::{HashMap, HashSet},
     hash::{DefaultHasher, Hash, Hasher},
+    fs::File,
     io::Read,
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
@@ -15,6 +16,7 @@ use std::env;
 
 mod discard;
 mod merge;
+pub use discard::CheckoutId;
 use discard::DiskVersion;
 pub use merge::merge_into;
 
@@ -29,6 +31,17 @@ fn git_globbing(dir: &Path) -> Command {
     let mut command = Command::new("git");
     #[cfg(test)]
     isolate_test_git(&mut command, dir);
+    // The selected project, not the process that launched Phoenix, owns this
+    // checkout. Discovery and writes must resolve the same repository/index.
+    for key in [
+        "GIT_DIR", "GIT_COMMON_DIR", "GIT_WORK_TREE", "GIT_IMPLICIT_WORK_TREE",
+        "GIT_INDEX_FILE", "GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+        "GIT_NAMESPACE", "GIT_SHALLOW_FILE", "GIT_GRAFT_FILE", "GIT_CONFIG",
+        "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_PREFIX",
+        "GIT_LITERAL_PATHSPECS", "GIT_GLOB_PATHSPECS", "GIT_NOGLOB_PATHSPECS", "GIT_ICASE_PATHSPECS",
+    ] {
+        command.env_remove(key);
+    }
     command
         .args(["-c", "color.ui=false"])
         .current_dir(dir)
@@ -73,6 +86,18 @@ pub fn text(dir: &Path, args: &[&str]) -> Result<String> {
     Ok(String::from_utf8(run(dir, args)?)?
         .trim_end_matches(['\r', '\n'])
         .into())
+}
+
+/// Serialize Phoenix checkout/topology changes across all linked worktrees and
+/// processes. The OS releases the lock on exit. Never unlink this rendezvous file:
+/// a waiter could still be holding a handle to it.
+pub(crate) fn checkout_guard(dir: &Path) -> Result<File> {
+    let common = text(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?;
+    let file = File::options().read(true).write(true).create(true).truncate(false)
+        .open(Path::new(&common).join("phoenix-checkout.lock"))
+        .context("Não foi possível abrir a trava de checkout do repositório.")?;
+    file.lock().context("Não foi possível reservar o checkout do repositório.")?;
+    Ok(file)
 }
 /// Create a repository in `dir` whose first branch is `main`, whatever Git's default.
 pub fn init(dir: &Path) -> Result<()> {
@@ -215,6 +240,8 @@ pub struct Snapshot {
     pub unpushed: usize,
     /// Local branches, by name.
     pub branches: Vec<String>,
+    pub merge_targets: Vec<String>,
+    pub checkout_id: CheckoutId,
     /// Remote-tracking branches without a local branch of the same name, e.g. `origin/x`.
     pub remote_branches: Vec<String>,
     /// A stash exists to reapply.
@@ -580,10 +607,11 @@ impl Snapshot {
     /// have not moved. `history` asks for the Commits list; without it only the unpushed
     /// count is read.
     pub fn load(folder: &Path, previous: Option<&Snapshot>, history: bool) -> Result<Self> {
-        let root = match previous {
-            Some(p) => p.root.clone(),
-            None => PathBuf::from(text(folder, &["rev-parse", "--show-toplevel"])?),
-        };
+        let discovery = text(folder, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+        let (root, admin) = discovery.split_once('\n').context("Git não identificou a worktree.")?;
+        let root = PathBuf::from(root.trim_end_matches('\r'));
+        let checkout_id = CheckoutId::read(Path::new(admin))?;
+        let previous = previous.filter(|p| p.checkout_id == checkout_id);
         // Each Git process costs tens of milliseconds to start on Windows, so reads run
         // side by side: status, the refs and the remotes first, then what needs them.
         let (raw, refs, remotes) = std::thread::scope(|s| {
@@ -696,6 +724,8 @@ impl Snapshot {
             .filter_map(|r| r.name.strip_prefix("refs/heads/"))
             .map(str::to_owned)
             .collect();
+        let merge_targets = refs.iter().filter(|r| r.symref.is_empty())
+            .filter_map(|r| r.name.strip_prefix("refs/heads/").map(str::to_owned)).collect();
         let remote_branches = refs
             .iter()
             .filter(|r| r.symref.is_empty())
@@ -721,6 +751,8 @@ impl Snapshot {
             history_loaded,
             unpushed,
             branches,
+            merge_targets,
+            checkout_id,
             remote_branches,
             stashed: refs.iter().any(|r| r.name == "refs/stash"),
             index: IndexProof::Read(Arc::new(index)),
@@ -832,6 +864,8 @@ impl Snapshot {
             history_loaded: self.history_loaded,
             unpushed: self.unpushed,
             branches: self.branches.clone(),
+            merge_targets: self.merge_targets.clone(),
+            checkout_id: self.checkout_id,
             remote_branches: self.remote_branches.clone(),
             stashed: self.stashed,
             index: IndexProof::Preparing(receipt),
@@ -1157,22 +1191,34 @@ pub fn discard_all(dir: &Path, changes: &[Change]) -> Result<()> {
     crate::files::recycle_all(dir, &new)?;
     Ok(())
 }
+
+/// Transport credentials can be supplied through Git's environment config.
+/// Keep that config for remote commands, but never inherit a foreign GIT_DIR.
+fn transport(dir: &Path, args: &[&str]) -> Result<Vec<u8>> {
+    #[allow(unused_mut)]
+    let mut cmd = git(dir);
+    #[cfg(not(test))]
+    for name in ["GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS"] {
+        if let Some(value) = std::env::var_os(name) { cmd.env(name, value); }
+    }
+    output(cmd, args)
+}
 /// Send the branch to its upstream, or publish it to `remote` and track it there.
 pub fn push(dir: &Path, branch: &str, publish_to: Option<&str>) -> Result<()> {
     match publish_to {
-        Some(remote) => run(dir, &["push", "--set-upstream", remote, branch])?,
-        None => run(dir, &["push"])?,
+        Some(remote) => transport(dir, &["push", "--set-upstream", remote, branch])?,
+        None => transport(dir, &["push"])?,
     };
     Ok(())
 }
 /// Bring the upstream's commits in without creating a merge commit.
 pub fn pull(dir: &Path) -> Result<()> {
-    run(dir, &["pull", "--ff-only"])?;
+    transport(dir, &["pull", "--ff-only"])?;
     Ok(())
 }
 /// Update the remote-tracking branches, so ahead and behind counts are current.
 pub fn fetch(dir: &Path) -> Result<()> {
-    run(dir, &["fetch", "--prune"])?;
+    transport(dir, &["fetch", "--prune"])?;
     Ok(())
 }
 /// Commit the prepared changes, or every change when nothing is prepared, provided the
@@ -1219,6 +1265,7 @@ pub fn commit(dir: &Path, guard: CommitGuard, message: &str, amend: bool) -> Res
 }
 /// Check out a local branch, or create a local branch tracking a remote one (`origin/x`).
 pub fn switch_branch(dir: &Path, name: &str, remote: bool) -> Result<()> {
+    let _guard = checkout_guard(dir)?;
     if remote {
         run(dir, &["switch", "--track", name])?;
     } else {
@@ -1228,6 +1275,7 @@ pub fn switch_branch(dir: &Path, name: &str, remote: bool) -> Result<()> {
 }
 /// Create a branch at HEAD and check it out; the working tree comes along.
 pub fn create_branch(dir: &Path, name: &str) -> Result<()> {
+    let _guard = checkout_guard(dir)?;
     run(dir, &["switch", "-c", name])?;
     Ok(())
 }

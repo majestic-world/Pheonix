@@ -7,7 +7,7 @@ use windows::{
 };
 
 #[derive(Clone, Copy)]
-pub(super) enum Mode { Directory, Read, LockedRead, Replace, Rename, Create, Stage, PrivateStage, NewDirectory, StageDirectory, Anchor, TemporaryDirectory }
+pub(crate) enum Mode { Directory, Read, LockedRead, Replace, Rename, Create, Stage, PrivateStage, NewDirectory, StageDirectory, Anchor, TemporaryDirectory }
 
 fn component(name: &OsStr) -> io::Result<Vec<u16>> {
     if Path::new(name).file_name() != Some(name) || name.to_string_lossy().contains([':', '\0']) {
@@ -22,24 +22,24 @@ fn checked(status: NTSTATUS) -> io::Result<()> {
 
 pub(super) fn basename(path: &Path) -> io::Result<&OsStr> { path.file_name().ok_or_else(|| io::ErrorKind::InvalidInput.into()) }
 
-pub(super) fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
+pub(crate) fn file_info(file: &File) -> io::Result<BY_HANDLE_FILE_INFORMATION> {
     let mut info = BY_HANDLE_FILE_INFORMATION::default();
     unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }?;
     Ok(info)
 }
 
-pub(super) fn same_file(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
+pub(crate) fn same_file(a: &BY_HANDLE_FILE_INFORMATION, b: &BY_HANDLE_FILE_INFORMATION) -> bool {
     (a.dwVolumeSerialNumber, a.nFileIndexHigh, a.nFileIndexLow)
         == (b.dwVolumeSerialNumber, b.nFileIndexHigh, b.nFileIndexLow)
 }
 
-pub(super) fn delete_on_close(file: &File) -> io::Result<()> {
+pub(crate) fn delete_on_close(file: &File) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: true };
     unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo, (&raw const info).cast(), size_of_val(&info) as u32) }?;
     Ok(())
 }
 
-pub(super) fn open(parent: &File, name: &OsStr, mode: Mode) -> io::Result<File> {
+pub(crate) fn open(parent: &File, name: &OsStr, mode: Mode) -> io::Result<File> {
     let mut wide = component(name)?;
     let len: u16 = size_of_val(&wide[..]).try_into().map_err(|_| io::ErrorKind::InvalidInput)?;
     let name = UNICODE_STRING { Length: len, MaximumLength: len, Buffer: PWSTR(wide.as_mut_ptr()) };
@@ -71,7 +71,7 @@ pub(super) fn open(parent: &File, name: &OsStr, mode: Mode) -> io::Result<File> 
     Ok(unsafe { File::from_raw_handle(handle.0) })
 }
 
-pub(super) fn rename(file: &File, parent: &File, target: &OsStr) -> io::Result<()> {
+pub(crate) fn rename(file: &File, parent: &File, target: &OsStr) -> io::Result<()> {
     let name = component(target)?;
     let len = size_of_val(&name[..]);
     let offset = offset_of!(FILE_RENAME_INFORMATION, FileName);

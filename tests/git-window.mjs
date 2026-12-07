@@ -209,6 +209,10 @@ export async function verifyParkedGitQueue(computer, executable, { switchBranch 
     await stageFromMenu('vanishing.txt');
     await pressButton(win, 'Mais opções de commit');
     await (await get('Commit amend')).click();
+    await pressButton(win, 'Mais ações do Git');
+    assert.equal((await get('Merge local…', 'menuitem')).enabled, false,
+      'Opening merge must not take the modal reserved for the queued amend');
+    await win.press('escape');
     await rm(join(a, 'vanishing.txt'));
     await stageFromMenu('selected.txt');
     await openProject('Console');

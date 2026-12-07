@@ -11,94 +11,186 @@ use std::sync::Arc;
 struct MergeForm {
     review: Entity<Review>,
     source: Arc<Snapshot>,
-    target: Option<String>,
+    target: Destination,
+    picker_focus: FocusHandle,
+    cancel_focus: FocusHandle,
+    picker_open: bool,
 }
 
 fn same_source(before: &Snapshot, after: &Snapshot) -> bool {
-    before.root == after.root && before.current_branch() == after.current_branch()
+    before.root == after.root && before.checkout_id == after.checkout_id
+        && before.current_branch() == after.current_branch()
+}
+
+#[derive(Clone, Copy)]
+struct Targets<'a> {
+    source: &'a str,
+    branches: &'a [String],
+}
+
+impl<'a> Targets<'a> {
+    fn names(self) -> impl Iterator<Item = &'a str> {
+        self.branches.iter().map(String::as_str).filter(move |name| *name != self.source)
+    }
+}
+
+type Choices<'a> = Result<Targets<'a>, &'static str>;
+
+fn can_pick(choices: Choices<'_>) -> bool {
+    choices.is_ok_and(|targets| targets.names().next().is_some())
+}
+
+fn choices<'a>(source: &Snapshot, review: &'a Review, cx: &App) -> Choices<'a> {
+    let Some(repo) = review.repo.as_deref().filter(|repo| {
+        review.visible && review.is_current(cx) && same_source(source, repo)
+    }) else {
+        return Err("A origem mudou. Feche e abra o merge novamente.");
+    };
+    if review.busy || review.commit_waiting {
+        return Err("Aguarde a operação do Git terminar.");
+    }
+    if review.queue.failed {
+        return Err("Atualize o painel do Git antes de fazer o merge.");
+    }
+    let source = repo.current_branch().ok_or("Entre em uma branch local para fazer merge.")?;
+    if !repo.has_commits() {
+        return Err("Crie o primeiro commit na branch de origem.");
+    }
+    Ok(Targets { source, branches: &repo.merge_targets })
+}
+
+enum Destination {
+    Empty,
+    Selected(String),
+    Removed,
+}
+
+impl Destination {
+    // A popup can still display a branch that a newer snapshot no longer contains.
+    // Forget that selection permanently; even if the name reappears it needs a new click.
+    fn validate(&mut self, choices: Choices<'_>) -> Option<&str> {
+        if let Self::Selected(name) = self {
+            match choices {
+                Ok(choices) if choices.names().any(|candidate| candidate == name) => {}
+                Ok(_) => *self = Self::Removed,
+                Err(_) => *self = Self::Empty,
+            }
+        }
+        match self {
+            Self::Selected(name) => Some(name),
+            Self::Empty | Self::Removed => None,
+        }
+    }
+
+    fn hint(&self, choices: Choices<'_>) -> &'static str {
+        match choices {
+            Err(hint) => hint,
+            Ok(_) if matches!(self, Self::Removed) => "A branch de destino não está mais disponível.",
+            Ok(targets) if targets.names().next().is_none() => "Não há outra branch local para receber os commits.",
+            Ok(_) => "Se houver conflito, nenhuma branch será alterada.",
+        }
+    }
 }
 
 impl Review {
+    pub(super) fn can_open_merge(&self, cx: &App) -> bool {
+        self.repo.is_some() && self.visible && self.is_current(cx) && !self.commit_waiting && !modal::is_open(cx)
+    }
+
     pub(super) fn open_merge(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_open_merge(cx) { return; }
         let Some(source) = self.repo.clone() else { return };
         let review = cx.entity();
+        let picker_focus = cx.focus_handle();
+        let cancel_focus = cx.focus_handle();
+        let initial = if can_pick(choices(&source, self, cx)) {
+            &picker_focus
+        } else {
+            &cancel_focus
+        };
         let view = cx.new(|cx| {
             cx.observe(&review, |form: &mut MergeForm, review, cx| {
-                let repo = review.read(cx).repo.as_deref();
-                if !repo.is_some_and(|repo| same_source(&form.source, repo)
-                    && form.target.as_ref().is_none_or(|name| repo.branches.contains(name))) {
-                    form.target = None;
-                }
+                form.target.validate(choices(&form.source, review.read(cx), cx));
                 cx.notify();
             }).detach();
-            MergeForm { review, source, target: None }
+            MergeForm {
+                review, source, target: Destination::Empty, picker_open: false,
+                picker_focus: picker_focus.clone(), cancel_focus: cancel_focus.clone(),
+            }
         });
-        modal::form("Merge local", view.into(), window, cx);
+        modal::form("Merge local", view.into(), initial, &self.more_focus, window, cx);
     }
 }
 
 impl MergeForm {
-    fn submit(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(target) = &self.target else { return };
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.review.update(cx, |v, cx| {
-            let Some(repo) = &v.repo else { return };
-            if !v.visible || !v.is_current(cx) || v.busy || v.queue.failed
-                || !same_source(&self.source, repo) || !repo.has_commits()
-                || !repo.current_branch().is_some_and(|name| name != target)
-                || !repo.branches.contains(target) {
-                return;
-            }
-            let (root, source, target) = (repo.root.clone(), repo.branch.clone(), target.clone());
+            let Some(target) = self.target.validate(choices(&self.source, v, cx)) else { return };
+            let folder = v.folder.clone();
+            let checkout_id = self.source.checkout_id;
+            let (root, source, target) = (self.source.root.clone(), self.source.branch.clone(), target.to_owned());
             modal::cancel(window, cx);
             v.info = format!("Verificando o merge de {source} em {target}…");
-            v.modify(cx, move || repository::merge_into(&root, &source, &target));
+            v.modify(cx, move || repository::merge_into(&folder, &root, checkout_id, &source, &target));
         });
+        cx.notify();
     }
 }
 
 impl Render for MergeForm {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let p = palette();
-        let review = self.review.read(cx);
-        let current = review.repo.as_ref().filter(|r| same_source(&self.source, r));
-        let repo = current.unwrap_or(&self.source);
+        let available = choices(&self.source, self.review.read(cx), cx);
         let source = self.source.current_branch();
-        let hint = if current.is_none() || !review.visible || !review.is_current(cx) {
-            Some("A origem mudou. Feche e abra o merge novamente.")
-        } else if source.is_none() {
-            Some("Entre em uma branch local para fazer merge.")
-        } else if !repo.has_commits() {
-            Some("Crie o primeiro commit na branch de origem.")
-        } else if !repo.branches.iter().any(|b| b != &repo.branch) {
-            Some("Não há outra branch local para receber os commits.")
-        } else {
-            None
-        };
+        let picker_enabled = can_pick(available);
         let label = |text: &'static str| div().text_size(px(12.))
             .text_color(rgb(p.muted)).child(text);
-        let target = self.target.as_deref();
-        let unavailable = hint.is_some() || review.busy || review.queue.failed;
+        let target = self.target.validate(available);
+        let can_submit = target.is_some();
         let picker = Button::new("git-merge-target").w_full().min_w_0()
             .label(target.unwrap_or("Escolher branch").to_owned()).dropdown_caret(true)
             .accessibility_label(format!("Destino: {}", target.unwrap_or("Escolher branch")))
-            .disabled(unavailable);
-        let shown = Arc::clone(repo);
-        let view = cx.weak_entity();
-        let picker = picker.dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
-            let mut menu = menu.min_w(px(180.)).max_h(px(280.)).scrollable(true);
-            for name in shown.branches.iter().filter(|name| *name != &shown.branch) {
-                let (view, target) = (view.clone(), name.clone());
-                menu = menu.item(menu_entry(name.clone(), "icons/git-branch.svg", Entry::Normal)
-                    .on_click(move |_, _, cx| {
-                        let _ = view.update(cx, |form, cx| {
-                            form.target = Some(target.clone());
-                            cx.notify();
-                        });
-                    }));
-            }
-            menu
-        });
-        let can_submit = !unavailable && target.is_some();
+            .track_focus(&self.picker_focus)
+            .disabled(!picker_enabled);
+        let picker = if picker_enabled || self.picker_open {
+            let view = cx.weak_entity();
+            let on_change = view.clone();
+            picker.dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, cx| {
+                let mut menu = menu.min_w(px(180.)).max_h(px(280.)).scrollable(true);
+                let Some(form) = view.upgrade() else { return menu };
+                let form = form.read(cx);
+                if let Ok(targets) = choices(&form.source, form.review.read(cx), cx) {
+                    for name in targets.names() {
+                        let (view, name) = (view.clone(), name.to_owned());
+                        menu = menu.item(menu_entry(name.clone(), "icons/git-branch.svg", Entry::Normal)
+                            .on_click(move |_, _, cx| {
+                                let _ = view.update(cx, |form, cx| {
+                                    form.target = Destination::Selected(name.clone());
+                                    form.target.validate(choices(&form.source, form.review.read(cx), cx));
+                                    cx.notify();
+                                });
+                            }));
+                    }
+                }
+                menu
+            }).on_open_change(move |open, window, cx| {
+                let _ = on_change.update(cx, |form, cx| {
+                    form.picker_open = *open;
+                    if !open && modal::is_open(cx) {
+                        let available = choices(&form.source, form.review.read(cx), cx);
+                        let focus = if can_pick(available) {
+                            &form.picker_focus
+                        } else {
+                            &form.cancel_focus
+                        };
+                        window.focus(focus, cx);
+                    }
+                    cx.notify();
+                });
+            }).into_any_element()
+        } else {
+            picker.into_any_element()
+        };
         let submit = Button::new("git-merge-submit").primary()
             .label("Verificar e fazer merge").accessibility_label("Verificar e fazer merge")
             .disabled(!can_submit)
@@ -118,11 +210,58 @@ impl Render for MergeForm {
                 .child(label("Destino"))
                 .child(picker)
                 .child(div().text_size(px(12.)).text_color(rgb(p.muted))
-                    .child(hint.unwrap_or("Se houver conflito, nenhuma branch será alterada."))))
+                    .child(self.target.hint(available))))
             .child(div().border_t_1().border_color(rgb(p.line)).px(px(20.)).py(px(12.))
                 .flex().justify_end().items_center().gap(px(8.))
-                .child(Button::new("cancel-merge").ghost().label("Cancelar").cursor_pointer()
+                .child(Button::new("cancel-merge").ghost().label("Cancelar").cursor_pointer().track_focus(&self.cancel_focus)
                     .on_click(|_, w, cx| modal::cancel(w, cx)))
                 .child(submit))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Destination, Targets, can_pick, same_source};
+    use crate::repository::{self, Snapshot};
+    use std::fs;
+
+    #[test]
+    fn replacing_checkout_at_same_path_invalidates_open_form() -> anyhow::Result<()> {
+        let fixture = tempfile::tempdir()?;
+        let root = fixture.path().join("project");
+        fs::create_dir(&root)?;
+        repository::init(&root)?;
+        let shown = Snapshot::load(&root, None, false)?;
+        fs::rename(root.join(".git"), fixture.path().join("original.git"))?;
+        repository::init(&root)?;
+        let current = Snapshot::load(&root, None, false)?;
+        assert!(!same_source(&shown, &current));
+        Ok(())
+    }
+
+    #[test]
+    fn stale_popup_item_cannot_submit_even_with_other_destinations() {
+        let branches = ["dev".to_owned(), "main".to_owned()];
+        let current = Ok(Targets { source: "dev", branches: &branches });
+        assert!(can_pick(current));
+        let mut selection = Destination::Selected("release".into());
+        assert_eq!(selection.validate(current), None);
+        assert_eq!(selection.hint(current), "A branch de destino não está mais disponível.");
+        let restored = ["dev".to_owned(), "release".to_owned()];
+        assert_eq!(selection.validate(Ok(Targets { source: "dev", branches: &restored })), None);
+        selection = Destination::Selected("main".into());
+        assert_eq!(selection.validate(current), Some("main"));
+    }
+
+    #[test]
+    fn removing_last_destination_explains_why_submission_stopped() {
+        let branches = ["dev".to_owned(), "topic".to_owned()];
+        let mut selection = Destination::Selected("topic".into());
+        assert_eq!(selection.validate(Ok(Targets { source: "dev", branches: &branches })), Some("topic"));
+        let alone = Ok(Targets { source: "dev", branches: &branches[..1] });
+        assert!(!can_pick(alone));
+        assert_eq!(selection.validate(alone), None);
+        assert_eq!(selection.hint(alone), "A branch de destino não está mais disponível.");
+        assert_eq!(Destination::Empty.hint(alone), "Não há outra branch local para receber os commits.");
     }
 }

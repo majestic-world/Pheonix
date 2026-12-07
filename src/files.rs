@@ -2,7 +2,7 @@
 //! the project root, and the folders on the way are pinned while the operation runs, so a
 //! junction swapped in mid-operation cannot redirect it outside the project.
 #[cfg(windows)]
-mod relative;
+pub(crate) mod relative;
 #[cfg(windows)]
 mod staging;
 #[cfg(windows)]

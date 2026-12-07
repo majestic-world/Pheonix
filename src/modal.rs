@@ -1,6 +1,7 @@
 //! In-app modal dialogs share a scrim and restore focus to the workspace on close.
 use crate::theme::*;
 use gpui::{prelude::*, *};
+use gpui_kit::component::FocusTrapElement;
 
 
 struct Pending {
@@ -46,18 +47,20 @@ pub fn confirm<T: 'static>(
         accept: Box::new(move |w, cx| {
             let _ = this.update(cx, |v, cx| accepted(v, w, cx));
         }),
-    }), window, cx);
+    }), window.focused(cx), None, window, cx);
 }
 
-pub(crate) fn form(title: &'static str, view: AnyView, window: &mut Window, cx: &mut App) {
-    open(Content::Form { title: title.into(), view }, window, cx);
+pub(crate) fn form(
+    title: &'static str, view: AnyView, initial: &FocusHandle, return_to: &FocusHandle,
+    window: &mut Window, cx: &mut App,
+) {
+    open(Content::Form { title: title.into(), view }, Some(return_to.clone()), Some(initial), window, cx);
 }
 
-fn open(content: Content, window: &mut Window, cx: &mut App) {
+fn open(content: Content, previous: Option<FocusHandle>, initial: Option<&FocusHandle>, window: &mut Window, cx: &mut App) {
     let focus = cx.focus_handle();
-    let previous = window.focused(cx);
     cx.global_mut::<Modal>().0 = Some(Pending { focus: focus.clone(), previous, content });
-    window.focus(&focus, cx);
+    window.focus(initial.unwrap_or(&focus), cx);
     window.refresh();
 }
 
@@ -206,10 +209,10 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
     let pending = cx.global::<Modal>().0.as_ref()?;
     let p = palette();
     let dialog = match &pending.content {
-        Content::Confirm(question) => confirmation(question, &pending.focus),
+        Content::Confirm(question) => confirmation(question, &pending.focus).into_any_element(),
         Content::Form { title, view } => div()
             .id("modal-form").role(Role::Dialog).aria_label(title.clone())
-            .track_focus(&pending.focus)
+            .tab_group()
             .on_key_down(|event: &KeyDownEvent, w, cx| {
                 if event.keystroke.key == "escape" {
                     cancel(w, cx);
@@ -219,7 +222,9 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
             .w_full().max_w(px(420.)).rounded(px(12.)).border_1()
             .border_color(rgb(if p.light { p.line } else { p.faint }))
             .bg(rgb(if p.light { p.panel } else { p.selected })).shadow_lg()
-            .child(view.clone()),
+            .child(view.clone())
+            .focus_trap("modal-form-scope", &pending.focus)
+            .into_any_element(),
     };
     Some(
         div()
