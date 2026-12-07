@@ -9,16 +9,15 @@ use gpui_kit::component::{
 };
 use rfd::AsyncFileDialog;
 use serde::{Deserialize, Serialize};
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap, HashSet},
     env, fs,
     io::ErrorKind,
+    ops::{Deref, DerefMut},
     path::{Path, PathBuf},
 };
 
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub folders: Vec<PathBuf>,
@@ -91,26 +90,6 @@ fn read_programs<'de, D: serde::Deserializer<'de>>(
 }
 
 impl Preferences {
-    pub(crate) fn set_full_access(&mut self, command: &str, enabled: bool) -> Result<()> {
-        if self.full_access_agents.contains(command) == enabled {
-            return Ok(());
-        }
-        if enabled {
-            self.full_access_agents.insert(command.to_owned());
-        } else {
-            self.full_access_agents.remove(command);
-        }
-        if let Err(error) = self.save() {
-            if enabled {
-                self.full_access_agents.remove(command);
-            } else {
-                self.full_access_agents.insert(command.to_owned());
-            }
-            return Err(error);
-        }
-        Ok(())
-    }
-
     pub fn worktree_base(&self) -> PathBuf {
         self.worktree_root.clone().unwrap_or_else(|| {
             env::var_os("USERPROFILE")
@@ -126,38 +105,169 @@ impl Preferences {
                 .join("projects.json"),
         )
     }
-    /// Keep the handle alive until the application exits. The lock file is stable across
-    /// replacements of projects.json; Windows also refuses to unlink a held lock file.
-    pub fn lock_profile() -> Result<fs::File> {
-        Self::lock_profile_at(&Self::path()?.with_extension("lock"))
-    }
-
-    fn lock_profile_at(path: &Path) -> Result<fs::File> {
-        fs::create_dir_all(path.parent().context("Perfil sem diretório")?)?;
-        let mut options = fs::OpenOptions::new();
-        options.create(true).truncate(false).read(true).write(true);
-        #[cfg(windows)]
-        options.share_mode(0);
-        let file = options.open(path)?;
-        #[cfg(not(windows))]
-        file.try_lock()?;
-        Ok(file)
-    }
 
     pub fn load() -> Result<Self> {
-        match fs::read(Self::path()?) {
+        Self::read(&Self::path()?)
+    }
+
+    fn read(path: &Path) -> Result<Self> {
+        match fs::read(path) {
             Ok(b) => Ok(serde_json::from_slice(&b)?),
             Err(e) if e.kind() == ErrorKind::NotFound => Ok(Self::default()),
             Err(e) => Err(e.into()),
         }
     }
-    fn save(&self) -> Result<()> {
-        let path = Self::path()?;
-        let dir = path.parent().unwrap();
+
+    /// Apply onto `latest` only what `self` changed since `base`, so a field another
+    /// window changed meanwhile keeps that window's value. Sets and maps merge per entry.
+    fn rebase(&self, base: &Self, latest: &mut Self) {
+        fn field<T: PartialEq + Clone>(mine: &T, base: &T, latest: &mut T) {
+            if mine != base {
+                latest.clone_from(mine);
+            }
+        }
+        // Destructured so that a new field fails to compile until it merges here.
+        let Self {
+            folders,
+            current,
+            agent_chat,
+            inspector_mode,
+            theme,
+            primary_color,
+            primary_button_text,
+            ui_font,
+            full_access_agents,
+            programs,
+            worktree_root,
+            powershell,
+            project_colors,
+        } = self;
+        latest.folders.retain(|f| folders.contains(f) || !base.folders.contains(f));
+        for folder in folders {
+            if !base.folders.contains(folder) && !latest.folders.contains(folder) {
+                latest.folders.push(folder.clone());
+            }
+        }
+        field(current, &base.current, &mut latest.current);
+        field(agent_chat, &base.agent_chat, &mut latest.agent_chat);
+        field(inspector_mode, &base.inspector_mode, &mut latest.inspector_mode);
+        field(theme, &base.theme, &mut latest.theme);
+        field(primary_color, &base.primary_color, &mut latest.primary_color);
+        field(primary_button_text, &base.primary_button_text, &mut latest.primary_button_text);
+        field(ui_font, &base.ui_font, &mut latest.ui_font);
+        for revoked in base.full_access_agents.difference(full_access_agents) {
+            latest.full_access_agents.remove(revoked);
+        }
+        for granted in full_access_agents.difference(&base.full_access_agents) {
+            latest.full_access_agents.insert(granted.clone());
+        }
+        for ((mine, base), latest) in programs.iter().zip(&base.programs).zip(&mut latest.programs) {
+            field(mine, base, latest);
+        }
+        field(worktree_root, &base.worktree_root, &mut latest.worktree_root);
+        field(powershell, &base.powershell, &mut latest.powershell);
+        for root in project_colors.keys().chain(base.project_colors.keys()) {
+            match project_colors.get(root) {
+                mine if mine == base.project_colors.get(root) => {}
+                Some(color) => {
+                    latest.project_colors.insert(root.clone(), *color);
+                }
+                None => {
+                    latest.project_colors.remove(root);
+                }
+            }
+        }
+    }
+}
+
+/// The preferences one window shows, plus the profile as that window last loaded or saved
+/// it. Several Phoenix instances share one profile: a save applies only this window's own
+/// changes onto the latest file, so it never undoes what another instance changed, such as
+/// a revoked full-access permission.
+#[derive(Default)]
+pub struct Profile {
+    prefs: Preferences,
+    saved: Preferences,
+}
+
+impl From<Preferences> for Profile {
+    fn from(prefs: Preferences) -> Self {
+        Self { saved: prefs.clone(), prefs }
+    }
+}
+
+impl Deref for Profile {
+    type Target = Preferences;
+    fn deref(&self) -> &Preferences {
+        &self.prefs
+    }
+}
+
+impl DerefMut for Profile {
+    fn deref_mut(&mut self) -> &mut Preferences {
+        &mut self.prefs
+    }
+}
+
+impl Profile {
+    pub fn load() -> Result<Self> {
+        Preferences::load().map(Self::from)
+    }
+
+    /// Whether `command` may start with full access, read from the profile as it is now:
+    /// another instance may have revoked it. An unreadable profile grants nothing.
+    pub(crate) fn has_full_access(&mut self, command: &str) -> bool {
+        let Ok(latest) = Preferences::path().and_then(|path| Preferences::read(&path)) else {
+            return false;
+        };
+        self.adopt_full_access(latest.full_access_agents);
+        self.prefs.full_access_agents.contains(command)
+    }
+
+    pub(crate) fn set_full_access(&mut self, command: &str, enabled: bool) -> Result<()> {
+        if self.prefs.full_access_agents.contains(command) == enabled {
+            return Ok(());
+        }
+        if enabled {
+            self.prefs.full_access_agents.insert(command.to_owned());
+        } else {
+            self.prefs.full_access_agents.remove(command);
+        }
+        if let Err(error) = self.save() {
+            if enabled {
+                self.prefs.full_access_agents.remove(command);
+            } else {
+                self.prefs.full_access_agents.insert(command.to_owned());
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// Permissions follow the profile, never this window's older view of it.
+    fn adopt_full_access(&mut self, agents: BTreeSet<String>) {
+        self.saved.full_access_agents.clone_from(&agents);
+        self.prefs.full_access_agents = agents;
+    }
+
+    pub(crate) fn save(&mut self) -> Result<()> {
+        let path = Preferences::path()?;
+        let dir = path.parent().context("Perfil sem diretório")?;
         fs::create_dir_all(dir)?;
+        // Held only while merging, so other instances wait for each other's writes.
+        let lock = fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(path.with_extension("json.lock"))?;
+        lock.lock()?;
+        let mut latest = Preferences::read(&path)?;
+        self.prefs.rebase(&self.saved, &mut latest);
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
-        serde_json::to_writer_pretty(temp.as_file_mut(), self)?;
-        temp.persist(path)?;
+        serde_json::to_writer_pretty(temp.as_file_mut(), &latest)?;
+        temp.persist(&path)?;
+        self.adopt_full_access(latest.full_access_agents);
+        self.saved = self.prefs.clone();
         Ok(())
     }
 }
@@ -1165,14 +1275,36 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     #[test]
-    fn profile_excludes_stale_writers_but_not_other_profiles() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = dir.path().join("primary/projects.lock");
-        let first = Preferences::lock_profile_at(&path).unwrap();
-        assert!(Preferences::lock_profile_at(&path).is_err());
-        let _other = Preferences::lock_profile_at(&dir.path().join("other/projects.lock")).unwrap();
-        drop(first);
-        let _reopened = Preferences::lock_profile_at(&path).unwrap();
+    fn concurrent_instances_keep_each_others_changes_and_revocations() {
+        let mut start: Preferences = serde_json::from_str(
+            r#"{"folders":["a","b"],"full_access_agents":["codex","omp"],"programs":[null,"codex-a"],"project_colors":{"a":1}}"#,
+        )
+        .unwrap();
+        start.theme = crate::theme::AppearanceTheme::ALL[0];
+        let base = start.clone();
+
+        // The other instance already saved: revoked codex, removed b, recolored a, changed theme.
+        let mut latest = start.clone();
+        latest.full_access_agents.remove("codex");
+        latest.folders.retain(|f| f != Path::new("b"));
+        latest.project_colors.insert("a".into(), 2);
+        latest.theme = crate::theme::AppearanceTheme::ALL[1];
+
+        // This instance, still holding the old profile, makes unrelated changes.
+        let mut mine = start;
+        mine.full_access_agents.insert("claude".into());
+        mine.folders.push("c".into());
+        mine.programs[3] = Some("omp-c".into());
+        mine.agent_chat = true;
+        mine.rebase(&base, &mut latest);
+
+        assert_eq!(latest.full_access_agents, ["claude", "omp"].map(String::from).into());
+        assert_eq!(latest.folders, [PathBuf::from("a"), "c".into()]);
+        assert_eq!(latest.project_colors.get(Path::new("a")), Some(&2));
+        assert_eq!(latest.theme, crate::theme::AppearanceTheme::ALL[1]);
+        assert_eq!(latest.programs[1].as_deref(), Some(Path::new("codex-a")));
+        assert_eq!(latest.programs[3].as_deref(), Some(Path::new("omp-c")));
+        assert!(latest.agent_chat);
     }
 
     #[test]

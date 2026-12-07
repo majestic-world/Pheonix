@@ -70,7 +70,7 @@ struct Phoenix {
     scrollbar: surface::TerminalScrollbar,
     /// Visible terminal cells copied each frame, kept to reuse the allocation.
     terminal_frame: Vec<alacritty_terminal::grid::Indexed<alacritty_terminal::term::cell::Cell>>,
-    prefs: workspace::Preferences,
+    prefs: workspace::Profile,
     tabs: Vec<tabs::Tab>,
     parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
     active: u64,
@@ -139,7 +139,7 @@ impl Phoenix {
             None => default.into(),
         };
         let agent = chat::Agent::for_command(default);
-        let full_access = self.prefs.full_access_agents.contains(default);
+        let full_access = self.prefs.has_full_access(default);
         if chat && let Some(agent) = agent {
             // The preference is terminal-only when the agent has no native chat mode for it.
             match chat::ChatSession::open(agent, &program, &self.directory, full_access && agent.supports_full_chat()) {
@@ -330,24 +330,13 @@ impl Render for Phoenix {
     }
 }
 fn main() {
-    let _profile_lock = match workspace::Preferences::lock_profile() {
-        Ok(lock) => lock,
-        Err(error) => {
-            rfd::MessageDialog::new()
-                .set_title("Phoenix IDE")
-                .set_level(rfd::MessageLevel::Error)
-                .set_description(format!("Não foi possível abrir este perfil de forma exclusiva. Feche outras instâncias do Phoenix que usam o mesmo perfil e tente novamente.\n\n{error:#}"))
-                .show();
-            return;
-        }
-    };
     session::initialize_environment();
     gpui_platform::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
             gpui_kit::init(cx);
             cx.set_global(modal::Modal::default());
-            let loaded = workspace::Preferences::load();
+            let loaded = workspace::Profile::load();
             let notice = loaded.as_ref().err()
                 .map(|error| format!("Preferências indisponíveis: {error}"))
                 .unwrap_or_default();
