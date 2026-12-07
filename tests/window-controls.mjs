@@ -10,3 +10,9 @@ export async function pressButton(window, title) {
   } while (Date.now() < deadline);
   throw Error(`Button did not appear: ${title}`);
 }
+
+export async function openPowerShellTab(win) {
+  await pressButton(win,'Nova aba');
+  const [item]=await win.find({role:'menuitem',title:'PowerShell'});
+  await item.click();
+}

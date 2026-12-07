@@ -8,7 +8,9 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    menu::{ContextMenuExt, PopupMenu},
+    Icon, Sizable,
+    button::{Button, ButtonVariants},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenu, PopupMenuItem},
     scroll::ScrollableElement,
     tooltip::Tooltip,
 };
@@ -297,6 +299,28 @@ fn workspace_tab(
 }
 
 impl Phoenix {
+
+    fn new_tab_menu(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
+        let owner = cx.weak_entity();
+        Button::new("new-tab").ghost().small().icon(Icon::empty().path("icons/plus.svg"))
+            .accessibility_label("Nova aba").tooltip("Nova aba").cursor_pointer()
+            .dropdown_menu_with_anchor(Anchor::TopLeft, move |menu, _, _| {
+                let mut menu = menu.min_w(px(200.));
+                for (i, &(name, _)) in TOOLS.iter().enumerate() {
+                    let owner = owner.clone();
+                    if i == 1 { menu = menu.separator(); }
+                    menu = menu.item(PopupMenuItem::element(move |w, _| {
+                        div().flex().items_center().gap_2().py_1()
+                            .child(tool_logo(i, 16., w.scale_factor(), None)).child(name)
+                    }).accessibility_label(name).on_click(move |_, w, cx| {
+                        let _ = owner.update(cx, |v, cx| v.launch(i, w, cx));
+                    }));
+                }
+                let owner = owner.clone();
+                menu.separator().item(menu_entry("Navegador", "icons/globe.svg", Entry::Normal)
+                    .on_click(move |_, w, cx| { let _ = owner.update(cx, |v, cx| v.open_browser(w, cx)); }))
+            })
+    }
 
     fn launchpad(&self, scale: f32, cx: &Context<Self>) -> Div {
         let mut list = div()
@@ -606,16 +630,7 @@ impl Phoenix {
             )
             .child(
                 toolbar()
-                    .child(
-                        tool_button(
-                            "new-terminal",
-                            "Nova aba PowerShell",
-                            "icons/plus.svg",
-                            false,
-                        )
-                        .aria_description("Atalho: Ctrl+T")
-                        .on_click(cx.listener(|v, _, w, cx| v.launch(0, w, cx))),
-                    )
+                    .child(self.new_tab_menu(cx))
                     .child(self.run_button(cx))
                     .child(toolbar_divider())
                     .child(tool_button("browser", "Navegador do projeto", "icons/globe.svg",

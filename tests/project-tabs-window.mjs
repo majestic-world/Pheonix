@@ -4,7 +4,7 @@ import { link, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile }
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
-import { pressButton } from './window-controls.mjs';
+import { openPowerShellTab, pressButton } from './window-controls.mjs';
 import { gitEnvironment } from './git-environment.mjs';
 
 async function until(check, description) {
@@ -40,7 +40,7 @@ export async function verifyProjectTabs(computer, executable) {
     await click('Sessão 2: PowerShell');await command("[IO.File]::WriteAllText('restored.txt',$tabMarker)");await marker(a,'restored.txt','original');
     await click('Fechar aba 3');await until(async()=>await count('Arquivo: notes.txt')===0,'Closing the inactive document did not remove it');
     await click('Abrir: Beta');await prompt();assert.equal(await count('Arquivo: notes.txt'),1);
-    await click('Nova aba PowerShell');await prompt();await command("[IO.File]::WriteAllText('plus.txt',(Get-Location).Path)");await marker(b,'plus.txt',b);
+    await openPowerShellTab(win);await prompt();await command("[IO.File]::WriteAllText('plus.txt',(Get-Location).Path)");await marker(b,'plus.txt',b);
     return 'Two isolated projects, Ctrl+T from the chooser, document and filter, Ctrl+Shift+T from the shell, +, duplicate-file reuse, inactive close and live shell restoration';
   } finally {
     const [close]=await win.find({role:'button',title:'Fechar'});await close.press();
@@ -178,7 +178,7 @@ export async function verifyProjectSafety(computer, executable) {
     // whether closing this tab would terminate a running process.
     // Saving removes the focused Save button. Use the tab-bar action instead of
     // assuming that a shortcut still targets a mounted focus context.
-    await pressButton(win, 'Nova aba PowerShell');
+    await openPowerShellTab(win);
     await get('Sessão 2: PowerShell', 'button');
     let pid;
     await until(async () => {

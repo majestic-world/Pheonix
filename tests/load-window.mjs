@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { fileURLToPath } from 'node:url';
-import { pressButton } from './window-controls.mjs';
+import { openPowerShellTab, pressButton } from './window-controls.mjs';
 import { gitEnvironment } from './git-environment.mjs';
 
 const timingScript = fileURLToPath(new URL('./window-timing.ps1', import.meta.url));
@@ -127,7 +127,7 @@ export function measureInteraction(computer, executable, samples = 20) {
       `if($i -eq 1){[IO.File]::WriteAllText("$receipt.running-${id}",'')}; Start-Sleep -Milliseconds 50}`,
     ].join(' ');
     for (let id = 1; id <= 4; id++) {
-      await click('Nova aba PowerShell');
+      await openPowerShellTab(win);
       await expect('a PowerShell prompt with PS and directory is visible in the center');
       await step(`starting terminal fixture ${id}`, async () => {
         await win.type(`${initial} [IO.File]::WriteAllText("$receipt.ready-${id}",''); ${id===1 ? echo : load(id)}`);
