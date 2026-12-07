@@ -1,3 +1,6 @@
+mod wheel;
+
+pub(super) use wheel::WheelAccumulator;
 use crate::{Phoenix, Size, theme::{Palette, palette}};
 use alacritty_terminal::grid::{Dimensions, Indexed};
 use alacritty_terminal::index::{Column, Line, Point as CellPoint, Side};
@@ -474,15 +477,17 @@ fn resolve_at(row: &LinkRow, column: usize, base: &Path, click: bool) -> Resolut
     Resolution { link, deferred }
 }
 
+fn viewport_cell(p: Point<Pixels>, origin: Point<Pixels>, advance: f32, columns: usize, rows: usize) -> CellPoint<usize> {
+    let column = ((f32::from(p.x - origin.x) / advance).floor().max(0.) as usize).min(columns - 1);
+    let row = ((f32::from(p.y - origin.y) / HEIGHT).floor().max(0.) as usize).min(rows - 1);
+    CellPoint::new(row, Column(column))
+}
+
 impl Phoenix {
     fn cell_at(&self, p: Point<Pixels>, t: &Term<crate::session::Replies>) -> CellPoint {
-        let col = ((f32::from(p.x - self.origin.x) / self.advance).floor().max(0.) as usize)
-            .min(t.columns() - 1);
-        let row = ((f32::from(p.y - self.origin.y) / HEIGHT).floor().max(0.) as usize)
-            .min(t.screen_lines() - 1);
-        CellPoint::new(
-            Line(row as i32 - t.grid().display_offset() as i32),
-            Column(col),
+        alacritty_terminal::term::viewport_to_point(
+            t.grid().display_offset(),
+            viewport_cell(p, self.origin, self.advance, t.columns(), t.screen_lines()),
         )
     }
 
@@ -601,16 +606,7 @@ impl Phoenix {
                 }
                 cx.stop_propagation();
             }))
-            .on_scroll(cx.listener(|v, e: &ScrollEvent, _, cx| {
-                if let Some(s) = v.session() {
-                    let y = f32::from(e.delta.pixel_delta(px(20.)).y);
-                    s.grid
-                        .lock()
-                        .unwrap()
-                        .scroll_display(crate::Scroll::Delta((y / 20.).round() as i32));
-                    cx.notify();
-                }
-            }))
+            .on_scroll(cx.listener(Self::scroll_terminal))
             .flex_1()
             .min_h_0()
             .overflow_hidden()

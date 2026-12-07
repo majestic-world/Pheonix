@@ -156,8 +156,8 @@ impl Job {
         Ok(child)
     }
 
-    pub(crate) fn spawn_console(&self, console: HPCON, exe: &Path, args: &[&str], cwd: &Path, vars: Command) -> Result<Child> {
-        let mut launch = Launch::new(exe, args.iter().copied(), cwd, Some(vars))?;
+    pub(crate) fn spawn_console<'a>(&self, console: HPCON, exe: &Path, args: impl Iterator<Item = &'a OsStr>, cwd: &Path, vars: Command) -> Result<Child> {
+        let mut launch = Launch::new(exe, args, cwd, Some(vars))?;
         Ok(launch.create(self, Startup::Console(console))
             .with_context(|| format!("Iniciar {}", exe.display()))?.0)
     }
@@ -227,7 +227,7 @@ enum Startup<'a> { Console(HPCON), Pipes(&'a [HANDLE; 3]) }
 
 struct Launch { exe: Vec<u16>, line: Vec<u16>, cwd: Vec<u16>, environment: Option<Vec<u16>> }
 impl Launch {
-    fn new<'a>(program: &Path, args: impl IntoIterator<Item = &'a str>, cwd: &Path, vars: Option<Command>) -> Result<Self> {
+    fn new(program: &Path, args: impl IntoIterator<Item = impl AsRef<OsStr>>, cwd: &Path, vars: Option<Command>) -> Result<Self> {
         let batch = program.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("cmd") || ext.eq_ignore_ascii_case("bat"));
         let interpreter;
         let exe = if batch { interpreter = system_cmd()?; interpreter.as_path() } else { program };
@@ -247,19 +247,21 @@ impl Launch {
             line.push(b'"' as u16);
         }
         for arg in args {
-            ensure!(!arg.contains('\0'), "Caractere nulo em um argumento");
+            let arg = arg.as_ref();
+            let bytes = arg.as_encoded_bytes();
+            ensure!(!bytes.contains(&0), "Caractere nulo em um argumento");
             line.push(b' ' as u16);
             if batch {
                 // A batch script sees quote characters in %1; keep plain CLI flags plain.
-                ensure!(!arg.contains(['"', '%', '\n', '\r']), "Argumento incompatível com um script do Windows");
-                let quote = arg.is_empty() || !arg.bytes().all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(&b));
+                ensure!(!bytes.iter().any(|b| matches!(b, b'"' | b'%' | b'\n' | b'\r')), "Argumento incompatível com um script do Windows");
+                let quote = bytes.is_empty() || !bytes.iter().all(|b| b.is_ascii_alphanumeric() || b"-._/".contains(b));
                 if quote { line.push(b'"' as u16); }
-                line.extend(arg.encode_utf16());
+                line.extend(arg.encode_wide());
                 if quote { line.push(b'"' as u16); }
             } else {
                 line.push(b'"' as u16);
                 let mut slashes = 0;
-                for c in arg.encode_utf16() {
+                for c in arg.encode_wide() {
                     if c == b'\\' as u16 { slashes += 1; continue; }
                     let quote = c == b'"' as u16;
                     line.extend(std::iter::repeat_n(b'\\' as u16, if quote { 2 * slashes + 1 } else { slashes }));

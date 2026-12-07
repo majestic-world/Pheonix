@@ -21,7 +21,8 @@ pub(crate) fn terminal_bytes(text: &str, bracketed: bool) -> Vec<u8> {
         }
         match byte {
             b'\x1b' if bracketed => (),
-            b'\n' if !bracketed => bytes.push(b'\r'),
+            // ConPTY translates LF to Ctrl+Enter even between bracketed-paste markers.
+            b'\n' => bytes.push(b'\r'),
             _ => bytes.push(byte),
         }
     }
@@ -113,7 +114,8 @@ mod tests {
     #[test]
     fn text_paste_normalizes_newlines_and_cannot_close_its_own_frame() {
         assert_eq!(super::terminal_bytes("a\r\nb\nc", false), b"a\rb\rc");
-        assert_eq!(super::terminal_bytes("a\r\n\x1b[201~", true), b"\x1b[200~a\n[201~\x1b[201~");
+        assert_eq!(super::terminal_bytes("a\r\nb\nc\rd\r\n\x1b[201~", true),
+            b"\x1b[200~a\rb\rc\rd\r[201~\x1b[201~");
     }
 
     #[test]

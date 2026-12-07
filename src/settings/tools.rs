@@ -1,8 +1,11 @@
-use super::card;
+use super::{card, preference_switch};
 use crate::{Phoenix, TOOLS, chat::Agent, chrome::agent_logo, theme::palette};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{IconName, Sizable, button::{Button, ButtonVariants}, tooltip::Tooltip};
 use rfd::AsyncFileDialog;
+
+const OMP_SCREEN_LABEL: &str = "Tela dedicada do OMP";
+const OMP_SCREEN_HELP: &str = "Em novas abas de terminal, o OMP cuida do histórico quando esta opção está ligada. Desligada, vale o modo configurado no CLI. O chat não muda.";
 
 impl Phoenix {
     pub(super) fn tools_card(&self, scale: f32, cx: &Context<Self>) -> Div {
@@ -59,20 +62,29 @@ impl Phoenix {
             let access = div().w(px(86.)).flex_none().flex().items_center().justify_center();
             if agent.is_some() {
                 let on = self.prefs.full_access_agents.contains(command);
-                line = line.child(access.child(div().id(("agent-access", i)).role(Role::Switch)
-                    .aria_label(format!("Acesso completo: {name}"))
-                    .aria_toggled(if on { Toggled::True } else { Toggled::False })
-                    .tab_index(0).cursor_pointer().px(px(5.)).py(px(5.)).rounded(px(7.))
-                    .hover(|s| s.bg(rgb(palette().raised))).focus_visible(|s| s.bg(rgb(palette().focus)))
-                    .on_click(cx.listener(move |v, _, w, cx| v.change_agent_access(i, !on, false, w, cx)))
-                    .child(div().w(px(30.)).h(px(17.)).rounded_full().px(px(3.))
-                        .flex().items_center().when(on, |s| s.justify_end())
-                        .bg(rgb(if on { p.warning } else { p.selected }))
-                        .child(div().size(px(11.)).rounded_full().bg(rgb(if on { p.panel } else { p.muted }))))));
+                line = line.child(access.child(
+                    preference_switch(("agent-access", i), format!("Acesso completo: {name}"), on, p.warning)
+                        .on_click(cx.listener(move |v, _, w, cx| v.change_agent_access(i, !on, false, w, cx))),
+                ));
             } else {
                 line = line.child(access.text_color(rgb(p.faint)).child("—"));
             }
             rows = rows.child(line);
+            if agent == Some(Agent::Omp) {
+                let on = self.prefs.omp_terminal_fullscreen;
+                rows = rows.child(div().pl(px(49.)).pr(px(12.)).pb(px(9.)).child(
+                    preference_switch("omp-terminal-fullscreen", OMP_SCREEN_LABEL, on, p.accent)
+                        .aria_description(OMP_SCREEN_HELP).gap(px(9.))
+                        .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+                            .child(div().text_size(px(13.)).child(OMP_SCREEN_LABEL))
+                            .child(div().text_size(px(12.)).text_color(rgb(p.muted)).child(OMP_SCREEN_HELP)))
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            v.prefs.omp_terminal_fullscreen = !v.prefs.omp_terminal_fullscreen;
+                            v.persist();
+                            cx.notify();
+                        })),
+                ));
+            }
         }
         card("Agentes e ferramentas", "Escolha o executável de cada ferramenta. O acesso completo vale para novas sessões do agente em todos os projetos.")
             .child(div().flex().flex_col().gap(px(5.))

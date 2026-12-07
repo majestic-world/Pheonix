@@ -29,7 +29,6 @@ mod workspace;
 mod worktrees;
 #[cfg(windows)]
 mod title_bar;
-use alacritty_terminal::grid::Scroll;
 use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
 use gpui_kit::component::color_picker::ColorPickerState;
@@ -59,6 +58,7 @@ enum InspectorMode {
 
 struct Phoenix {
     focus: FocusHandle,
+    focused_terminal: Option<u64>,
     directory: PathBuf,
     workspace_focus: FocusHandle,
     size: Size,
@@ -66,6 +66,7 @@ struct Phoenix {
     origin: Point<Pixels>,
     advance: f32,
     terminal_links: surface::TerminalLinks,
+    wheel: surface::WheelAccumulator,
     prefs: workspace::Preferences,
     tabs: Vec<tabs::Tab>,
     parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
@@ -166,7 +167,10 @@ impl Phoenix {
             cx.notify();
             return;
         }
-        let opened = Session::open(&program, &self.directory, self.size, agent.filter(|_| full_access));
+        let opened = Session::open(
+            &program, &self.directory, self.size, agent.filter(|_| full_access),
+            agent == Some(chat::Agent::Omp) && self.prefs.omp_terminal_fullscreen,
+        );
         self.notice = fallback.unwrap_or_default();
         match opened {
             Ok(session) => {
@@ -181,6 +185,7 @@ impl Phoenix {
                 let bell = session.bell.clone();
                 self.tabs.push(tabs::Tab::terminal(id, name, session));
                 w.focus(&self.focus, cx);
+                self.sync_terminal_focus(w);
                 cx.spawn_in(w, async move |this, cx| {
                     let mut announced_exit = false;
                     while updates.recv().await.is_ok() {
@@ -375,6 +380,8 @@ fn main() {
                     let focus = cx.focus_handle();
                     let workspace_focus = cx.focus_handle();
                     window.focus(&workspace_focus, cx);
+                    cx.on_focus(&focus, window, |v: &mut Phoenix, w, _| v.sync_terminal_focus(w)).detach();
+                    cx.on_blur(&focus, window, |v: &mut Phoenix, w, _| v.sync_terminal_focus(w)).detach();
                     let weak: WeakEntity<Phoenix> = cx.weak_entity();
                     window.on_window_should_close(cx, move |w, cx| {
                         weak.upgrade()
@@ -382,6 +389,7 @@ fn main() {
                     });
                     // Worktrees created or removed outside the IDE show up on return.
                     cx.observe_window_activation(window, |v: &mut Phoenix, w, cx| {
+                        v.sync_terminal_focus(w);
                         if w.is_window_active() {
                             v.load_all_trees(cx);
                         }
@@ -389,6 +397,7 @@ fn main() {
                     .detach();
                     let mut phoenix = Phoenix {
                         focus,
+                        focused_terminal: None,
                         workspace_focus,
                         removing: None,
                         directory: prefs
@@ -422,6 +431,7 @@ fn main() {
                         origin: Point::default(),
                         advance: 8.,
                         terminal_links: surface::TerminalLinks::default(),
+                        wheel: Default::default(),
                     };
                     phoenix.load_all_trees(cx);
                     phoenix

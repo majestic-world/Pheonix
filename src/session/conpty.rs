@@ -4,6 +4,7 @@ use super::Size;
 use crate::chat::process::{Child, Job, pipe};
 use anyhow::{Context, Result};
 use std::{
+    ffi::OsStr,
     fs::File,
     os::windows::io::AsRawHandle,
     path::Path,
@@ -36,7 +37,7 @@ impl Console {
         Ok(())
     }
 
-    pub(super) fn spawn(&self, exe: &Path, args: &[&str], directory: &Path, job: &Job, vars: Command) -> Result<Child> {
+    pub(super) fn spawn<'a>(&self, exe: &Path, args: impl Iterator<Item = &'a OsStr>, directory: &Path, job: &Job, vars: Command) -> Result<Child> {
         job.spawn_console(self.0, exe, args, directory, vars)
     }
 }

@@ -23,6 +23,8 @@ pub struct Preferences {
     pub current: Option<PathBuf>,
     /// New agent tabs use the structured chat instead of their terminal UI.
     pub agent_chat: bool,
+    /// Use OMP's dedicated screen for new terminal tabs, independent of chat mode.
+    pub omp_terminal_fullscreen: bool,
     pub(super) inspector_mode: crate::InspectorMode,
     pub theme: AppearanceTheme,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -47,6 +49,7 @@ impl Default for Preferences {
             folders: Vec::new(),
             current: None,
             agent_chat: false,
+            omp_terminal_fullscreen: true,
             inspector_mode: Default::default(),
             theme: Default::default(),
             primary_color: None,
@@ -1112,6 +1115,18 @@ mod tests {
         let restored: Preferences = serde_json::from_slice(&serde_json::to_vec(&prefs).unwrap()).unwrap();
         assert!(restored.agent_chat);
         assert_eq!(restored.current, prefs.current);
+    }
+
+    #[test]
+    fn omp_terminal_fullscreen_defaults_on_and_preserves_opt_out_in_old_profiles() {
+        assert!(Preferences::default().omp_terminal_fullscreen);
+        let mut prefs: Preferences = serde_json::from_str(r#"{"agent_chat":true}"#).unwrap();
+        assert!(prefs.omp_terminal_fullscreen);
+        prefs.omp_terminal_fullscreen = false;
+        let saved = serde_json::to_vec(&prefs).unwrap();
+        let restored: Preferences = serde_json::from_slice(&saved).unwrap();
+        assert!(!restored.omp_terminal_fullscreen);
+        assert!(restored.agent_chat);
     }
 
     #[test]

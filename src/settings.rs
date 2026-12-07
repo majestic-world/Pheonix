@@ -111,6 +111,24 @@ fn choice(
         )
 }
 
+fn preference_switch(
+    id: impl Into<ElementId>,
+    label: impl Into<SharedString>,
+    on: bool,
+    active_color: u32,
+) -> Stateful<Div> {
+    let p = palette();
+    div().id(id).role(Role::Switch).aria_label(label)
+        .aria_toggled(if on { Toggled::True } else { Toggled::False })
+        .tab_index(0).cursor_pointer().px(px(5.)).py(px(5.)).rounded(px(7.))
+        .flex().items_center()
+        .hover(|s| s.bg(rgb(palette().raised))).focus_visible(|s| s.bg(rgb(palette().focus)))
+        .child(div().w(px(30.)).h(px(17.)).flex_none().rounded_full().px(px(3.))
+            .flex().items_center().when(on, |s| s.justify_end())
+            .bg(rgb(if on { active_color } else { p.selected }))
+            .child(div().size(px(11.)).rounded_full().bg(rgb(if on { p.panel } else { p.muted }))))
+}
+
 impl Phoenix {
     pub fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         self.settings = true;

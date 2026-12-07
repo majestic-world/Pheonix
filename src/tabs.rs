@@ -198,6 +198,21 @@ impl Phoenix {
     pub(crate) fn session(&self) -> Option<&Session> {
         self.current_tab()?.as_terminal().map(|(_, s)| s)
     }
+
+    pub(crate) fn sync_terminal_focus(&mut self, window: &Window) {
+        let next = (window.is_window_active() && self.focus.is_focused(window)
+            && !self.settings && !self.launcher_open && self.session().is_some()).then_some(self.active);
+        if next == self.focused_terminal { return; }
+        if let Some(old) = std::mem::replace(&mut self.focused_terminal, next)
+            && let Some((_, session)) = self.tab_groups().flat_map(|(_, tabs)| tabs)
+                .find(|tab| tab.id == old).and_then(Tab::as_terminal)
+        {
+            session.report_focus(false);
+        }
+        if next.is_some() && let Some(session) = self.session() {
+            session.report_focus(true);
+        }
+    }
     pub(crate) fn tab_groups(&self) -> impl Iterator<Item = (&Path, &[Tab])> {
         std::iter::once((self.directory.as_path(), self.tabs.as_slice()))
             .chain(self.parked.iter().map(|(dir, group)| (dir.as_path(), group.items.as_slice())))
@@ -364,6 +379,7 @@ impl Phoenix {
         } else {
             w.focus(if self.session().is_some() { &self.focus } else { &self.workspace_focus }, cx);
         }
+        self.sync_terminal_focus(w);
         cx.notify();
     }
     pub(crate) fn close_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
