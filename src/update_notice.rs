@@ -3,8 +3,38 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::scroll::ScrollableElement;
 use std::{path::PathBuf, time::{Duration, Instant}};
 
+/// Between two requests to GitHub, so repeated checks never flood the repository.
+pub(crate) const CHECK_INTERVAL: Duration = Duration::from_secs(10);
+
 #[derive(Default)]
-pub(crate) struct UpdateNotice(Option<Pending>);
+pub(crate) struct UpdateNotice {
+    pending: Option<Pending>,
+    checking: bool,
+    last_request: Option<Instant>,
+    checked: Option<Checked>,
+}
+
+/// What the last check found.
+pub(crate) enum Checked {
+    Current,
+    Available(Update),
+    Failed(String),
+}
+
+impl UpdateNotice {
+    pub(crate) fn checking(&self) -> bool {
+        self.checking
+    }
+
+    pub(crate) fn checked(&self) -> Option<&Checked> {
+        self.checked.as_ref()
+    }
+
+    /// How long until the next request may go out.
+    pub(crate) fn wait(&self) -> Duration {
+        self.last_request.map_or(Duration::ZERO, |at| CHECK_INTERVAL.saturating_sub(at.elapsed()))
+    }
+}
 
 struct Pending {
     release: Update,
@@ -29,16 +59,51 @@ impl Phase {
 }
 
 impl Phoenix {
+    /// Ask GitHub for a newer release, at most once per `CHECK_INTERVAL`.
     pub(crate) fn check_for_update(&mut self, cx: &mut Context<Self>) {
+        if self.update_notice.checking || !self.update_notice.wait().is_zero() {
+            return;
+        }
+        self.update_notice.checking = true;
+        self.update_notice.last_request = Some(Instant::now());
         let task = cx.background_spawn(async { updater::check() });
         cx.spawn(async move |this, cx| {
-            if let Some(release) = task.await {
-                let _ = this.update(cx, |app, cx| {
-                    app.update_notice.0 = Some(Pending { release, phase: Phase::Offered });
-                    cx.notify();
+            let result = task.await;
+            let _ = this.update(cx, |app, cx| {
+                let notice = &mut app.update_notice;
+                notice.checking = false;
+                notice.checked = Some(match result {
+                    Ok(Some(release)) => {
+                        if notice.pending.is_none() {
+                            notice.pending = Some(Pending { release: release.clone(), phase: Phase::Offered });
+                        }
+                        Checked::Available(release)
+                    }
+                    Ok(None) => Checked::Current,
+                    Err(error) => Checked::Failed(format!("{error:#}")),
                 });
+                cx.notify();
+            });
+            // Count the wait down in view, then enable the button again.
+            loop {
+                cx.background_executor().timer(Duration::from_secs(1)).await;
+                let Ok(waiting) = this.update(cx, |app, cx| {
+                    cx.notify();
+                    !app.update_notice.wait().is_zero()
+                }) else { return };
+                if !waiting { return; }
             }
         }).detach();
+        cx.notify();
+    }
+
+    /// Install a release the settings page found, bringing back its notice if dismissed.
+    pub(crate) fn install_checked_update(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let notice = &mut self.update_notice;
+        if notice.pending.is_none() && let Some(Checked::Available(release)) = &notice.checked {
+            notice.pending = Some(Pending { release: release.clone(), phase: Phase::Offered });
+        }
+        self.accept_update(w, cx);
     }
 
     fn update_covered(&self, cx: &App) -> bool {
@@ -46,16 +111,16 @@ impl Phoenix {
     }
 
     pub(crate) fn render_update_notice(&self, cx: &Context<Self>) -> Option<Div> {
-        let pending = self.update_notice.0.as_ref()?;
+        let pending = self.update_notice.pending.as_ref()?;
         if self.update_covered(cx) { return None; }
         Some(card(&pending.release.version, pending.release.size, &pending.phase,
             cx.listener(|app, _, w, cx| app.accept_update(w, cx)),
-            cx.listener(|app, _, _, cx| { app.update_notice.0 = None; cx.notify(); })))
+            cx.listener(|app, _, _, cx| { app.update_notice.pending = None; cx.notify(); })))
     }
 
     fn accept_update(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if self.update_covered(cx) { return; }
-        let Some(pending) = &mut self.update_notice.0 else { return };
+        let Some(pending) = &mut self.update_notice.pending else { return };
         if pending.phase.installer().is_some() {
             self.confirm_exit_then(w, cx, |app, _, cx| app.launch_update(cx));
             return;
@@ -79,7 +144,7 @@ impl Phoenix {
         cx.spawn_in(w, async move |this, cx| {
             while let Ok(received) = rx.recv().await {
                 let visible = this.update_in(cx, |app, _, cx| {
-                    if let Some(Pending { phase: Phase::Downloading(bytes), .. }) = &mut app.update_notice.0 {
+                    if let Some(Pending { phase: Phase::Downloading(bytes), .. }) = &mut app.update_notice.pending {
                         *bytes = received;
                         cx.notify();
                         true
@@ -92,7 +157,7 @@ impl Phoenix {
             let result = task.await;
             // The user may have dismissed the notice or closed the window during the download.
             let _ = this.update_in(cx, |app, w, cx| {
-                let Some(pending) = &mut app.update_notice.0 else { return };
+                let Some(pending) = &mut app.update_notice.pending else { return };
                 if !matches!(pending.phase, Phase::Downloading(_)) { return; }
                 let ready = result.is_ok();
                 pending.phase = match result {
@@ -106,7 +171,7 @@ impl Phoenix {
     }
 
     fn launch_update(&mut self, cx: &mut Context<Self>) {
-        let Some(pending) = &mut self.update_notice.0 else { return };
+        let Some(pending) = &mut self.update_notice.pending else { return };
         let Some(path) = pending.phase.installer().cloned() else { return };
         pending.phase = Phase::Launching;
         cx.notify();
@@ -116,7 +181,7 @@ impl Phoenix {
             let _ = this.update(cx, |app, cx| match result {
                 Ok(()) => cx.quit(),
                 Err(error) => {
-                    if let Some(pending) = &mut app.update_notice.0 {
+                    if let Some(pending) = &mut app.update_notice.pending {
                         pending.phase = Phase::Failed { reason: error.to_string().into(), installer: Some(path) };
                         cx.notify();
                     }

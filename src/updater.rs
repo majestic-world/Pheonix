@@ -11,8 +11,8 @@ use std::{
 use tempfile::Builder;
 use ureq::{Agent, http::StatusCode, tls::{RootCerts, TlsConfig, TlsProvider}};
 
-const LATEST: &str = "https://api.github.com/repos/majestic-world/Pheonix/releases/latest";
-const DOWNLOADS: &str = "https://github.com/majestic-world/Pheonix/releases/download";
+const LATEST: &str = "https://api.github.com/repos/majestic-world/Phoenix/releases/latest";
+const DOWNLOADS: &str = "https://github.com/majestic-world/Phoenix/releases/download";
 const ASSET: &str = "Phoenix.Installer.exe";
 
 #[derive(Clone)]
@@ -83,14 +83,26 @@ fn agent(timeout: Duration) -> Agent {
 }
 
 /// Blocking; call on a worker. Checking for an update must never interrupt startup.
-pub(crate) fn check() -> Option<Update> {
-    let mut response = agent(Duration::from_secs(10)).get(LATEST)
-        .header("Accept", "application/vnd.github+json").call().ok()?;
-    if response.status() != StatusCode::OK {
-        return None;
-    }
-    let bytes = response.body_mut().with_config().limit(1024 * 1024).read_to_vec().ok()?;
-    select(serde_json::from_slice(&bytes).ok()?, &Version::parse(env!("CARGO_PKG_VERSION")).ok()?)
+/// `Ok(None)`: no newer published release.
+pub(crate) fn check() -> Result<Option<Update>> {
+    let response = agent(Duration::from_secs(10)).get(LATEST)
+        .header("Accept", "application/vnd.github+json").call();
+    let mut response = match response {
+        Ok(response) => response,
+        // A repository without releases yet.
+        Err(ureq::Error::StatusCode(404)) => return Ok(None),
+        Err(ureq::Error::StatusCode(403 | 429)) => {
+            anyhow::bail!("O GitHub limitou as verificações. Tente de novo mais tarde.")
+        }
+        Err(ureq::Error::StatusCode(code)) => anyhow::bail!("O GitHub respondeu {code}."),
+        Err(error) => return Err(anyhow::Error::new(error).context("Não foi possível falar com o GitHub.")),
+    };
+    ensure!(response.status() == StatusCode::OK, "O GitHub respondeu {}.", response.status());
+    let bytes = response.body_mut().with_config().limit(1024 * 1024).read_to_vec()
+        .context("Não foi possível ler a resposta do GitHub.")?;
+    let release = serde_json::from_slice(&bytes).context("Resposta inesperada do GitHub.")?;
+    let current = Version::parse(env!("CARGO_PKG_VERSION"))?;
+    Ok(select(release, &current))
 }
 
 /// GitHub serves the official release file either directly or via its signed asset CDN.

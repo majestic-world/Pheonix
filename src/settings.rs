@@ -6,6 +6,7 @@ use crate::{
     Phoenix, TOOLS,
     shell::{self, Family},
     theme::*,
+    update_notice::Checked,
     workspace::{self, action, primary_action},
 };
 use gpui::{prelude::*, *};
@@ -169,6 +170,61 @@ impl Phoenix {
                 })));
         }
         modes
+    }
+
+    /// Below the agent interface: the installed version and a check for a newer one.
+    fn update_card(&self, cx: &Context<Self>) -> Div {
+        let p = palette();
+        let notice = &self.update_notice;
+        let (status, tone): (String, u32) = match notice.checked() {
+            _ if notice.checking() => ("Verificando no GitHub…".into(), p.muted),
+            None => ("Ainda não verificado nesta sessão.".into(), p.muted),
+            Some(Checked::Current) => ("Você está na versão mais recente.".into(), p.git_added),
+            Some(Checked::Available(release)) => (format!("A versão {} está disponível.", release.version), p.accent),
+            Some(Checked::Failed(reason)) => (reason.clone(), p.git_deleted),
+        };
+        let wait = notice.wait().as_secs_f32().ceil() as u64;
+        let check: SharedString = if notice.checking() {
+            "Verificando…".into()
+        } else if wait > 0 {
+            format!("Aguarde {wait} s").into()
+        } else {
+            "Verificar agora".into()
+        };
+        let available = matches!(notice.checked(), Some(Checked::Available(_)));
+        let idle = !notice.checking() && wait == 0;
+        card("Atualizações", "O Phoenix procura versões novas ao abrir. Entre duas verificações há um intervalo de 10 segundos.")
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                div()
+                                    .text_size(px(13.))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .child(concat!("Versão instalada: ", env!("CARGO_PKG_VERSION"))),
+                            )
+                            .child(div().id("update-status").role(Role::Status).aria_label(status.clone())
+                                .text_size(px(12.)).text_color(rgb(tone)).child(status)),
+                    )
+                    .when(available, |row| {
+                        row.child(primary_action("update-install", "Atualizar", cx.listener(|v, _, w, cx| {
+                            v.install_checked_update(w, cx)
+                        })))
+                    })
+                    .child(
+                        action("update-check", check, cx.listener(|v, _, _, cx| v.check_for_update(cx)))
+                            .when(!idle, |b| b.opacity(0.6).cursor_default()),
+                    ),
+            )
     }
 
     pub(crate) fn change_agent_access(
@@ -516,6 +572,7 @@ impl Phoenix {
                             ),
                     )
                     .child(self.agent_mode_card(cx))
+                    .child(self.update_card(cx))
                     .child(self.tools_card(scale, cx))
                     .child(self.powershell_card(cx))
                     .child(self.worktree_card(cx))
