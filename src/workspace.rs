@@ -17,7 +17,7 @@ use std::{
     path::{Path, PathBuf},
 };
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
     pub folders: Vec<PathBuf>,
@@ -25,6 +25,8 @@ pub struct Preferences {
     /// New agent tabs use the structured chat instead of their terminal UI.
     pub agent_chat: bool,
     pub(super) inspector_mode: crate::InspectorMode,
+    pub theme: AppearanceTheme,
+    pub ui_font: String,
     /// CLI identifiers, independent of display names and executable paths.
     pub full_access_agents: BTreeSet<String>,
     #[serde(deserialize_with = "read_programs")]
@@ -34,6 +36,23 @@ pub struct Preferences {
     pub worktree_root: Option<PathBuf>,
     /// The PowerShell family PowerShell tabs start; `None` prefers 7 when installed.
     pub powershell: Option<crate::shell::Family>,
+}
+
+impl Default for Preferences {
+    fn default() -> Self {
+        Self {
+            folders: Vec::new(),
+            current: None,
+            agent_chat: false,
+            inspector_mode: Default::default(),
+            theme: Default::default(),
+            ui_font: crate::settings::fonts::DEFAULT_FAMILY.into(),
+            full_access_agents: BTreeSet::new(),
+            programs: Default::default(),
+            worktree_root: None,
+            powershell: None,
+        }
+    }
 }
 
 // Tool slots are append-only: older profiles omit newer tools, which use PATH.
@@ -115,9 +134,9 @@ pub(crate) fn menu_entry(
 ) -> PopupMenuItem {
     let label = label.into();
     let (text, tint) = match entry {
-        Entry::Normal => (TEXT, MUTED),
-        Entry::Danger => (GIT_DELETED, GIT_DELETED),
-        Entry::Disabled => (FAINT, FAINT),
+        Entry::Normal => (palette().text, palette().muted),
+        Entry::Danger => (palette().git_deleted, palette().git_deleted),
+        Entry::Disabled => (palette().faint, palette().faint),
     };
     let shown = label.clone();
     PopupMenuItem::element(move |_, _| {
@@ -127,7 +146,6 @@ pub(crate) fn menu_entry(
             .gap(px(10.))
             .py(px(5.))
             .pr(px(12.))
-            .font_family(UI_FONT)
             .text_size(px(13.))
             .text_color(rgb(text))
             .child(svg().path(glyph).size(px(15.)).flex_none().text_color(rgb(tint)))
@@ -153,10 +171,10 @@ pub(crate) fn copyable(id: &'static str, label: impl Into<SharedString>, copied:
         // A text cursor tells it apart from buttons: the name is taken, as selectable text
         // would be. (GPUI on Windows has no copy cursor.)
         .cursor(CursorStyle::IBeam)
-        .hover(|s| s.bg(rgb(RAISED)))
+        .hover(|s| s.bg(rgb(palette().raised)))
         .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD).child(label.into()))
         .when(copied, |d| {
-            d.child(svg().path("icons/check.svg").size(px(13.)).flex_none().text_color(rgb(GIT_ADDED)))
+            d.child(svg().path("icons/check.svg").size(px(13.)).flex_none().text_color(rgb(palette().git_added)))
         })
 }
 
@@ -199,12 +217,11 @@ fn button(
         .border_1()
         .border_color(transparent_black())
         .rounded(px(8.))
-        .font_family(UI_FONT)
         .text_size(px(14.))
-        .text_color(rgb(TEXT))
+        .text_color(rgb(palette().text))
         .cursor_pointer()
         .hover(move |s| s.bg(rgb(hover)))
-        .focus_visible(|s| s.border_color(rgb(ACCENT)))
+        .focus_visible(|s| s.border_color(rgb(palette().accent)))
 }
 
 fn action_button(
@@ -220,7 +237,7 @@ fn action_button(
         .py(px(4.))
         .rounded(px(7.))
         .text_size(px(13.))
-        .border_color(rgb(LINE))
+        .border_color(rgb(palette().line))
         .bg(rgb(fill))
         .text_color(rgb(text))
         .on_click(on_click)
@@ -232,7 +249,7 @@ pub fn action(
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    action_button(id, label, on_click, (RAISED, TEXT, SELECTED))
+    action_button(id, label, on_click, (palette().raised, palette().text, palette().selected))
 }
 
 pub fn primary_action(
@@ -240,7 +257,7 @@ pub fn primary_action(
     label: impl Into<SharedString>,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> Stateful<Div> {
-    action_button(id, label, on_click, (ACCENT, PANEL, ACCENT_HOVER))
+    action_button(id, label, on_click, (palette().accent, palette().panel, palette().accent_hover))
 }
 
 fn nav_row(
@@ -248,22 +265,22 @@ fn nav_row(
     label: impl Into<SharedString>,
     selected: bool,
 ) -> Stateful<Div> {
-    button(id, label, RAISED)
+    button(id, label, palette().raised)
         .w_full()
         .flex_shrink_0()
         .min_h(px(34.))
         .gap(px(10.))
         .px(px(8.))
         .py(px(5.))
-        .text_color(rgb(if selected { TEXT } else { MUTED }))
-        .when(selected, |r| r.bg(rgb(SELECTED)))
+        .text_color(rgb(if selected { palette().text } else { palette().muted }))
+        .when(selected, |r| r.bg(rgb(palette().selected)))
 }
 
 fn section_title(label: &'static str) -> Div {
     div()
         .font_weight(FontWeight::MEDIUM)
         .text_size(px(13.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(palette().muted))
         .child(label)
 }
 
@@ -287,8 +304,8 @@ fn small_button(id: String, label: String, glyph: &'static str) -> Stateful<Div>
         .justify_center()
         .rounded(px(6.))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(LINE)))
-        .child(svg().path(glyph).size(px(14.)).text_color(rgb(MUTED)))
+        .hover(|s| s.bg(rgb(palette().line)))
+        .child(svg().path(glyph).size(px(14.)).text_color(rgb(palette().muted)))
 }
 
 /// The project's initial on a small tile; the accent marks the project that holds the
@@ -308,11 +325,11 @@ fn monogram(name: &str, active: bool) -> Div {
         .justify_center()
         .rounded(px(6.))
         .border_1()
-        .border_color(rgb(if active { ACCENT_SOFT } else { SELECTED }))
-        .bg(rgb(if active { ACCENT_SOFT } else { SELECTED }))
+        .border_color(rgb(if active { palette().accent_soft } else { palette().selected }))
+        .bg(rgb(if active { palette().accent_soft } else { palette().selected }))
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(if active { ACCENT } else { TEXT }))
+        .text_color(rgb(if active { palette().accent } else { palette().text }))
         .child(initial)
 }
 
@@ -330,7 +347,7 @@ fn guided(row: Stateful<Div>, selected: bool) -> Div {
                 .bottom_0()
                 .left_0()
                 .w(px(1.))
-                .bg(rgb(if selected { ACCENT } else { SELECTED })),
+                .bg(rgb(if selected { palette().accent } else { palette().selected })),
         )
         .child(row)
 }
@@ -351,8 +368,8 @@ fn live_count(sessions: usize) -> Div {
         .items_center()
         .gap(px(5.))
         .text_size(px(11.))
-        .text_color(rgb(MUTED))
-        .child(div().size(px(6.)).rounded_full().bg(rgb(GIT_ADDED)))
+        .text_color(rgb(palette().muted))
+        .child(div().size(px(6.)).rounded_full().bg(rgb(palette().git_added)))
         .child(sessions.to_string())
 }
 
@@ -376,7 +393,7 @@ fn dot_field() -> impl IntoElement {
         |bounds, _, window, _| {
             const STEP: f32 = 8.;
             const SIDE: f32 = 1.6;
-            const DOT: u32 = 0x9496a8 << 8 | 0x2e;
+            let dot = rgba(palette().rail_dot << 8 | 0x2e);
             let width = f32::from(bounds.size.width);
             let height = f32::from(bounds.size.height);
             let mut y = STEP / 2.;
@@ -389,7 +406,7 @@ fn dot_field() -> impl IntoElement {
                                 bounds.origin + point(px(x - SIDE / 2.), px(y - SIDE / 2.)),
                                 size(px(SIDE), px(SIDE)),
                             ),
-                            rgba(DOT),
+                            dot,
                         )
                         .corner_radii(px(SIDE / 2.)),
                     );
@@ -542,7 +559,7 @@ impl Phoenix {
     }
 
     fn projects(&self, cx: &Context<Self>) -> Div {
-        let add = button("add", "Adicionar projeto", RAISED)
+        let add = button("add", "Adicionar projeto", palette().raised)
             .size(px(24.))
             .flex_none()
             .justify_center()
@@ -551,7 +568,7 @@ impl Phoenix {
                 svg()
                     .path("icons/plus.svg")
                     .size(px(14.))
-                    .text_color(rgb(MUTED)),
+                    .text_color(rgb(palette().muted)),
             )
             .tooltip(|w, cx| Tooltip::new("Adicionar projeto").build(w, cx))
             .on_click(cx.listener(|v, _, w, cx| v.add_project(w, cx)));
@@ -567,14 +584,14 @@ impl Phoenix {
         );
         if self.prefs.folders.is_empty() {
             projects = projects.child(
-                button("add-first", "Adicionar projeto", RAISED)
+                button("add-first", "Adicionar projeto", palette().raised)
                     .w_full()
                     .h(px(32.))
                     .gap(px(9.))
                     .px(px(8.))
                     .rounded(px(7.))
                     .text_size(px(13.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .on_click(cx.listener(|v, _, w, cx| v.add_project(w, cx)))
                     .child(
                         div()
@@ -585,12 +602,12 @@ impl Phoenix {
                             .justify_center()
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(palette().line))
                             .child(
                                 svg()
                                     .path("icons/folder-plus.svg")
                                     .size(px(13.))
-                                    .text_color(rgb(FAINT)),
+                                    .text_color(rgb(palette().faint)),
                             ),
                     )
                     .child("Adicionar projeto"),
@@ -655,7 +672,7 @@ impl Phoenix {
         }
         let id = format!("project-{i}");
         let toggle = root.to_path_buf();
-        let header = button(id.clone(), format!("Projeto: {name}"), RAISED)
+        let header = button(id.clone(), format!("Projeto: {name}"), palette().raised)
             .group(id.clone())
             .aria_expanded(open)
             .w_full()
@@ -678,7 +695,7 @@ impl Phoenix {
                     .min_w_0()
                     .truncate()
                     .font_weight(FontWeight::MEDIUM)
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .child(name.clone()),
             )
             // Collapsed rows hide their sessions, so the header carries the total.
@@ -713,7 +730,7 @@ impl Phoenix {
                                 "icons/chevron-right.svg"
                             })
                             .size(px(12.))
-                            .text_color(rgb(MUTED)),
+                            .text_color(rgb(palette().muted)),
                     ),
             );
         let header = header.context_menu({
@@ -861,7 +878,7 @@ impl Phoenix {
             }
         };
         let target = path.to_path_buf();
-        button(id.clone(), label, RAISED)
+        button(id.clone(), label, palette().raised)
             .group(id)
             .w_full()
             .h(px(28.))
@@ -870,8 +887,8 @@ impl Phoenix {
             .px(px(8.))
             .rounded(px(7.))
             .text_size(px(13.))
-            .text_color(rgb(if selected { TEXT } else { MUTED }))
-            .when(selected, |r| r.bg(rgb(SELECTED)))
+            .text_color(rgb(if selected { palette().text } else { palette().muted }))
+            .when(selected, |r| r.bg(rgb(palette().selected)))
             .aria_description(described(&full, sessions))
             .aria_selected(selected)
             .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
@@ -881,7 +898,7 @@ impl Phoenix {
                     .path(glyph)
                     .size(px(13.))
                     .flex_none()
-                    .text_color(rgb(if selected { ACCENT } else { MUTED })),
+                    .text_color(rgb(if selected { palette().accent } else { palette().muted })),
             )
             .child(div().flex_1().min_w_0().truncate().child(title))
             .when(sessions > 0, |r| r.child(live_count(sessions)))
@@ -899,12 +916,12 @@ impl Phoenix {
             let detail = div()
                 .flex_1()
                 .min_w_0()
-                .child(div().truncate().text_color(rgb(TEXT)).child(name))
+                .child(div().truncate().text_color(rgb(palette().text)).child(name))
                 .child(
                     div()
                         .truncate()
                         .text_size(px(12.))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(palette().faint))
                         .child(file),
                 );
             let pick = nav_row(
@@ -962,7 +979,7 @@ impl Phoenix {
 
     pub fn workspace_bar(&self, cx: &Context<Self>) -> Div {
         let open = self.settings;
-        let settings = button("settings", "Preferências", RAISED)
+        let settings = button("settings", "Preferências", palette().raised)
             .aria_selected(open)
             .aria_description("Atalho: Ctrl+,")
             .w_full()
@@ -971,15 +988,15 @@ impl Phoenix {
             .px(px(8.))
             .rounded(px(7.))
             .text_size(px(13.))
-            .text_color(rgb(if open { TEXT } else { MUTED }))
-            .when(open, |r| r.bg(rgb(SELECTED)))
+            .text_color(rgb(if open { palette().text } else { palette().muted }))
+            .when(open, |r| r.bg(rgb(palette().selected)))
             .on_click(cx.listener(|v, _, w, cx| v.toggle_settings(w, cx)))
             .child(
                 svg()
                     .path("icons/settings.svg")
                     .size(px(15.))
                     .flex_none()
-                    .text_color(rgb(if open { ACCENT } else { MUTED })),
+                    .text_color(rgb(if open { palette().accent } else { palette().muted })),
             )
             .child(div().flex_1().child("Preferências"))
             .child(
@@ -988,9 +1005,9 @@ impl Phoenix {
                     .px(px(5.))
                     .rounded(px(4.))
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(palette().line))
                     .text_size(px(11.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(palette().faint))
                     .child("Ctrl+,"),
             );
         div()
@@ -1000,9 +1017,8 @@ impl Phoenix {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(FRAME))
-            .text_color(rgb(TEXT))
-            .font_family(UI_FONT)
+            .bg(rgb(palette().frame))
+            .text_color(rgb(palette().text))
             .text_size(px(14.))
             .relative()
             .child(dot_field())
@@ -1023,9 +1039,9 @@ impl Phoenix {
                 // Solid footer: the dot field would otherwise run behind the label.
                 div()
                     .flex_shrink_0()
-                    .bg(rgb(FRAME))
+                    .bg(rgb(palette().frame))
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(palette().line))
                     .px(px(6.))
                     // The window's 8px bottom margin sits below; this centers the button
                     // between the divider and the window edge.
@@ -1040,6 +1056,22 @@ impl Phoenix {
 mod tests {
     use super::Preferences;
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn appearance_survives_restarting_and_old_profiles_keep_the_original_defaults() {
+        let mut prefs: Preferences = serde_json::from_str(r#"{"agent_chat":true}"#).unwrap();
+        assert_eq!(prefs.theme.name(), "Phoenix Escuro");
+        assert_eq!(prefs.ui_font, "Inter");
+        for theme in crate::theme::AppearanceTheme::ALL {
+            prefs.theme = theme;
+            prefs.ui_font = "JetBrains Mono".into();
+            let saved = serde_json::to_vec(&prefs).unwrap();
+            let reopened: Preferences = serde_json::from_slice(&saved).unwrap();
+            assert_eq!(reopened.theme, theme);
+            assert_eq!(reopened.ui_font, "JetBrains Mono");
+            assert!(reopened.agent_chat);
+        }
+    }
 
     #[test]
     fn chat_mode_is_opt_in_and_persists_for_new_sessions() {

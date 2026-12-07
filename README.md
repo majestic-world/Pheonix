@@ -24,7 +24,8 @@ O Rustup usa a versão indicada em `rust-toolchain.toml`. Git for Windows é nec
   - **PowerShell**: escolha entre PowerShell 7 e Windows PowerShell 5.1, com a versão e o caminho de cada um. A escolha é pela família e o executável é procurado a cada nova aba, então atualizar de 7.5 para 7.6 não exige nada. Sem o 7 instalado, um alerta oferece o download e o comando `winget`; sem escolha, o Phoenix usa o 7 quando existe. Se a família escolhida sumir, a aba abre com a outra e avisa.
   - **Worktrees**: a pasta das novas worktrees (`%USERPROFILE%\phoenix` por padrão).
   - **Caminhos CLI**: o executável de cada ferramenta, ou `PATH`.
-  - **Tema**: por enquanto só o escuro; os outros aparecem como "Em breve".
+  - **Tema**: escolha entre seis paletas para a janela, os painéis e o terminal. **Phoenix Escuro** continua sendo o padrão.
+  - **Fonte do app**: **Inter** (padrão) e **JetBrains Mono** acompanham o Phoenix. Também é possível escolher uma família instalada no sistema. A escolha vale para a interface e o código, inclusive em arquivos já abertos; só o terminal mantém a fonte fixa para preservar a grade.
 
   As preferências ficam em `%LOCALAPPDATA%\Phoenix IDE\projects.json`. Reabrir o Phoenix não relança processos.
 - No campo do chat, digite `/` no início ou depois de um espaço para buscar sugestões do agente, por exemplo `use a skill /`. `/config` e `/skills` são comandos locais e só aparecem no início. Use `@` para buscar arquivos do projeto e inserir o caminho no texto, sem anexar o conteúdo. As setas navegam, `Tab` ou `Enter` escolhem a sugestão, e `Esc` fecha a lista sem alterar o rascunho. Depois de escolher, `Enter` envia a mensagem.

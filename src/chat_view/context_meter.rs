@@ -1,6 +1,6 @@
 use crate::{
     chat::context_summary,
-    theme::{ACCENT, GIT_DELETED, GIT_MODIFIED, SELECTED},
+    theme::palette,
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{progress::ProgressCircle, tooltip::Tooltip};
@@ -69,11 +69,11 @@ impl ContextMeter {
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx));
         if let Some(pct) = self.percent {
             let color = if pct >= 95. {
-                GIT_DELETED
+                palette().git_deleted
             } else if pct >= 80. {
-                GIT_MODIFIED
+                palette().git_modified
             } else {
-                ACCENT
+                palette().accent
             };
             base.child(
                 ProgressCircle::new("context-occupancy")
@@ -90,7 +90,7 @@ impl ContextMeter {
                         .size(diameter)
                         .rounded_full()
                         .border_2()
-                        .border_color(rgb(SELECTED)),
+                        .border_color(rgb(palette().selected)),
                 )
         }
     }

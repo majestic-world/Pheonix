@@ -1,5 +1,5 @@
 use super::{ChatView, mention_files::ProjectFiles};
-use crate::{chat::ChatCommand, theme::{ACCENT, FAINT, GIT_MODIFIED, GIT_RENAMED, LINE, MUTED, SELECTED, TEXT}};
+use crate::{chat::ChatCommand, theme::palette};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     input::{Enter, Escape, IndentInline, InlineToken, InlineTokenContext, InlineTokenSpan, InputToken, MoveDown, MoveUp, Rope},
@@ -88,8 +88,8 @@ fn mention(path: &str) -> String {
 pub(super) fn draft_token(context: &InlineTokenContext, _: &mut Window, _: &mut App) -> InputToken {
     let token = InputToken::new(context);
     let tint = match context.token().id().as_bytes().first() {
-        Some(b'@') => GIT_RENAMED,
-        Some(b'/' | b'$') => GIT_MODIFIED,
+        Some(b'@') => palette().git_renamed,
+        Some(b'/' | b'$') => palette().git_modified,
         _ => return token, // Image attachments retain their native appearance.
     };
     token.text_color(rgb(tint)).font_weight(FontWeight::MEDIUM).px_0().border_0()
@@ -405,11 +405,11 @@ impl ChatView {
         let count = self.completion.rows.len();
         let height = px(count.min(6) as f32 * ROW_HEIGHT).min(w.viewport_size().height * 0.32);
         Some(div().id("composer-completions").role(Role::Group).aria_label(title)
-            .flex().flex_col().w_full().min_w_0().border_b_1().border_color(rgb(LINE)).pb(px(5.))
+            .flex().flex_col().w_full().min_w_0().border_b_1().border_color(rgb(palette().line)).pb(px(5.))
             .child(div().flex().justify_between().items_center().px(px(6.)).py(px(3.))
-                .text_size(px(11.)).text_color(rgb(MUTED)).child(title)
-                .child(div().text_color(rgb(FAINT)).child("↑ ↓ navegar · Tab inserir · Esc fechar")))
-            .when(count == 0, |d| d.child(div().px(px(6.)).py(px(4.)).text_size(px(12.)).text_color(rgb(MUTED)).child(empty)))
+                .text_size(px(11.)).text_color(rgb(palette().muted)).child(title)
+                .child(div().text_color(rgb(palette().faint)).child("↑ ↓ navegar · Tab inserir · Esc fechar")))
+            .when(count == 0, |d| d.child(div().px(px(6.)).py(px(4.)).text_size(px(12.)).text_color(rgb(palette().muted)).child(empty)))
             .when(count > 0, |d| d.child(uniform_list("composer-matches", count,
                 cx.processor(|v, range: Range<usize>, _, cx| range.filter_map(|ix| v.completion_row(ix, cx)).collect()))
                 .w_full().h(height).track_scroll(&self.completion.scroll))))
@@ -421,9 +421,9 @@ impl ChatView {
         let revision = self.completion.revision;
         Some(div().id(("composer-match", ix)).role(Role::Button).aria_label(row.title.clone()).aria_selected(selected)
             .h(px(ROW_HEIGHT)).w_full().min_w_0().flex().items_center().gap(px(8.)).px(px(7.)).rounded(px(5.))
-            .cursor_pointer().when(selected, |d| d.bg(rgb(SELECTED))).hover(|d| d.bg(rgb(SELECTED)))
-            .child(div().flex_shrink_0().max_w_full().truncate().text_size(px(13.)).text_color(rgb(if selected { ACCENT } else { TEXT })).child(row.title.clone()))
-            .when(!row.detail.is_empty(), |d| d.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(MUTED)).child(row.detail.clone())))
+            .cursor_pointer().when(selected, |d| d.bg(rgb(palette().selected))).hover(|d| d.bg(rgb(palette().selected)))
+            .child(div().flex_shrink_0().max_w_full().truncate().text_size(px(13.)).text_color(rgb(if selected { palette().accent } else { palette().text })).child(row.title.clone()))
+            .when(!row.detail.is_empty(), |d| d.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(palette().muted)).child(row.detail.clone())))
             .tooltip({
                 let title = row.title.clone();
                 move |w, cx| Tooltip::new(title.clone()).build(w, cx)

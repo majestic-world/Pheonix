@@ -4,8 +4,6 @@
 use crate::theme::*;
 use gpui::{prelude::*, *};
 
-const DANGER: u32 = 0xc94a3f;
-const DANGER_HOVER: u32 = 0xd95b50;
 
 struct Pending {
     title: SharedString,
@@ -87,29 +85,29 @@ fn button(id: &'static str, label: SharedString) -> Stateful<Div> {
 pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
     let pending = cx.global::<Modal>().0.as_ref()?;
     let (badge, glyph, tint) = if pending.destructive {
-        (0x3a1f1d, "icons/triangle-alert.svg", 0xf0907f)
+        (palette().danger_badge, "icons/triangle-alert.svg", palette().danger_ink)
     } else {
-        (ACCENT_SOFT, "icons/info.svg", ACCENT)
+        (palette().accent_soft, "icons/info.svg", palette().accent)
     };
     let confirm = button("modal-confirm", pending.action.clone())
         .on_click(|_, w, cx| close(true, w, cx))
         .map(|b| {
             if pending.destructive {
-                b.bg(rgb(DANGER))
+                b.bg(rgb(palette().danger_fill))
                     .text_color(rgb(0xffffff))
-                    .hover(|s| s.bg(rgb(DANGER_HOVER)))
+                    .hover(|s| s.bg(rgb(palette().danger_hover)))
             } else {
-                b.bg(rgb(ACCENT))
-                    .text_color(rgb(PANEL))
-                    .hover(|s| s.bg(rgb(ACCENT_HOVER)))
+                b.bg(rgb(palette().accent))
+                    .text_color(rgb(palette().panel))
+                    .hover(|s| s.bg(rgb(palette().accent_hover)))
             }
         });
     let cancel = button("modal-cancel", "Cancelar".into())
         .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(SELECTED))
-        .text_color(rgb(TEXT))
-        .hover(|s| s.bg(rgb(0x2f3038)))
+        .border_color(rgb(palette().line))
+        .bg(rgb(palette().selected))
+        .text_color(rgb(palette().text))
+        .hover(|s| s.bg(rgb(palette().selected_hover)))
         .on_click(|_, w, cx| close(false, w, cx));
     let dialog = div()
         .id("modal")
@@ -135,8 +133,8 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
         .flex_col()
         .rounded(px(14.))
         .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(RAISED))
+        .border_color(rgb(palette().line))
+        .bg(rgb(palette().raised))
         .shadow_lg()
         .child(
             div()
@@ -165,14 +163,14 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
                             div()
                                 .text_size(px(16.))
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .text_color(rgb(TEXT))
+                                .text_color(rgb(palette().text))
                                 .child(pending.title.clone()),
                         )
                         .child(
                             div()
                                 .text_size(px(13.))
                                 .line_height(px(20.))
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(palette().muted))
                                 .child(pending.detail.clone()),
                         ),
                 ),
@@ -197,7 +195,7 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
             .items_center()
             .justify_center()
             .p_4()
-            .bg(rgba(0x05050799))
+            .bg(rgba(palette().scrim))
             .child(dialog),
     )
 }

@@ -100,10 +100,10 @@ impl Phoenix {
                 }
             }))
             .relative().occlude().w_full().max_w(px(536.)).min_h_0()
-            .rounded(px(16.)).overflow_hidden().border_1().border_color(rgb(SELECTED))
-            .bg(rgb(PANEL)).shadow_lg().child(popover.view.clone());
+            .rounded(px(16.)).overflow_hidden().border_1().border_color(rgb(palette().selected))
+            .bg(rgb(palette().panel)).shadow_lg().child(popover.view.clone());
         Some(div().id("resources-scrim").absolute().inset_0().occlude().flex()
-            .items_center().justify_center().p_3().bg(rgba(0x05050799))
+            .items_center().justify_center().p_3().bg(rgba(palette().scrim))
             .child(outside).child(dialog))
     }
 }

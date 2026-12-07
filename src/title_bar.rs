@@ -54,7 +54,7 @@ fn control(
         .items_center()
         .justify_center()
         .window_control_area(area)
-        .hover(move |d| d.bg(rgb(if close { CLOSE_HOVER } else { RAISED })))
+        .hover(move |d| d.bg(rgb(if close { CLOSE_HOVER } else { palette().raised })))
         .on_a11y_action(AccessibleAction::Click, move |_, window, _| {
             system_command(window, command)
         })
@@ -62,9 +62,9 @@ fn control(
             svg()
                 .path(glyph)
                 .size(px(if close { 15. } else { 13. }))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(palette().muted))
                 .group_hover(id, move |s| {
-                    s.text_color(rgb(if close { 0xffffff } else { TEXT }))
+                    s.text_color(rgb(if close { 0xffffff } else { palette().text }))
                 }),
         )
 }
@@ -88,22 +88,22 @@ impl Phoenix {
             .gap(px(10.))
             .pl(px(20.))
             .window_control_area(WindowControlArea::Drag)
-            .child(crate::art::mark(1.5, (!active).then_some(FAINT)))
+            .child(crate::art::mark(1.5, (!active).then_some(palette().faint)))
             .child(
                 div()
                     .flex_none()
                     .text_size(px(13.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(if active { TEXT } else { MUTED }))
+                    .text_color(rgb(if active { palette().text } else { palette().muted }))
                     .child("Phoenix"),
             )
-            .child(div().flex_none().text_color(rgb(FAINT)).child("/"))
+            .child(div().flex_none().text_color(rgb(palette().faint)).child("/"))
             .child(
                 div()
                     .min_w_0()
                     .truncate()
                     .text_size(px(13.))
-                    .text_color(rgb(if active { MUTED } else { FAINT }))
+                    .text_color(rgb(if active { palette().muted } else { palette().faint }))
                     .child(project),
             );
         let resize = if window.is_maximized() {
@@ -127,7 +127,7 @@ impl Phoenix {
             .flex_none()
             .flex()
             .h(px(HEIGHT))
-            .bg(rgb(FRAME))
+            .bg(rgb(palette().frame))
             .child(caption)
             .child(control(
                 "caption-minimize",

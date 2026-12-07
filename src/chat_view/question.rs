@@ -1,6 +1,6 @@
 use std::{ops::Range, rc::Rc};
 
-use crate::theme::MUTED;
+use crate::theme::palette;
 use gpui::{prelude::*, *};
 use gpui_kit::component::scroll::Scrollbar;
 
@@ -76,7 +76,7 @@ impl RequestText {
                             .pr(px(12.))
                             .text_size(px(12.))
                             .line_height(px(17.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(SharedString::from(&source[pages[i].clone()]))
                             .into_any_element()
                     })

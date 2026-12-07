@@ -14,9 +14,6 @@ use gpui_kit::component::{
 };
 use std::ops::Range;
 
-/// Commits no remote has yet, in the warm tone Orca gives its push count.
-pub(super) const UNPUSHED: u32 = 0xe8a35a;
-
 /// File rows of an opened commit get ids clear of the commit rows.
 const FILE_IDS: usize = 1 << 20;
 
@@ -99,7 +96,7 @@ impl Review {
                         .flex()
                         .items_center()
                         .text_size(px(12.))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(palette().faint))
                         .child(*text)
                         .into_any_element(),
                 ),
@@ -111,7 +108,7 @@ impl Review {
         let commit = &history[index];
         let open = self.open_commit.as_deref() == Some(commit.sha.as_str());
         let (first, last) = (index == 0, index + 1 == history.len());
-        let dot = if commit.local { UNPUSHED } else { ACCENT };
+        let dot = if commit.local { palette().unpushed } else { palette().accent };
         let tip: SharedString = format!(
             "{}\n{} <{}>\n{} · {}{}",
             commit.subject,
@@ -136,7 +133,7 @@ impl Review {
                     .w(px(1.))
                     .top(px(if first { 13. } else { 0. }))
                     .bottom(px(if last { 13. } else { 0. }))
-                    .bg(rgb(0x3b3c48)),
+                    .bg(rgb(palette().graph_line)),
             )
             .child(
                 div()
@@ -147,7 +144,7 @@ impl Review {
                     .rounded_full()
                     .border_2()
                     .border_color(rgb(dot))
-                    .bg(rgb(if first { PANEL } else { dot })),
+                    .bg(rgb(if first { palette().panel } else { dot })),
             );
         let refs = commit.refs.iter().take(2).map(|name| {
             let remote = name.contains('/') && !name.starts_with("tag: ");
@@ -158,8 +155,8 @@ impl Review {
                 .px(px(6.))
                 .rounded_full()
                 .text_size(px(11.))
-                .bg(rgb(if remote { RAISED } else { ACCENT_SOFT }))
-                .text_color(rgb(if remote { MUTED } else { ACCENT }))
+                .bg(rgb(if remote { palette().raised } else { palette().accent_soft }))
+                .text_color(rgb(if remote { palette().muted } else { palette().accent }))
                 .child(name.clone())
         });
         let (sha, subject) = (commit.sha.clone(), commit.subject.clone());
@@ -177,8 +174,8 @@ impl Review {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .when(open, |d| d.bg(rgb(RAISED)))
-            .hover(|s| s.bg(rgb(RAISED)))
+            .when(open, |d| d.bg(rgb(palette().raised)))
+            .hover(|s| s.bg(rgb(palette().raised)))
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |v, _, _, cx| v.toggle_commit(index, cx)))
             .child(graph)
@@ -187,7 +184,7 @@ impl Review {
                     .min_w_0()
                     .flex_shrink(1.)
                     .truncate()
-                    .text_color(rgb(TEXT))
+                    .text_color(rgb(palette().text))
                     .when(first, |d| d.font_weight(FontWeight::MEDIUM))
                     .child(commit.subject.clone()),
             )
@@ -198,7 +195,7 @@ impl Review {
                     .max_w(relative(0.35))
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(palette().faint))
                     .child(commit.author.clone()),
             )
             .child(div().flex_1())
@@ -209,7 +206,7 @@ impl Review {
                         .path("icons/arrow-up.svg")
                         .size(px(12.))
                         .flex_none()
-                        .text_color(rgb(UNPUSHED)),
+                        .text_color(rgb(palette().unpushed)),
                 )
             })
             .context_menu(move |menu: PopupMenu, _, _| {
@@ -253,9 +250,9 @@ impl Review {
             .items_center()
             .gap(px(6.))
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().line))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(RAISED)))
+            .hover(|s| s.bg(rgb(palette().raised)))
             .on_click(cx.listener(|v, _, _, cx| {
                 if !v.collapsed.remove(&Section::History) {
                     v.collapsed.insert(Section::History);
@@ -272,13 +269,13 @@ impl Review {
                     IconName::ChevronDown
                 })
                 .size(px(13.))
-                .text_color(rgb(MUTED)),
+                .text_color(rgb(palette().muted)),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(Section::History.title()),
             )
             .child(div().flex_1())
@@ -295,14 +292,14 @@ impl Review {
                         .gap(px(2.))
                         .text_size(px(12.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         .aria_label(label.clone())
                         .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
                         .child(
                             svg()
                                 .path("icons/arrow-up.svg")
                                 .size(px(12.))
-                                .text_color(rgb(UNPUSHED)),
+                                .text_color(rgb(palette().unpushed)),
                         )
                         .child(local.to_string()),
                 )

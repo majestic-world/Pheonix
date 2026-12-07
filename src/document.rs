@@ -3,12 +3,12 @@
 //! Markdown files open formatted, with a switch to the editor.
 use crate::{
     files::{Kind, guard_folders, kind, reason, write_text},
-    theme::{FAINT, LINE, MUTED, PANEL, TEXT, UI_FONT},
+    theme::palette,
     workspace::{action, primary_action},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Rope,
+    ActiveTheme, Icon, IconName, Rope, ThemeMode,
     highlighter::{HighlightTheme, Language, SyntaxHighlighter},
     input::{Editor, EditorState, InputEvent},
     text::TextView,
@@ -28,7 +28,6 @@ actions!(document, [SaveDocument]);
 const PREVIEW_BYTES: usize = 16 * 1024;
 /// Larger files open as a read-only preview; the editor stays responsive below this size.
 const EDIT_BYTES: u64 = 1024 * 1024;
-const WARNING: u32 = 0xeacb9e;
 
 enum DocumentBody {
     Notice(&'static str),
@@ -36,8 +35,22 @@ enum DocumentBody {
         text: SharedString,
         numbers: SharedString,
         highlights: Vec<(Range<usize>, HighlightStyle)>,
+        syntax_mode: ThemeMode,
         truncated: bool,
     },
+}
+
+impl DocumentBody {
+    /// Large file previews cache resolved spans. Refresh only when their syntax scheme
+    /// changes, including if a background read completed after a theme switch.
+    fn recolor(&mut self, path: &Path, theme: &HighlightTheme) {
+        if let Self::Text { text, highlights, syntax_mode, .. } = self
+            && *syntax_mode != theme.appearance
+        {
+            *highlights = document_highlights(path, text, theme);
+            *syntax_mode = theme.appearance;
+        }
+    }
 }
 
 /// The highlighter language for `path`, by extension.
@@ -148,6 +161,7 @@ fn read_document(root: &Path, path: &Path, theme: &HighlightTheme) -> io::Result
     Ok(DocumentBody::Text {
         numbers: numbers.into(),
         highlights: document_highlights(path, &text, theme),
+        syntax_mode: theme.appearance,
         text: text.into(),
         truncated,
     })
@@ -341,7 +355,7 @@ impl Document {
             DocumentBody::Notice(note) => div()
                 .p_3()
                 .text_size(px(13.))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(palette().muted))
                 .child(*note)
                 .into_any_element(),
             DocumentBody::Text {
@@ -359,7 +373,6 @@ impl Document {
                 .flex()
                 .items_start()
                 .py_2()
-                .font_family("Consolas")
                 .text_size(px(14.))
                 .line_height(px(21.))
                 .whitespace_nowrap()
@@ -369,8 +382,8 @@ impl Document {
                         .min_w(px(44.))
                         .px_2()
                         .border_r_1()
-                        .border_color(rgb(LINE))
-                        .text_color(rgb(FAINT))
+                        .border_color(rgb(palette().line))
+                        .text_color(rgb(palette().faint))
                         .text_right()
                         .child(numbers.clone()),
                 )
@@ -388,6 +401,9 @@ impl Document {
 
 impl Render for Document {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Body::Read(body) = &mut self.body {
+            body.recolor(&self.path, &cx.theme().highlight_theme);
+        }
         let markdown = is_markdown(&self.path);
         let source: Option<SharedString> = match &self.body {
             Body::Edit { state, .. } => Some(state.read(cx).value()),
@@ -396,14 +412,14 @@ impl Render for Document {
         };
         let rendered = (self.formatted && markdown).then_some(source).flatten();
         let (status, tone): (SharedString, u32) = match (&self.body, &self.error) {
-            (_, Some(error)) => (error.clone(), WARNING),
+            (_, Some(error)) => (error.clone(), palette().warning),
             (Body::Read(DocumentBody::Text { truncated: true, .. }), _) => {
-                ("Somente leitura · primeiros 16 KiB".into(), MUTED)
+                ("Somente leitura · primeiros 16 KiB".into(), palette().muted)
             }
-            (Body::Read(_), _) => ("Somente leitura".into(), MUTED),
-            (Body::Edit { .. }, _) if self.saving => ("Salvando…".into(), MUTED),
-            (Body::Edit { .. }, _) if self.dirty() => ("Não salvo".into(), WARNING),
-            (Body::Edit { .. }, _) => ("Salvo".into(), FAINT),
+            (Body::Read(_), _) => ("Somente leitura".into(), palette().muted),
+            (Body::Edit { .. }, _) if self.saving => ("Salvando…".into(), palette().muted),
+            (Body::Edit { .. }, _) if self.dirty() => ("Não salvo".into(), palette().warning),
+            (Body::Edit { .. }, _) => ("Salvo".into(), palette().faint),
         };
         let editable = matches!(self.body, Body::Edit { .. });
         let header = div()
@@ -414,10 +430,10 @@ impl Render for Document {
             .h(px(36.))
             .px_3()
             .border_b_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
+            .border_color(rgb(palette().line))
+            .bg(rgb(palette().panel))
             .text_size(px(12.))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(palette().muted))
             .child(Icon::new(IconName::File).size(px(14.)))
             .child(div().flex_1().min_w_0().truncate().child(self.display.clone()))
             .child(div().flex_none().text_color(rgb(tone)).child(status))
@@ -489,9 +505,8 @@ impl Render for Document {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .font_family(UI_FONT)
-            .bg(rgb(PANEL))
-            .text_color(rgb(TEXT))
+            .bg(rgb(palette().panel))
+            .text_color(rgb(palette().text))
             .child(header)
             .child(content)
     }
@@ -516,6 +531,7 @@ mod tests {
             numbers,
             highlights,
             truncated,
+            ..
         } = read_document(dir.path(), &path, &theme).unwrap()
         else {
             panic!("a truncated UTF-8 character must not hide the valid prefix");
@@ -528,6 +544,22 @@ mod tests {
         assert!(highlights.iter().any(|(range, style)| {
             range.contains(&start) && range.contains(&(start + 1)) && *style == number
         }));
+    }
+
+    #[test]
+    fn open_preview_recolors_from_its_buffer_not_the_file_on_disk() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("example.json");
+        fs::write(&path, "{\"count\": 42}").unwrap();
+        let dark = HighlightTheme::default_dark();
+        let light = HighlightTheme::default_light();
+        let mut preview = read_document(dir.path(), &path, &dark).unwrap();
+        fs::remove_file(&path).unwrap();
+        preview.recolor(&path, &light);
+        let DocumentBody::Text { highlights, .. } = preview else { panic!("text preview") };
+        let number = light.style("number").unwrap();
+        assert_ne!(number, dark.style("number").unwrap());
+        assert!(highlights.iter().any(|(range, style)| range.contains(&10) && *style == number));
     }
 
     #[test]

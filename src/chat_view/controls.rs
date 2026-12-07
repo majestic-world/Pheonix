@@ -6,7 +6,7 @@ use super::{
 use crate::{
     chat::{Action, Agent, Kind, Setting},
     chrome::agent_logo,
-    theme::{GIT_MODIFIED, LINE, MUTED, RAISED, SELECTED, TEXT},
+    theme::palette,
     workspace::action,
 };
 use gpui::{prelude::*, *};
@@ -253,7 +253,7 @@ impl ChatView {
             .rounded(px(7.))
             .h(px(26.))
             .px(px(7.))
-            .text_color(rgb(if current { GIT_MODIFIED } else { MUTED }))
+            .text_color(rgb(if current { palette().git_modified } else { palette().muted }))
             .icon(Icon::empty().path(if current { "icons/shield-alert.svg" } else { "icons/shield.svg" }))
             .label(if current { "Acesso completo" } else { "Acesso padrão" })
             .dropdown_caret(true)
@@ -270,10 +270,10 @@ impl ChatView {
                     let item = PopupMenuItem::element(move |_, _| {
                         div().flex().items_center().gap(px(10.)).py(px(5.))
                             .child(svg().path(glyph).size(px(16.)).flex_none()
-                                .text_color(rgb(if full && supports_full { GIT_MODIFIED } else { MUTED })))
+                                .text_color(rgb(if full && supports_full { palette().git_modified } else { palette().muted })))
                             .child(div().flex().flex_col()
                                 .child(div().text_size(px(13.)).font_weight(FontWeight::MEDIUM).child(label))
-                                .child(div().text_size(px(11.)).text_color(rgb(MUTED)).child(description)))
+                                .child(div().text_size(px(11.)).text_color(rgb(palette().muted)).child(description)))
                     }).accessibility_label(label).checked(full == current);
                     menu = menu.item(if full && !supports_full {
                         item.disabled(true)
@@ -342,7 +342,7 @@ impl ChatView {
                         .h(px(13.))
                         .mx(px(2.))
                         .flex_none()
-                        .bg(rgb(LINE)),
+                        .bg(rgb(palette().line)),
                 )
             })
             .when_some(freeform, |d, i| d.child(self.setting_control(i, 115., cx)))
@@ -367,7 +367,7 @@ impl ChatView {
                 .min_w_0()
                 .max_w(px(width))
                 .truncate()
-                .text_color(rgb(MUTED))
+                .text_color(rgb(palette().muted))
                 .text_size(px(13.))
                 .child(label.clone())
                 .into_any_element()
@@ -402,7 +402,7 @@ impl ChatView {
                         .max_w(px(width))
                         .rounded(px(8.))
                         .border_1()
-                        .border_color(rgb(SELECTED))
+                        .border_color(rgb(palette().selected))
                         .label(label.clone())
                         .dropdown_caret(true)
                         .accessibility_label(format!("{}: {label}", setting.label)),
@@ -507,7 +507,7 @@ impl ChatView {
                             .min_w_0()
                             .flex_1()
                             .text_size(px(12.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(setting.label.clone()),
                     )
                     .child(control),
@@ -517,7 +517,7 @@ impl ChatView {
             .w_full()
             .flex_none()
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().line))
             .child(
                 div()
                     .id("chat-setting-fields")
@@ -604,14 +604,14 @@ impl ChatView {
                 .truncate()
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT))
+                .text_color(rgb(palette().text))
                 .child(text.summary.clone()),
         );
         if self.questions.len() > 1 {
             heading = heading.child(
                 div()
                     .text_size(px(11.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(format!("1 de {}", self.questions.len())),
             );
         }
@@ -620,8 +620,8 @@ impl ChatView {
                 .flex_none()
                 .w_full()
                 .border_t_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(RAISED))
+                .border_color(rgb(palette().line))
+                .bg(rgb(palette().raised))
                 .child(
                     div()
                         .id(("chat-question", serial as usize))
@@ -641,7 +641,7 @@ impl ChatView {
                                 .flex_col()
                                 .gap(px(8.))
                                 .border_l_2()
-                                .border_color(rgb(GIT_MODIFIED))
+                                .border_color(rgb(palette().git_modified))
                                 .pl(px(12.))
                                 .child(heading)
                                 .when_some(text.details_view(), |panel, details| {

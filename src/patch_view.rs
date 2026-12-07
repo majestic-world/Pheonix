@@ -1,6 +1,6 @@
 use crate::{
     repository::{self, Change, Patch, Side},
-    theme::{LINE, MUTED, PANEL, RAISED, TEXT},
+    theme::palette,
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::diff::{
@@ -33,7 +33,7 @@ impl Column {
                     .min_w_0()
                     .truncate()
                     .text_xs()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(self.detail.clone()),
             )
     }
@@ -89,13 +89,13 @@ impl Columns {
             .h(px(32.))
             .flex_none()
             .flex()
-            .bg(rgb(RAISED))
+            .bg(rgb(palette().raised))
             .border_b_1()
-            .border_color(rgb(LINE));
+            .border_color(rgb(palette().line));
         match self {
             Self::One(column) => row.child(column.render()),
             Self::Two(old, new) => row
-                .child(old.render().border_r_1().border_color(rgb(LINE)))
+                .child(old.render().border_r_1().border_color(rgb(palette().line)))
                 .child(new.render()),
         }
     }
@@ -230,8 +230,8 @@ impl Render for PatchView {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .bg(rgb(PANEL))
-            .text_color(rgb(TEXT))
+            .bg(rgb(palette().panel))
+            .text_color(rgb(palette().text))
             .when_some(self.columns.as_ref(), |panel, columns| {
                 panel.child(columns.render())
             });
@@ -243,7 +243,7 @@ impl Render for PatchView {
                     .aria_label(text.clone())
                     .p_3()
                     .text_sm()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(text.clone()),
             ),
             Body::Code(state) => panel.child(

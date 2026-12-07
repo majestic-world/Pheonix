@@ -25,12 +25,12 @@ fn active(state: WorkState) -> bool { matches!(state, WorkState::Pending | WorkS
 
 fn status(state: WorkState) -> (&'static str, u32) {
     match state {
-        WorkState::Pending => ("Pendente", MUTED),
-        WorkState::Running => ("Em andamento", ACCENT),
-        WorkState::Done => ("Concluído", GIT_ADDED),
-        WorkState::Failed => ("Falhou", GIT_DELETED),
-        WorkState::Cancelled => ("Cancelado", GIT_MODIFIED),
-        WorkState::Unknown => ("Estado não informado", FAINT),
+        WorkState::Pending => ("Pendente", palette().muted),
+        WorkState::Running => ("Em andamento", palette().accent),
+        WorkState::Done => ("Concluído", palette().git_added),
+        WorkState::Failed => ("Falhou", palette().git_deleted),
+        WorkState::Cancelled => ("Cancelado", palette().git_modified),
+        WorkState::Unknown => ("Estado não informado", palette().faint),
     }
 }
 
@@ -135,10 +135,10 @@ impl Tracker {
                 .when(state == WorkState::Running, |d| d.bg(rgb(color)))),
         };
         div().id((section.title(), i)).role(Role::Group).aria_label(full.clone()).w_full().min_w_0().h(px(ROW))
-            .pl(px(7.)).pr(px(10.)).flex().items_center().gap(px(6.)).border_l_1().border_color(rgb(LINE))
-            .child(mark).child(div().min_w_0().truncate().text_size(px(13.)).text_color(rgb(if row.state == WorkState::Done { MUTED } else { TEXT }))
+            .pl(px(7.)).pr(px(10.)).flex().items_center().gap(px(6.)).border_l_1().border_color(rgb(palette().line))
+            .child(mark).child(div().min_w_0().truncate().text_size(px(13.)).text_color(rgb(if row.state == WorkState::Done { palette().muted } else { palette().text }))
                 .when(section == Section::Plan && row.state == WorkState::Done, |d| d.line_through()).child(row.title.clone()))
-            .when_some(detail, |d, detail| d.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(MUTED)).child(detail.clone())))
+            .when_some(detail, |d, detail| d.child(div().flex_1().min_w_0().truncate().text_size(px(12.)).text_color(rgb(palette().muted)).child(detail.clone())))
             .when(section == Section::Workers || matches!(row.state, WorkState::Unknown | WorkState::Failed | WorkState::Cancelled), |d| d.when(detail.is_none(), |d| d.child(div().flex_1()))
                 .child(div().flex_none().text_size(px(11.)).text_color(rgb(color)).child(label)))
             .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
@@ -154,15 +154,15 @@ impl Tracker {
         };
         let header = div().id(title).role(Role::Button).aria_label(format!("{title}: {summary}"))
             .aria_expanded(!folded).tab_index(0).cursor_pointer().rounded(px(4.)).h(px(HEADER)).w_full()
-            .flex().items_center().gap(px(6.)).hover(|s| s.bg(rgb(SELECTED))).focus_visible(|s| s.bg(rgb(FOCUS)))
+            .flex().items_center().gap(px(6.)).hover(|s| s.bg(rgb(palette().selected))).focus_visible(|s| s.bg(rgb(palette().focus)))
             .on_click(cx.listener(move |t, _, _, cx| {
                 let flag = match section { Section::Plan => &mut t.plan_folded, Section::Workers => &mut t.workers_folded };
                 *flag = !*flag;
                 cx.notify();
             }))
-            .child(svg().path(if folded { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" }).size(px(12.)).text_color(rgb(MUTED)))
-            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).text_color(rgb(TEXT)).child(title))
-            .child(div().text_size(px(12.)).text_color(rgb(if section == Section::Workers && self.running > 0 { ACCENT } else { MUTED })).child(summary));
+            .child(svg().path(if folded { "icons/chevron-right.svg" } else { "icons/chevron-down.svg" }).size(px(12.)).text_color(rgb(palette().muted)))
+            .child(div().font_weight(FontWeight::SEMIBOLD).text_size(px(13.)).text_color(rgb(palette().text)).child(title))
+            .child(div().text_size(px(12.)).text_color(rgb(if section == Section::Workers && self.running > 0 { palette().accent } else { palette().muted })).child(summary));
         div().w_full().min_w_0().flex().flex_col().child(header).when(!folded, |d| {
             let handle = match section { Section::Plan => &self.plan_scroll, Section::Workers => &self.workers_scroll };
             let visible = self.visible_rows(section, w);

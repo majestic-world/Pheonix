@@ -20,7 +20,7 @@ fn chevron(expanded: bool) -> Svg {
         } else {
             "icons/chevron-right.svg"
         },
-        MUTED,
+        palette().muted,
         12.,
     )
 }
@@ -35,8 +35,8 @@ fn disclosure(
         .aria_expanded(expanded)
         .tab_index(0)
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(RAISED)).text_color(rgb(TEXT)))
-        .focus_visible(|s| s.bg(rgb(FOCUS)).text_color(rgb(TEXT)))
+        .hover(|s| s.bg(rgb(palette().raised)).text_color(rgb(palette().text)))
+        .focus_visible(|s| s.bg(rgb(palette().focus)).text_color(rgb(palette().text)))
         .on_click(cx.listener(move |view, _, _, cx| {
             view.timeline.toggle(id);
             cx.notify();
@@ -61,11 +61,10 @@ fn passage((index, passage): (usize, &Passage)) -> Stateful<Div> {
         Face::Code | Face::Language => line
             .px(px(12.))
             .border_l_2()
-            .border_color(rgb(FOCUS))
-            .bg(rgb(RAISED))
-            .font_family("Consolas")
+            .border_color(rgb(palette().focus))
+            .bg(rgb(palette().raised))
             .when(passage.face == Face::Language, |d| {
-                d.pt(px(4.)).text_color(rgb(ACCENT)).text_size(px(11.))
+                d.pt(px(4.)).text_color(rgb(palette().accent)).text_size(px(11.))
             })
             .when(passage.face == Face::Code, |d| {
                 d.text_size(px(13.)).line_height(px(20.))
@@ -82,8 +81,8 @@ fn passage((index, passage): (usize, &Passage)) -> Stateful<Div> {
                         ..Default::default()
                     },
                     Inline::Code => HighlightStyle {
-                        color: Some(rgb(ACCENT).into()),
-                        background_color: Some(rgb(RAISED).into()),
+                        color: Some(rgb(palette().accent).into()),
+                        background_color: Some(rgb(palette().raised).into()),
                         ..Default::default()
                     },
                 };
@@ -105,7 +104,7 @@ fn work_summary(message: &mut Message, id: usize, cx: &mut Context<ChatView>) ->
         .px(px(5.))
         .py(px(4.))
         .rounded(px(5.))
-        .text_color(rgb(MUTED))
+        .text_color(rgb(palette().muted))
         .text_size(px(13.))
         .font_weight(FontWeight::MEDIUM)
         .when(message.has_activity, |d| {
@@ -117,11 +116,11 @@ fn work_summary(message: &mut Message, id: usize, cx: &mut Context<ChatView>) ->
 
 fn tool_status(raw: &str) -> Option<(&'static str, u32)> {
     Some(match raw {
-        "pending" => ("Pendente", GIT_MODIFIED),
-        "in_progress" => ("Em andamento", ACCENT),
-        "completed" => ("Concluído", GIT_ADDED),
-        "failed" => ("Falhou", GIT_DELETED),
-        "cancelled" => ("Cancelado", MUTED),
+        "pending" => ("Pendente", palette().git_modified),
+        "in_progress" => ("Em andamento", palette().accent),
+        "completed" => ("Concluído", palette().git_added),
+        "failed" => ("Falhou", palette().git_deleted),
+        "cancelled" => ("Cancelado", palette().muted),
         _ => return None,
     })
 }
@@ -190,7 +189,7 @@ fn activity(message: &mut Message, id: usize, part: usize, cx: &mut Context<Chat
     let mut trail = div()
         .ml(px(11.))
         .border_l_1()
-        .border_color(rgb(LINE))
+        .border_color(rgb(palette().line))
         .pl(px(10.))
         .min_w_0()
         .flex()
@@ -224,7 +223,7 @@ fn activity(message: &mut Message, id: usize, part: usize, cx: &mut Context<Chat
             .px(px(5.))
             .py(px(4.))
             .rounded(px(4.))
-            .text_color(rgb(MUTED));
+            .text_color(rgb(palette().muted));
         let primary = if (!tool && expanded) || title.is_empty() {
             label.into()
         } else {
@@ -232,7 +231,7 @@ fn activity(message: &mut Message, id: usize, part: usize, cx: &mut Context<Chat
         };
         trail = trail.child(
             disclosure(row, id, expanded, cx)
-                .child(glyph(icon, MUTED, 13.))
+                .child(glyph(icon, palette().muted, 13.))
                 .child(
                     div()
                         .min_w_0()
@@ -245,7 +244,7 @@ fn activity(message: &mut Message, id: usize, part: usize, cx: &mut Context<Chat
                     d.child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(palette().accent))
                             .child("Ao vivo"),
                     )
                 })
@@ -265,13 +264,12 @@ fn activity(message: &mut Message, id: usize, part: usize, cx: &mut Context<Chat
         let body = div()
             .min_w_0()
             .ml(px(25.))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(palette().muted))
             .when(message.last_part(part), |d| d.pb(px(4.)));
         if tool {
             if let Some(text) = detail.filter(|s| !s.is_empty()) {
                 trail = trail.child(
-                    body.font_family("Consolas")
-                        .text_size(px(12.))
+                    body.text_size(px(12.))
                         .line_height(px(18.))
                         .child(text!(id = "chat-tool-detail", text)),
                 );
@@ -292,7 +290,7 @@ fn patch(message: &mut Message, id: usize, part: usize, cx: &mut Context<ChatVie
         .ml(px(11.))
         .min_w_0()
         .border_l_2()
-        .border_color(rgb(LINE));
+        .border_color(rgb(palette().line));
     if part == 0 {
         let path = message
             .code_path
@@ -312,16 +310,15 @@ fn patch(message: &mut Message, id: usize, part: usize, cx: &mut Context<ChatVie
             .px(px(8.))
             .py(px(5.))
             .text_size(px(12.))
-            .text_color(rgb(TEXT))
-            .bg(rgb(RAISED));
+            .text_color(rgb(palette().text))
+            .bg(rgb(palette().raised));
         panel = panel.child(
             disclosure(row, id, expanded, cx)
-                .child(glyph("icons/file-text.svg", MUTED, 13.))
+                .child(glyph("icons/file-text.svg", palette().muted, 13.))
                 .child(
                     div()
                         .min_w_0()
                         .truncate()
-                        .font_family("Consolas")
                         .child(path),
                 )
                 .when(message.is_live(), |d| {
@@ -329,7 +326,7 @@ fn patch(message: &mut Message, id: usize, part: usize, cx: &mut Context<ChatVie
                         div()
                             .flex_none()
                             .text_size(px(11.))
-                            .text_color(rgb(ACCENT))
+                            .text_color(rgb(palette().accent))
                             .child("Ao vivo"),
                     )
                 })
@@ -362,9 +359,9 @@ fn patch(message: &mut Message, id: usize, part: usize, cx: &mut Context<ChatVie
             let carried = if i == 0 { continuation } else { None };
             let sign = carried.or_else(|| line.chars().next());
             let (marker, color) = match sign {
-                Some('+') => ("+", GIT_ADDED),
-                Some('-') => ("−", GIT_DELETED),
-                _ => ("", MUTED),
+                Some('+') => ("+", palette().git_added),
+                Some('-') => ("−", palette().git_deleted),
+                _ => ("", palette().muted),
             };
             let code = if carried.is_none() && matches!(sign, Some('+' | '-' | ' ')) {
                 &line[1..]
@@ -391,16 +388,15 @@ fn patch(message: &mut Message, id: usize, part: usize, cx: &mut Context<ChatVie
                         .pr(px(6.))
                         .when(compact, |d| d.truncate())
                         .text_color(rgb(if line.starts_with("@@") && carried.is_none() {
-                            ACCENT
+                            palette().accent
                         } else {
-                            TEXT
+                            palette().text
                         }))
                         .child(SharedString::from(code)),
                 )
         });
     panel.child(
         div()
-            .font_family("Consolas")
             .text_size(px(12.))
             .line_height(px(18.))
             .children(lines),
@@ -440,14 +436,14 @@ fn copy_surface(
                 .cursor_pointer()
                 .invisible()
                 .group_hover(GROUP, |s| s.visible())
-                .hover(|s| s.bg(rgb(LINE)))
+                .hover(|s| s.bg(rgb(palette().line)))
                 .on_click(cx.listener(move |view, _, _, cx| {
                     cx.stop_propagation();
                     if let Some(text) = view.timeline.copy_message(id) {
                         cx.write_to_clipboard(ClipboardItem::new_string(text));
                     }
                 }))
-                .child(glyph("icons/copy.svg", MUTED, 14.)),
+                .child(glyph("icons/copy.svg", palette().muted, 14.)),
         )
 }
 
@@ -467,7 +463,7 @@ impl ChatView {
                         .max_w(relative(0.82))
                         .when(!first || !last, |d| d.w(relative(0.82)))
                         .px(px(14.))
-                        .bg(rgb(ACCENT_SOFT))
+                        .bg(rgb(palette().accent_soft))
                         .when(first, |d| {
                             d.pt(px(9.)).rounded_tl(px(14.)).rounded_tr(px(14.))
                         })
@@ -551,10 +547,10 @@ impl ChatView {
                 .flex()
                 .items_center()
                 .gap(px(6.))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(palette().muted))
                 .text_size(px(11.))
                 .line_height(px(16.))
-                .child(glyph("icons/activity.svg", MUTED, 12.))
+                .child(glyph("icons/activity.svg", palette().muted, 12.))
                 .child(div().min_w_0().child(message.part(part)))
                 .into_any_element(),
             Kind::Info | Kind::Error => {
@@ -574,7 +570,7 @@ impl ChatView {
                         };
                         d.pt(px(11.)).child(div().pt(px(3.)).child(glyph(
                             icon,
-                            if error { GIT_DELETED } else { MUTED },
+                            if error { palette().git_deleted } else { palette().muted },
                             13.,
                         )))
                     })
@@ -584,7 +580,7 @@ impl ChatView {
                             .min_w_0()
                             .text_size(px(12.))
                             .line_height(px(19.))
-                            .text_color(rgb(if error { GIT_DELETED } else { MUTED }))
+                            .text_color(rgb(if error { palette().git_deleted } else { palette().muted }))
                             .child(text),
                     )
                     .into_any_element()

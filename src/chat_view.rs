@@ -16,9 +16,7 @@ mod transcript;
 use crate::{
     chat::{Action, Agent, ChatSession, Choice, Event, Kind},
     chrome::agent_logo,
-    theme::{
-        ACCENT, FAINT, GIT_MODIFIED, LINE, MUTED, PANEL, RAISED, SELECTED, TEXT, UI_FONT,
-    },
+    theme::palette,
 };
 use attachments::Attachments;
 use completion::Completion;
@@ -479,21 +477,21 @@ impl ChatView {
 
     fn status(&self, attachment_problem: Option<&'static str>) -> Option<(&'static str, u32)> {
         if !self.live {
-            Some(("Encerrado", FAINT))
+            Some(("Encerrado", palette().faint))
         } else if !self.questions.is_empty() {
-            Some(("Aguardando resposta", GIT_MODIFIED))
+            Some(("Aguardando resposta", palette().git_modified))
         } else if self.cancelling {
-            Some(("Interrompendo…", GIT_MODIFIED))
+            Some(("Interrompendo…", palette().git_modified))
         } else if self.awaiting_send {
-            Some(("Aguardando confirmação do envio…", MUTED))
+            Some(("Aguardando confirmação do envio…", palette().muted))
         } else if self.busy {
-            Some(("Trabalhando…", ACCENT))
+            Some(("Trabalhando…", palette().accent))
         } else if let Some(problem) = attachment_problem {
-            Some((problem, GIT_MODIFIED))
+            Some((problem, palette().git_modified))
         } else if self.ready {
             None
         } else {
-            Some(("Conectando…", MUTED))
+            Some(("Conectando…", palette().muted))
         }
     }
 }
@@ -522,7 +520,7 @@ impl Render for ChatView {
                 .child(
                     div()
                         .text_size(px(13.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(palette().muted))
                         .child("Envie uma pergunta sobre este projeto."),
                 )
                 .into_any_element()
@@ -573,21 +571,21 @@ impl Render for ChatView {
                 "Enviar · Enter"
             })
             .bg(rgb(if stop {
-                SELECTED
+                palette().selected
             } else if enabled {
-                ACCENT
+                palette().accent
             } else {
-                LINE
+                palette().line
             }))
             .text_color(rgb(if stop {
-                TEXT
+                palette().text
             } else if enabled {
-                PANEL
+                palette().panel
             } else {
-                FAINT
+                palette().faint
             }))
             .when(active, |button| {
-                button.child(div().size(px(10.)).rounded(px(2.)).bg(rgb(TEXT)))
+                button.child(div().size(px(10.)).rounded(px(2.)).bg(rgb(palette().text)))
             })
             .when(!active, |button| {
                 button.icon(Icon::empty().path("icons/arrow-up.svg"))
@@ -603,12 +601,12 @@ impl Render for ChatView {
             .max_w(px(830.))
             .min_w_0()
             .rounded(px(17.))
-            .bg(rgb(RAISED))
+            .bg(rgb(palette().raised))
             .border_1()
             .border_color(rgb(if self.composer.focus_handle(cx).is_focused(w) {
-                0x474253
+                palette().composer_focus
             } else {
-                0x33333b
+                palette().composer_border
             }))
             .px(px(12.))
             .pt(px(9.))
@@ -664,7 +662,7 @@ impl Render for ChatView {
                             .gap(px(6.))
                             .when_some(status, |d, (label, tone)| {
                                 d.child(div().size(px(5.)).rounded_full().flex_none().bg(rgb(tone)))
-                                    .child(div().truncate().text_size(px(11.)).text_color(rgb(MUTED)).child(label))
+                                    .child(div().truncate().text_size(px(11.)).text_color(rgb(palette().muted)).child(label))
                             }),
                     )
                     .child(self.profile_controls(scale, cx))
@@ -675,9 +673,8 @@ impl Render for ChatView {
             .role(Role::Group)
             .aria_label("Conversa com o agente")
             .key_context("PhoenixChat")
-            .font_family(UI_FONT)
-            .text_color(rgb(TEXT))
-            .bg(rgb(PANEL))
+            .text_color(rgb(palette().text))
+            .bg(rgb(palette().panel))
             .size_full()
             .min_h_0()
             .min_w_0()

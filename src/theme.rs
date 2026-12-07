@@ -1,48 +1,321 @@
-//! Shared palette: a graphite frame, floating panels and one iris accent.
+//! Application appearance. Render helpers read immutable palettes on GPUI's UI thread;
+//! a terminal paint takes one reference for the whole grid.
+use gpui::{App, SharedString, px, rgb, rgba};
+use gpui_kit::component::{Theme, ThemeMode};
+use serde::{Deserialize, Serialize};
+use std::{cell::Cell, sync::Arc};
 
-/// Window frame and project rail.
-pub const FRAME: u32 = 0x0c0c0f;
-/// Floating panels, the terminal grid, documents and diffs.
-pub const PANEL: u32 = 0x141519;
-/// Hover fills, chips, inputs and nested cards.
-pub const RAISED: u32 = 0x1b1c21;
-/// Selected rows, tabs and segments.
-pub const SELECTED: u32 = 0x26272e;
-/// Panel borders and hairline dividers.
-pub const LINE: u32 = 0x232429;
-/// Keyboard focus fill.
-pub const FOCUS: u32 = 0x353049;
-pub const TEXT: u32 = 0xededf1;
-pub const MUTED: u32 = 0x9d9eaa;
-pub const FAINT: u32 = 0x6c6d78;
-pub const ACCENT: u32 = 0xb8aaef;
-pub const ACCENT_HOVER: u32 = 0xcbbff7;
-/// Accent-tinted fill for selections that carry the accent text color.
-pub const ACCENT_SOFT: u32 = 0x2a2639;
-/// Git status tints shared by the file tree and the Git panel.
-pub const GIT_ADDED: u32 = 0x7fc99a;
-pub const GIT_MODIFIED: u32 = 0xe2c08d;
-pub const GIT_DELETED: u32 = 0xf0857a;
-pub const GIT_RENAMED: u32 = 0x7fb6f0;
-pub const GIT_CONFLICT: u32 = 0xd78bdf;
+/// GPUI's editor and diff views use the mono slot, independent of the UI slot.
+pub(crate) fn set_app_font(theme: &mut Theme, family: SharedString) {
+    theme.mono_font_family = family.clone();
+    theme.font_family = family;
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AppearanceTheme {
+    #[default]
+    PhoenixDark,
+    PhoenixLight,
+    HighContrast,
+    Atlantic,
+    Grove,
+    Ember,
+}
+
+pub struct Palette {
+    pub frame: u32,
+    pub panel: u32,
+    pub raised: u32,
+    pub selected: u32,
+    pub line: u32,
+    pub focus: u32,
+    pub text: u32,
+    pub muted: u32,
+    pub faint: u32,
+    pub accent: u32,
+    pub accent_hover: u32,
+    pub accent_soft: u32,
+    pub git_added: u32,
+    pub git_modified: u32,
+    pub git_deleted: u32,
+    pub git_renamed: u32,
+    pub git_conflict: u32,
+    pub warning: u32,
+    pub warning_fill: u32,
+    pub warning_border: u32,
+    pub danger_fill: u32,
+    pub danger_hover: u32,
+    pub danger_badge: u32,
+    pub danger_ink: u32,
+    pub unpushed: u32,
+    pub compare: u32,
+    pub input: u32,
+    pub ring: u32,
+    pub composer_border: u32,
+    pub composer_focus: u32,
+    pub selected_hover: u32,
+    pub graph_line: u32,
+    pub rail_dot: u32,
+    pub scrim: u32,
+    pub track: u32,
+    pub thumb: u32,
+    pub tick_on: u32,
+    pub tick_off: u32,
+    pub effort_border: u32,
+    pub terminal_text: u32,
+    pub cursor: u32,
+    pub cursor_text: u32,
+    pub selection: u32,
+    pub ansi: [u32; 16],
+    pub light: bool,
+}
+
+const DARK: Palette = Palette {
+    frame: 0x0c0c0f, panel: 0x141519, raised: 0x1b1c21, selected: 0x26272e,
+    line: 0x232429, focus: 0x353049, text: 0xededf1, muted: 0x9d9eaa, faint: 0x6c6d78,
+    accent: 0xb8aaef, accent_hover: 0xcbbff7, accent_soft: 0x2a2639,
+    git_added: 0x7fc99a, git_modified: 0xe2c08d, git_deleted: 0xf0857a,
+    git_renamed: 0x7fb6f0, git_conflict: 0xd78bdf,
+    warning: 0xeacb9e, warning_fill: 0x2b241c, warning_border: 0x3a2f22,
+    danger_fill: 0xc94a3f, danger_hover: 0xd95b50, danger_badge: 0x3a1f1d,
+    danger_ink: 0xf0907f, unpushed: 0xe8a35a, compare: 0x9bc6b4,
+    input: 0x2e2f37, ring: 0x4a4c58, composer_border: 0x33333b, composer_focus: 0x474253,
+    selected_hover: 0x2f3038, graph_line: 0x3b3c48, rail_dot: 0x9496a8,
+    scrim: 0x05050799,
+    track: 0x42434b, thumb: 0xffffff, tick_on: 0x777880, tick_off: 0xa4a5ae,
+    effort_border: 0x35363e, terminal_text: 0xe6e5eb, cursor: 0xd0c8ea,
+    cursor_text: 0x16151b, selection: 0x4b4668, light: false,
+    ansi: [
+        0x15222c, 0xde797b, 0x83b69a, 0xe2c887, 0x8ab6df, 0xb59acb, 0x82c4c2, 0xd9e2e9,
+        0x62798a, 0xff9699, 0xa0d6a7, 0xf1da98, 0xa3cdff, 0xd6b7ee, 0xa5e6e2, 0xffffff,
+    ],
+};
+
+const LIGHT: Palette = harmonize(Palette {
+    frame: 0xf0eff5, panel: 0xffffff, raised: 0xf5f4f9, selected: 0xe5e2ef,
+    line: 0xcfcdd9, focus: 0xded8f1, text: 0x24212e, muted: 0x575264, faint: 0x6c6778,
+    accent: 0x6346a4, accent_hover: 0x50328e, accent_soft: 0xece7f7,
+    git_added: 0x206545, git_modified: 0x80560e, git_deleted: 0xa33841,
+    git_renamed: 0x225b99, git_conflict: 0x8d3688, light: true, ..DARK
+});
+const CONTRAST: Palette = harmonize(Palette {
+    frame: 0x000000, panel: 0x080808, raised: 0x161616, selected: 0x333333,
+    line: 0xb6b6b6, focus: 0x52441a, text: 0xffffff, muted: 0xeeeeee, faint: 0xc2c2c2,
+    accent: 0xffd400, accent_hover: 0xffea78, accent_soft: 0x352e0a,
+    git_added: 0x93f2ac, git_modified: 0xffda85, git_deleted: 0xff9a9a,
+    git_renamed: 0x8ddaff, git_conflict: 0xffb0f2, ..DARK
+});
+const ATLANTIC: Palette = harmonize(Palette {
+    frame: 0x0a1725, panel: 0x102437, raised: 0x193247, selected: 0x274459,
+    line: 0x365567, focus: 0x255762, text: 0xe8f4fa, muted: 0xb0c6d4, faint: 0x90aabc,
+    accent: 0x7be1d2, accent_hover: 0xa5f2e7, accent_soft: 0x183d48,
+    git_added: 0x8ad7a6, git_modified: 0xf2c682, git_deleted: 0xff9a96,
+    git_renamed: 0x8fcaf9, git_conflict: 0xe8a7e4, ..DARK
+});
+const GROVE: Palette = harmonize(Palette {
+    frame: 0xe3eadf, panel: 0xf7faf3, raised: 0xeef3e9, selected: 0xd7e4d1,
+    line: 0xbdcbb8, focus: 0xc9dfcc, text: 0x1e3225, muted: 0x455b4a, faint: 0x556953,
+    accent: 0x256744, accent_hover: 0x194f32, accent_soft: 0xe1efdc,
+    git_added: 0x246739, git_modified: 0x78560b, git_deleted: 0xa03b37,
+    git_renamed: 0x28647e, git_conflict: 0x853e73, light: true, ..DARK
+});
+const EMBER: Palette = harmonize(Palette {
+    frame: 0x201317, panel: 0x2d1c21, raised: 0x39262c, selected: 0x4c343a,
+    line: 0x614149, focus: 0x644033, text: 0xf8ece6, muted: 0xd4b8af, faint: 0xb39891,
+    accent: 0xffba89, accent_hover: 0xffcfae, accent_soft: 0x4b302a,
+    git_added: 0xabcf97, git_modified: 0xf4ce83, git_deleted: 0xff9a96,
+    git_renamed: 0x9ac9e7, git_conflict: 0xe8a5d7, ..DARK
+});
+
+const fn blend(a: u32, b: u32, percent: u32) -> u32 {
+    const fn channel(a: u32, b: u32, percent: u32, shift: u32) -> u32 {
+        (((a >> shift & 255) * (100 - percent) + (b >> shift & 255) * percent) / 100) << shift
+    }
+    channel(a, b, percent, 16) | channel(a, b, percent, 8) | channel(a, b, percent, 0)
+}
+
+/// Derive the subsidiary control, status and terminal colors once at compile time.
+const fn harmonize(mut p: Palette) -> Palette {
+    p.warning = p.git_modified;
+    p.warning_fill = blend(p.panel, p.warning, 9);
+    p.warning_border = blend(p.panel, p.warning, 42);
+    p.danger_fill = if p.light { p.git_deleted } else { blend(0x6c161e, p.git_deleted, 28) };
+    p.danger_hover = blend(p.danger_fill, 0x000000, 12);
+    p.danger_badge = blend(p.panel, p.git_deleted, 14);
+    p.danger_ink = p.git_deleted;
+    p.unpushed = p.warning;
+    p.compare = p.git_added;
+    p.input = p.line;
+    p.ring = p.accent;
+    p.composer_border = p.line;
+    p.composer_focus = p.accent;
+    p.selected_hover = p.focus;
+    p.graph_line = p.line;
+    p.rail_dot = p.muted;
+    p.scrim = if p.light { p.text << 8 | 0x70 } else { p.frame << 8 | 0xb0 };
+    p.track = p.line;
+    p.thumb = p.text;
+    p.tick_on = p.panel;
+    p.tick_off = p.text;
+    p.effort_border = p.line;
+    p.terminal_text = p.text;
+    p.cursor = p.accent;
+    p.cursor_text = p.panel;
+    p.selection = blend(p.panel, p.accent, 22);
+    let cyan = blend(p.git_added, p.git_renamed, 50);
+    // Keep black/white distinguishable when programs use them as explicit backgrounds.
+    p.ansi = [
+        if p.light { 0x27282c } else { p.frame }, p.git_deleted, p.git_added, p.git_modified,
+        p.git_renamed, p.git_conflict, cyan, if p.light { 0xc3c2bd } else { p.muted },
+        p.faint, blend(p.git_deleted, p.text, 18), blend(p.git_added, p.text, 18),
+        blend(p.git_modified, p.text, 18), blend(p.git_renamed, p.text, 18),
+        blend(p.git_conflict, p.text, 18), blend(cyan, p.text, 18),
+        if p.light { 0xefeeeb } else { p.text },
+    ];
+    p
+}
+
+thread_local! { static ACTIVE: Cell<&'static Palette> = const { Cell::new(&DARK) }; }
+
+pub fn palette() -> &'static Palette {
+    ACTIVE.get()
+}
+
+impl AppearanceTheme {
+    pub const ALL: [Self; 6] = [
+        Self::PhoenixDark, Self::PhoenixLight, Self::HighContrast,
+        Self::Atlantic, Self::Grove, Self::Ember,
+    ];
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::PhoenixDark => "Phoenix Escuro",
+            Self::PhoenixLight => "Phoenix Claro",
+            Self::HighContrast => "Alto contraste",
+            Self::Atlantic => "Atlântico",
+            Self::Grove => "Bosque",
+            Self::Ember => "Brasa",
+        }
+    }
+
+    pub fn colors(self) -> &'static Palette {
+        match self {
+            Self::PhoenixDark => &DARK,
+            Self::PhoenixLight => &LIGHT,
+            Self::HighContrast => &CONTRAST,
+            Self::Atlantic => &ATLANTIC,
+            Self::Grove => &GROVE,
+            Self::Ember => &EMBER,
+        }
+    }
+
+    pub fn preview(self) -> [u32; 4] {
+        let p = self.colors();
+        [p.frame, p.panel, p.accent, p.muted]
+    }
+
+    pub fn apply(self, cx: &mut App) {
+        let p = self.colors();
+        ACTIVE.set(p);
+        let font = Theme::global(cx).font_family.clone();
+        Theme::change(if p.light { ThemeMode::Light } else { ThemeMode::Dark }, None, cx);
+        Theme::update(cx, |t| {
+            set_app_font(t, font);
+            t.radius = px(7.);
+            t.focus_ring = false;
+            t.background = rgb(p.panel).into();
+            t.foreground = rgb(p.text).into();
+            t.muted = rgb(p.raised).into();
+            t.muted_foreground = rgb(p.muted).into();
+            t.border = rgb(p.line).into();
+            t.input = rgb(p.input).into();
+            t.ring = rgb(p.ring).into();
+            t.selection = rgba(p.accent << 8 | 0x38).into();
+            t.popover = rgb(p.raised).into();
+            t.popover_foreground = rgb(p.text).into();
+            t.list_hover = rgb(p.raised).into();
+            t.primary = rgb(p.accent).into();
+            t.primary_foreground = rgb(p.panel).into();
+            // The original graphite theme uses the kit's stock dark syntax and controls.
+            if self != Self::PhoenixDark {
+                t.accent = rgb(p.accent_soft).into();
+                t.accent_foreground = rgb(p.accent).into();
+                t.button = rgb(p.raised).into();
+                t.button_hover = rgb(p.selected).into();
+                t.button_active = rgb(p.focus).into();
+                t.button_foreground = rgb(p.text).into();
+                t.primary_active = rgb(p.accent_hover).into();
+                t.primary_hover = rgb(p.accent_hover).into();
+                t.button_primary = rgb(p.accent).into();
+                t.button_primary_foreground = rgb(p.panel).into();
+                t.button_primary_hover = rgb(p.accent_hover).into();
+                t.button_primary_active = rgb(p.accent_hover).into();
+                t.colors.list = rgb(p.panel).into();
+                t.list_active = rgb(p.selected).into();
+                t.list_active_border = rgb(p.accent).into();
+                t.list_highlight_foreground = rgb(p.accent).into();
+                t.caret = rgb(p.cursor).into();
+                t.link = rgb(p.accent).into();
+                t.link_hover = rgb(p.accent_hover).into();
+                t.link_active = rgb(p.accent_hover).into();
+                t.success = rgb(p.git_added).into();
+                t.danger = rgb(p.git_deleted).into();
+                t.warning = rgb(p.warning).into();
+                t.info = rgb(p.git_renamed).into();
+                let highlight = Arc::make_mut(&mut t.highlight_theme);
+                highlight.style.editor_background = Some(rgb(p.panel).into());
+                highlight.style.editor_gutter_background = Some(rgb(p.panel).into());
+                highlight.style.editor_foreground = Some(rgb(p.text).into());
+                highlight.style.editor_active_line = Some(rgb(p.raised).into());
+                highlight.style.editor_line_number = Some(rgb(p.faint).into());
+                highlight.style.editor_active_line_number = Some(rgb(p.accent).into());
+            }
+        });
+    }
+}
 
 /// The tint and badge letter for a Git status code.
 pub fn git_status(code: char) -> (u32, char) {
+    let p = palette();
     match code {
-        '?' => (GIT_ADDED, 'U'),
-        'A' => (GIT_ADDED, 'A'),
-        'D' => (GIT_DELETED, 'D'),
-        'R' => (GIT_RENAMED, 'R'),
-        'C' => (GIT_RENAMED, 'C'),
-        'U' => (GIT_CONFLICT, '!'),
-        _ => (GIT_MODIFIED, 'M'),
+        '?' => (p.git_added, 'U'),
+        'A' => (p.git_added, 'A'),
+        'D' => (p.git_deleted, 'D'),
+        'R' => (p.git_renamed, 'R'),
+        'C' => (p.git_renamed, 'C'),
+        'U' => (p.git_conflict, '!'),
+        _ => (p.git_modified, 'M'),
     }
 }
-pub const UI_FONT: &str = "Inter";
-/// Inter 4.1 (SIL OFL 1.1, assets/fonts/LICENSE.txt), embedded so the window never depends on an installed copy.
-pub const UI_FONT_FILES: [&[u8]; 4] = [
-    include_bytes!("../assets/fonts/Inter-Regular.ttf"),
-    include_bytes!("../assets/fonts/Inter-Medium.ttf"),
-    include_bytes!("../assets/fonts/Inter-SemiBold.ttf"),
-    include_bytes!("../assets/fonts/Inter-Bold.ttf"),
-];
+
+#[cfg(test)]
+mod tests {
+    use super::AppearanceTheme;
+
+    fn contrast(a: u32, b: u32) -> f64 {
+        let luminance = |rgb: u32| {
+            let channel = |shift: u32| {
+                let v = f64::from(rgb >> shift & 255) / 255.;
+                if v <= 0.04045 { v / 12.92 } else { ((v + 0.055) / 1.055).powf(2.4) }
+            };
+            0.2126 * channel(16) + 0.7152 * channel(8) + 0.0722 * channel(0)
+        };
+        let (a, b) = (luminance(a), luminance(b));
+        (a.max(b) + 0.05) / (a.min(b) + 0.05)
+    }
+
+    #[test]
+    fn control_labels_and_terminal_text_remain_legible() {
+        for theme in AppearanceTheme::ALL {
+            let p = theme.colors();
+            for (fg, bg) in [
+                (p.muted, p.raised), (p.accent, p.accent_soft), (p.panel, p.accent),
+                (p.text, p.focus), (p.terminal_text, p.panel), (p.cursor_text, p.cursor),
+                (p.terminal_text, p.selection), (p.warning, p.warning_fill),
+            ] {
+                assert!(contrast(fg, bg) >= 4.5, "{theme:?}: #{fg:06x} on #{bg:06x}");
+            }
+        }
+    }
+}

@@ -509,7 +509,7 @@ impl Phoenix {
                     div()
                         .text_size(px(12.))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(palette().muted))
                         .child(label),
                 )
                 .child(control)
@@ -524,9 +524,9 @@ impl Phoenix {
             .justify_center()
             .rounded(px(7.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(SELECTED)))
+            .hover(|s| s.bg(rgb(palette().selected)))
             .on_click(cx.listener(|v, _, w, cx| v.close_creator(w, cx)))
-            .child(svg().path("icons/x.svg").size(px(16.)).text_color(rgb(MUTED)));
+            .child(svg().path("icons/x.svg").size(px(16.)).text_color(rgb(palette().muted)));
         let header = div()
             .flex()
             .items_start()
@@ -545,7 +545,7 @@ impl Phoenix {
                     .child(
                         div()
                             .text_size(px(12.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(palette().faint))
                             .child(format!("Projeto: {}", folder_name(&c.project))),
                     ),
             )
@@ -570,15 +570,15 @@ impl Phoenix {
             .justify_center()
             .rounded(px(7.))
             .border_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().line))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(SELECTED)))
+            .hover(|s| s.bg(rgb(palette().selected)))
             .on_click(cx.listener(|v, _, w, cx| v.pick_location(w, cx)))
             .child(
                 svg()
                     .path("icons/folder-open.svg")
                     .size(px(15.))
-                    .text_color(rgb(MUTED)),
+                    .text_color(rgb(palette().muted)),
             );
         let location = div()
             .flex()
@@ -628,8 +628,8 @@ impl Phoenix {
             .p(px(20.))
             .rounded(px(14.))
             .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(RAISED))
+            .border_color(rgb(palette().line))
+            .bg(rgb(palette().raised))
             .shadow_lg()
             .text_size(px(13.))
             .child(header)
@@ -641,7 +641,7 @@ impl Phoenix {
                     div()
                         .text_size(px(12.))
                         .line_height(px(18.))
-                        .text_color(rgb(GIT_DELETED))
+                        .text_color(rgb(palette().git_deleted))
                         .child(error),
                 )
             })
@@ -656,7 +656,7 @@ impl Phoenix {
                 .items_center()
                 .justify_center()
                 .p_4()
-                .bg(rgba(0x05050799))
+                .bg(rgba(palette().scrim))
                 .child(dialog),
         )
     }

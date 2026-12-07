@@ -27,22 +27,26 @@ const TOOL_SVGS: [&str; TOOLS.len()] = [
 const TOOL_TILES: [u32; TOOLS.len()] = [0x1b2536, 0x2b2c33, 0x30231e, 0x272a3d, 0x242424];
 
 thread_local! {
-    static TOOL_LOGOS: RefCell<HashMap<(usize, u32), Arc<Image>>> = RefCell::default();
+    static TOOL_LOGOS: RefCell<HashMap<(usize, u32, Option<u32>), Arc<Image>>> = RefCell::default();
 }
 
 /// GPUI rasterizes an SVG image at its intrinsic size and samples it without mipmaps, so each
 /// mark is rasterized at exactly the device pixels it covers instead of being scaled down.
-fn tool_logo(index: usize, dimension: f32, scale: f32) -> Img {
+fn tool_logo(index: usize, dimension: f32, scale: f32, ink: Option<(&str, u32)>) -> Img {
     let device = (dimension * scale).round() as u32;
     let image = TOOL_LOGOS.with_borrow_mut(|cache| {
         cache
-            .entry((index, device))
+            .entry((index, device, ink.map(|(_, color)| color)))
             .or_insert_with(|| {
                 let svg = TOOL_SVGS[index].replacen(
                     "<svg ",
                     &format!("<svg width=\"{device}\" height=\"{device}\" "),
                     1,
                 );
+                let svg = match ink {
+                    Some((source, color)) => svg.replace(source, &format!("#{color:06x}")),
+                    None => svg,
+                };
                 Arc::new(Image::from_bytes(ImageFormat::Svg, svg.into_bytes()))
             })
             .clone()
@@ -55,7 +59,15 @@ fn tool_logo(index: usize, dimension: f32, scale: f32) -> Img {
 
 pub(crate) fn agent_logo(tool: &str, dimension: f32, scale: f32) -> Img {
     let index = TOOLS.iter().position(|&(name, _)| name == tool).expect("known session tool");
-    tool_logo(index, dimension, scale)
+    // Monochrome marks need dark ink on a light tab. The launcher keeps the
+    // supplied white marks on their branded dark tiles in every appearance.
+    let p = palette();
+    let ink = match (p.light, tool) {
+        (true, "Codex") => Some(("#ffffff", p.text)),
+        (true, "OpenCode") => Some(("#EEEEEE", p.text)),
+        _ => None,
+    };
+    tool_logo(index, dimension, scale, ink)
 }
 
 fn icon(path: &'static str, color: u32, dimension: f32) -> Svg {
@@ -84,12 +96,12 @@ fn tool_button(
         .justify_center()
         .rounded(px(8.))
         .cursor_pointer()
-        .when(active, |d| d.bg(rgb(SELECTED)))
-        .hover(|d| d.bg(rgb(RAISED)))
-        .focus_visible(|d| d.bg(rgb(FOCUS)))
+        .when(active, |d| d.bg(rgb(palette().selected)))
+        .hover(|d| d.bg(rgb(palette().raised)))
+        .focus_visible(|d| d.bg(rgb(palette().focus)))
         .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
         .tooltip(move |w, cx| Tooltip::new(title).build(w, cx))
-        .child(icon(path, if active { TEXT } else { MUTED }, 16.))
+        .child(icon(path, if active { palette().text } else { palette().muted }, 16.))
 }
 
 /// `(index, count)` places the tab in the strip, for the context menu.
@@ -106,7 +118,7 @@ fn workspace_tab(
             title.clone(),
             format!("Arquivo: {title}"),
             path.display().to_string(),
-            icon("icons/file-text.svg", ACCENT, 14.).into_any_element(),
+            icon("icons/file-text.svg", palette().accent, 14.).into_any_element(),
             false,
             false,
         ),
@@ -114,7 +126,7 @@ fn workspace_tab(
             title.clone(),
             format!("Comparação: {title}"),
             path.clone(),
-            icon("icons/git-compare.svg", 0x9bc6b4, 14.).into_any_element(),
+            icon("icons/git-compare.svg", palette().compare, 14.).into_any_element(),
             false,
             false,
         ),
@@ -122,7 +134,7 @@ fn workspace_tab(
             SharedString::from(format!("{tool} · Chat")),
             format!("Chat {id}: {tool}"),
             format!("Conversa com {tool} #{id}"),
-            icon("icons/message-square.svg", ACCENT, 14.).into_any_element(),
+            icon("icons/message-square.svg", palette().accent, 14.).into_any_element(),
             true,
             !view.read(cx).running(),
         ),
@@ -150,8 +162,8 @@ fn workspace_tab(
         .items_center()
         .pr(px(4.))
         .rounded(px(8.))
-        .when(selected, |d| d.bg(rgb(SELECTED)))
-        .when(!selected, |d| d.hover(|d| d.bg(rgb(RAISED))))
+        .when(selected, |d| d.bg(rgb(palette().selected)))
+        .when(!selected, |d| d.hover(|d| d.bg(rgb(palette().raised))))
         .child(
             div()
                 .id(("select-tab", id))
@@ -169,8 +181,8 @@ fn workspace_tab(
                 .gap(px(7.))
                 .rounded_l(px(8.))
                 .cursor_pointer()
-                .text_color(rgb(if selected { TEXT } else { MUTED }))
-                .focus_visible(|d| d.bg(rgb(FOCUS)))
+                .text_color(rgb(if selected { palette().text } else { palette().muted }))
+                .focus_visible(|d| d.bg(rgb(palette().focus)))
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .on_click(cx.listener(move |v, _, w, cx| v.activate_tab(id, w, cx)))
                 .child(glyph)
@@ -179,7 +191,7 @@ fn workspace_tab(
                     d.child(
                         div()
                             .text_size(px(11.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(palette().faint))
                             .child("encerrada"),
                     )
                 })
@@ -191,7 +203,7 @@ fn workspace_tab(
                             .size(px(7.))
                             .flex_none()
                             .rounded_full()
-                            .bg(rgb(0xeacb9e)),
+                            .bg(rgb(palette().warning)),
                     )
                 })
                 .when(terminal, |d| {
@@ -199,7 +211,7 @@ fn workspace_tab(
                         div()
                             .flex_none()
                             .text_size(px(11.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(palette().faint))
                             .child(format!("#{id}")),
                     )
                 }),
@@ -217,12 +229,12 @@ fn workspace_tab(
                 .justify_center()
                 .rounded(px(6.))
                 .cursor_pointer()
-                .hover(|d| d.bg(rgb(LINE)))
-                .focus_visible(|d| d.bg(rgb(FOCUS)))
+                .hover(|d| d.bg(rgb(palette().line)))
+                .focus_visible(|d| d.bg(rgb(palette().focus)))
                 .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                 .tooltip(|w, cx| Tooltip::new("Fechar aba").build(w, cx))
                 .on_click(cx.listener(move |v, _, w, cx| v.close_tab(id, w, cx)))
-                .child(icon("icons/x.svg", if selected { MUTED } else { FAINT }, 12.)),
+                .child(icon("icons/x.svg", if selected { palette().muted } else { palette().faint }, 12.)),
         )
         .context_menu({
             let this = cx.weak_entity();
@@ -260,8 +272,8 @@ impl Phoenix {
             .gap(px(2.))
             .rounded(px(14.))
             .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(RAISED));
+            .border_color(rgb(palette().line))
+            .bg(rgb(palette().raised));
         for (i, (name, bin)) in TOOLS.iter().enumerate() {
             let tile = TOOL_TILES[i];
             list = list.child(
@@ -276,7 +288,7 @@ impl Phoenix {
                     .gap(px(14.))
                     .rounded(px(10.))
                     .cursor_pointer()
-                    .hover(|d| d.bg(rgb(SELECTED)))
+                    .hover(|d| d.bg(rgb(palette().selected)))
                     .on_click(cx.listener(move |v, _, w, cx| v.launch(i, w, cx)))
                     .child(
                         div()
@@ -287,7 +299,7 @@ impl Phoenix {
                             .justify_center()
                             .rounded(px(10.))
                             .bg(rgb(tile))
-                            .child(tool_logo(i, 20., scale)),
+                            .child(tool_logo(i, 20., scale, None)),
                     )
                     .child(
                         div()
@@ -305,9 +317,8 @@ impl Phoenix {
                             .child(
                                 div()
                                     .truncate()
-                                    .font_family("Consolas")
                                     .text_size(px(12.))
-                                    .text_color(rgb(FAINT))
+                                    .text_color(rgb(palette().faint))
                                     .child(*bin),
                             ),
                     )
@@ -318,10 +329,10 @@ impl Phoenix {
                             .py(px(2.))
                             .rounded(px(6.))
                             .border_1()
-                            .border_color(rgb(LINE))
-                            .bg(rgb(PANEL))
+                            .border_color(rgb(palette().line))
+                            .bg(rgb(palette().panel))
                             .text_size(px(11.))
-                            .text_color(rgb(MUTED))
+                            .text_color(rgb(palette().muted))
                             .child(format!("Ctrl {}", i + 1)),
                     ),
             );
@@ -329,7 +340,7 @@ impl Phoenix {
         div()
             .absolute()
             .inset_0()
-            .bg(rgb(PANEL))
+            .bg(rgb(palette().panel))
             .flex()
             .items_center()
             .justify_center()
@@ -364,7 +375,7 @@ impl Phoenix {
                                     .child(
                                         div()
                                             .text_size(px(14.))
-                                            .text_color(rgb(MUTED))
+                                            .text_color(rgb(palette().muted))
                                             .child(if self.prefs.agent_chat {
                                                 "Os agentes abrem no Chat. O PowerShell abre no terminal."
                                             } else {
@@ -381,39 +392,39 @@ impl Phoenix {
         let directory = self.directory.clone();
         let parent = directory.parent().and_then(|p| p.file_name());
         let folder = div().id("footer-path").min_w_0().flex().items_center().gap(px(5.))
-            .child(icon("icons/folder.svg", MUTED, 14.))
+            .child(icon("icons/folder.svg", palette().muted, 14.))
             .when_some(parent, |d, parent| d
-                .child(div().min_w_0().max_w(px(94.)).truncate().text_color(rgb(MUTED))
+                .child(div().min_w_0().max_w(px(94.)).truncate().text_color(rgb(palette().muted))
                     .child(parent.to_string_lossy().into_owned()))
-                .child(icon("icons/chevron-right.svg", FAINT, 11.)))
+                .child(icon("icons/chevron-right.svg", palette().faint, 11.)))
             .child(div().min_w_0().truncate().font_weight(FontWeight::SEMIBOLD)
-                .text_color(rgb(TEXT)).child(folder_name(&directory)))
+                .text_color(rgb(palette().text)).child(folder_name(&directory)))
             .tooltip(move |w, cx| Tooltip::new(directory.display().to_string()).build(w, cx));
         let repo = self.review.as_ref().and_then(|review| review.read(cx).repo.as_ref());
         div().id("workspace-status").role(Role::Group).aria_label("Status do projeto")
             .flex_none().flex().items_center().h(px(34.)).px(px(9.)).gap(px(10.))
-            .border_t_1().border_color(rgb(LINE)).bg(rgb(RAISED)).text_size(px(12.))
+            .border_t_1().border_color(rgb(palette().line)).bg(rgb(palette().raised)).text_size(px(12.))
             .child(div().flex_1().min_w_0().flex().items_center().gap(px(9.)).overflow_hidden()
                 .child(folder)
                 .when_some(repo, |d, repo| {
                     let branch = SharedString::from(repo.branch.clone());
                     d.child(div().id("footer-branch").min_w_0().max_w(px(208.)).h(px(21.))
                         .flex().items_center().gap(px(4.)).px(px(7.)).rounded(px(6.))
-                        .bg(rgb(ACCENT_SOFT)).text_color(rgb(ACCENT)).text_size(px(11.))
+                        .bg(rgb(palette().accent_soft)).text_color(rgb(palette().accent)).text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
-                        .child(icon("icons/git-branch.svg", ACCENT, 12.))
+                        .child(icon("icons/git-branch.svg", palette().accent, 12.))
                         .child(div().min_w_0().truncate().child(branch.clone()))
                         .tooltip(move |w, cx| Tooltip::new(branch.clone()).build(w, cx)))
                 }))
-            .child(div().w(px(1.)).h(px(14.)).flex_none().bg(rgb(SELECTED)))
+            .child(div().w(px(1.)).h(px(14.)).flex_none().bg(rgb(palette().selected)))
             .child(div().id("resources").role(Role::Button).aria_label("Gerenciador de recursos")
                 .tab_index(0).cursor_pointer().flex_none().flex().items_center()
                 .gap(px(6.)).h(px(25.)).px(px(6.)).rounded(px(6.))
-                .text_color(rgb(TEXT)).font_weight(FontWeight::MEDIUM)
-                .hover(|d| d.bg(rgb(SELECTED))).focus_visible(|d| d.bg(rgb(FOCUS)))
+                .text_color(rgb(palette().text)).font_weight(FontWeight::MEDIUM)
+                .hover(|d| d.bg(rgb(palette().selected))).focus_visible(|d| d.bg(rgb(palette().focus)))
                 .on_click(cx.listener(|v, _, w, cx| v.open_resources(w, cx)))
-                .child(icon("icons/activity.svg", MUTED, 14.)).child("Recursos")
-                .child(icon("icons/chevron-up.svg", MUTED, 11.)))
+                .child(icon("icons/activity.svg", palette().muted, 14.)).child("Recursos")
+                .child(icon("icons/chevron-up.svg", palette().muted, 11.)))
     }
 
     pub(crate) fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
@@ -484,7 +495,7 @@ impl Phoenix {
             .gap_1()
             .px_2()
             .border_b_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().line))
             .child(
                 tool_button(
                     "side-nav",
@@ -557,7 +568,7 @@ impl Phoenix {
             .flex_col()
             .flex_1()
             .min_h_0()
-            .bg(rgb(PANEL))
+            .bg(rgb(palette().panel))
             .overflow_hidden();
         let body = if self.settings {
             body.child(self.settings_page(cx))
@@ -583,8 +594,8 @@ impl Phoenix {
             .flex_col()
             .rounded(px(12.))
             .border_1()
-            .border_color(rgb(LINE))
-            .bg(rgb(PANEL))
+            .border_color(rgb(palette().line))
+            .bg(rgb(palette().panel))
             .overflow_hidden()
             .child(header)
             .when(!self.notice.is_empty(), |d| {
@@ -592,10 +603,10 @@ impl Phoenix {
                     div()
                         .px(px(14.))
                         .py(px(6.))
-                        .bg(rgb(0x2b241c))
+                        .bg(rgb(palette().warning_fill))
                         .border_b_1()
-                        .border_color(rgb(0x3a2f22))
-                        .text_color(rgb(0xeacb9e))
+                        .border_color(rgb(palette().warning_border))
+                        .text_color(rgb(palette().warning))
                         .child(self.notice.clone()),
                 )
             })
@@ -633,8 +644,8 @@ impl Phoenix {
                 .gap(px(2.))
                 .rounded(px(10.))
                 .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(FRAME));
+                .border_color(rgb(palette().line))
+                .bg(rgb(palette().frame));
             for (mode, label, glyph) in [
                 (InspectorMode::Files, "Arquivos", "icons/folder-tree.svg"),
                 (InspectorMode::Git, "Git", "icons/git-branch.svg"),
@@ -648,7 +659,7 @@ impl Phoenix {
                         .aria_label(label)
                         .aria_selected(on)
                         .tab_index(0)
-                        .focus_visible(|d| d.bg(rgb(FOCUS)))
+                        .focus_visible(|d| d.bg(rgb(palette().focus)))
                         .cursor_pointer()
                         .flex()
                         .gap(px(6.))
@@ -656,9 +667,9 @@ impl Phoenix {
                         .rounded(px(7.))
                         .h(px(28.))
                         .px(px(12.))
-                        .text_color(rgb(if on { TEXT } else { MUTED }))
-                        .when(on, |d| d.bg(rgb(SELECTED)))
-                        .when(!on, |d| d.hover(|d| d.bg(rgb(RAISED)).text_color(rgb(TEXT))))
+                        .text_color(rgb(if on { palette().text } else { palette().muted }))
+                        .when(on, |d| d.bg(rgb(palette().selected)))
+                        .when(!on, |d| d.hover(|d| d.bg(rgb(palette().raised)).text_color(rgb(palette().text))))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             if v.prefs.inspector_mode != mode {
                                 v.prefs.inspector_mode = mode;
@@ -666,7 +677,7 @@ impl Phoenix {
                                 cx.notify();
                             }
                         }))
-                        .child(icon(glyph, if on { ACCENT } else { MUTED }, 14.))
+                        .child(icon(glyph, if on { palette().accent } else { palette().muted }, 14.))
                         .child(label),
                 );
             }
@@ -677,7 +688,7 @@ impl Phoenix {
                 .h(px(48.))
                 .px_2()
                 .border_b_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(palette().line))
                 .child(segments);
             let section = || div().flex().flex_col().flex_1().min_h_0().overflow_hidden();
             let pane = div()
@@ -686,10 +697,10 @@ impl Phoenix {
                 .h_full()
                 .w(px((width * 0.25).clamp(275., 355.)))
                 .flex_none()
-                .bg(rgb(PANEL))
+                .bg(rgb(palette().panel))
                 .rounded(px(12.))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(palette().line))
                 .overflow_hidden()
                 .child(bar)
                 // Cached: terminal output re-renders the window every frame, and these
@@ -699,7 +710,7 @@ impl Phoenix {
                     d.child(section().child(explorer.cached(StyleRefinement::default().size_full())))
                 })
                 .when(self.prefs.inspector_mode == InspectorMode::Split, |d| {
-                    d.child(div().h(px(1.)).flex_none().bg(rgb(LINE)))
+                    d.child(div().h(px(1.)).flex_none().bg(rgb(palette().line)))
                 })
                 .when(show_git, |d| {
                     let review = self.review.as_ref().unwrap().clone();
@@ -711,9 +722,8 @@ impl Phoenix {
             .size_full()
             .flex()
             .flex_col()
-            .bg(rgb(FRAME))
-            .font_family(UI_FONT)
-            .text_color(rgb(TEXT))
+            .bg(rgb(palette().frame))
+            .text_color(rgb(palette().text))
             .text_size(px(14.))
             .overflow_hidden();
         #[cfg(windows)]

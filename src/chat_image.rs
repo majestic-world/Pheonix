@@ -1,4 +1,4 @@
-use crate::theme::{LINE, PANEL, RAISED, TEXT};
+use crate::theme::palette;
 use anyhow::{Context as _, Result, bail, ensure};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -111,9 +111,9 @@ pub(crate) fn strip<'a>(
                     .h(px(72.))
                     .rounded(px(9.))
                     .overflow_hidden()
-                    .bg(rgb(PANEL))
+                    .bg(rgb(palette().panel))
                     .border_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(palette().line))
                     .child(
                         img(image.clone())
                             .size_full()
@@ -126,8 +126,8 @@ pub(crate) fn strip<'a>(
                             .bottom(px(4.))
                             .px(px(5.))
                             .rounded(px(4.))
-                            .bg(rgb(PANEL))
-                            .text_color(rgb(TEXT))
+                            .bg(rgb(palette().panel))
+                            .text_color(rgb(palette().text))
                             .text_size(px(11.))
                             .child(format!("#{id}")),
                     )
@@ -140,8 +140,8 @@ pub(crate) fn strip<'a>(
                                     .xsmall()
                                     .size(px(19.))
                                     .rounded_full()
-                                    .bg(rgb(RAISED))
-                                    .text_color(rgb(TEXT))
+                                    .bg(rgb(palette().raised))
+                                    .text_color(rgb(palette().text))
                                     .icon(Icon::empty().path("icons/x.svg"))
                                     .accessibility_label(format!("Remover imagem #{id}"))
                                     .tooltip("Remover imagem")

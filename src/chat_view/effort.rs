@@ -1,7 +1,7 @@
 use super::ChatView;
 use crate::{
     chat::{Choice, Setting},
-    theme::{ACCENT, FOCUS, MUTED, RAISED, SELECTED, TEXT},
+    theme::palette,
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -124,7 +124,7 @@ impl ChatView {
             None => SharedString::from(if speed == Some(true) { "Fast ativado" } else { "Fast desativado" }),
         };
         if !self.configurable() {
-            return div().truncate().text_size(px(13.)).text_color(rgb(MUTED)).child(label).into_any_element();
+            return div().truncate().text_size(px(13.)).text_color(rgb(palette().muted)).child(label).into_any_element();
         }
         let name = match levels {
             Some((s, _)) => format!("{}: {label}", s.label),
@@ -145,7 +145,7 @@ impl ChatView {
             }))
             .trigger(Button::new("chat-effort-trigger")
                 .small().ghost().min_w_0().max_w(px(145.)).rounded(px(8.))
-                .border_1().border_color(rgb(SELECTED))
+                .border_1().border_color(rgb(palette().selected))
                 .icon(Icon::empty().path(if speed == Some(true) || levels.is_none() {
                     "icons/zap.svg"
                 } else { "icons/brain.svg" }))
@@ -180,9 +180,9 @@ impl ChatView {
             div().id("chat-fast-mode").role(Role::Button).aria_label("Modo Fast")
                 .aria_toggled(if on { Toggled::True } else { Toggled::False })
                 .tab_index(0).size(px(30.)).flex().items_center().justify_center()
-                .rounded(px(8.)).cursor_pointer().text_color(rgb(if on { ACCENT } else { MUTED }))
-                .when(on, |d| d.bg(rgb(FOCUS)))
-                .hover(|d| d.bg(rgb(SELECTED))).focus_visible(|d| d.bg(rgb(FOCUS)))
+                .rounded(px(8.)).cursor_pointer().text_color(rgb(if on { palette().accent } else { palette().muted }))
+                .when(on, |d| d.bg(rgb(palette().focus)))
+                .hover(|d| d.bg(rgb(palette().selected))).focus_visible(|d| d.bg(rgb(palette().focus)))
                 .tooltip(move |w, cx| Tooltip::new(if on {
                     "Desativar modo Fast · A velocidade extra pode ter custo adicional."
                 } else {
@@ -190,7 +190,7 @@ impl ChatView {
                 }).build(w, cx))
                 .on_click(cx.listener(move |v, _, _, cx| v.pick(revision, Pick::Speed, cx)))
                 .child(Icon::empty().path("icons/zap.svg").size(px(16.))
-                    .text_color(rgb(if on { ACCENT } else { MUTED }))).into_any_element()
+                    .text_color(rgb(if on { palette().accent } else { palette().muted }))).into_any_element()
         } else {
             div().size(px(30.)).into_any_element()
         };
@@ -213,8 +213,8 @@ impl ChatView {
                 v.pick(revision, Pick::Level(i), cx);
             }))
             .w(width).px(px(12.)).pt(px(13.)).pb(px(12.))
-            .flex().flex_col().gap(px(9.)).bg(rgb(RAISED)).text_color(rgb(TEXT))
-            .border_1().border_color(rgb(0x35363e)).rounded(px(17.)).shadow_lg()
+            .flex().flex_col().gap(px(9.)).bg(rgb(palette().raised)).text_color(rgb(palette().text))
+            .border_1().border_color(rgb(palette().effort_border)).rounded(px(17.)).shadow_lg()
             .child(div().flex().items_start().w_full()
                 .child(fast)
                 .child(div().flex_1().min_w_0().flex().flex_col().items_center().justify_center()
@@ -222,7 +222,7 @@ impl ChatView {
                         .font_weight(FontWeight::SEMIBOLD).child(title))
                     .when_some(self.model_title(), |d, model|
                         d.child(div().max_w_full().truncate().text_size(px(13.)).line_height(px(17.))
-                            .text_color(rgb(MUTED)).child(model.clone()))))
+                            .text_color(rgb(palette().muted)).child(model.clone()))))
                 .child(div().size(px(30.)).when_some(reset, |d, (i, name)| {
                     d.child(Button::new("chat-effort-reset").ghost().small().size(px(30.))
                         .icon(Icon::empty().path("icons/rotate-ccw.svg"))
@@ -246,9 +246,9 @@ impl ChatView {
                 if v.effort_picker.accepts(revision) && v.effort_picker.preview.take().is_some() { cx.notify(); }
             }))
             .when(n > 1, |d| d.child(div().absolute().left(px(2.)).right(px(2.)).top(px(7.))
-                .h(px(20.)).rounded_full().overflow_hidden().bg(rgb(0x42434b))
+                .h(px(20.)).rounded_full().overflow_hidden().bg(rgb(palette().track))
                 .when_some(display, |rail, i| rail.child(div().h_full().w(x(i) - px(2.))
-                    .bg(rgb(0xededf1))))));
+                    .bg(rgb(palette().text))))));
         for (i, c) in s.choices.iter().enumerate() {
             let center = x(i);
             let left = if i == 0 { px(0.) } else { (center + x(i - 1)) / 2. };
@@ -258,18 +258,18 @@ impl ChatView {
                 // Give the antialiased circle a transparent gutter on every side of its mask.
                 svg().data(br#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 28 28"><circle cx="14" cy="14" r="13"/></svg>"#)
                     .absolute().left(center - left - px(14.)).top(px(3.))
-                    .size(px(28.)).text_color(rgb(0xffffff)).into_any_element()
+                    .size(px(28.)).text_color(rgb(palette().thumb)).into_any_element()
             } else {
                 div().absolute().left(center - left - px(2.)).top(px(15.))
                     .size(px(4.)).rounded_full()
-                    .bg(rgb(if display.is_some_and(|d| i < d) { 0x777880 } else { 0xa4a5ae }))
+                    .bg(rgb(if display.is_some_and(|d| i < d) { palette().tick_on } else { palette().tick_off }))
                     .into_any_element()
             };
             let label = SharedString::from(level_label(&c.id, &c.label).to_owned());
             row = row.child(div().id(("chat-effort-level", i)).role(Role::Button)
                 .aria_label(label.clone()).aria_selected(selected == Some(i)).tab_index(0)
                 .absolute().left(left).w(right - left).h_full().cursor_pointer().rounded(px(8.))
-                .focus_visible(|d| d.border_1().border_color(rgb(ACCENT)))
+                .focus_visible(|d| d.border_1().border_color(rgb(palette().accent)))
                 .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
                 .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, _, cx| {
                     if v.effort_picker.accepts(revision) {

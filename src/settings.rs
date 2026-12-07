@@ -1,5 +1,6 @@
-//! The preferences page, shown in the center panel: PowerShell family, where new
-//! worktrees go, CLI paths and (later) the theme.
+//! Application preferences displayed in the center panel.
+pub(crate) mod fonts;
+
 use crate::{
     Phoenix, TOOLS,
     shell::{self, Family},
@@ -12,7 +13,6 @@ use rfd::AsyncFileDialog;
 const INSTALL_URL: &str =
     "https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows";
 const WINGET: &str = "winget install --id Microsoft.PowerShell --source winget";
-const WARNING: u32 = 0xeacb9e;
 
 fn card(title: &'static str, description: &'static str) -> Div {
     div()
@@ -22,8 +22,8 @@ fn card(title: &'static str, description: &'static str) -> Div {
         .p(px(20.))
         .rounded(px(12.))
         .border_1()
-        .border_color(rgb(LINE))
-        .bg(rgb(RAISED))
+        .border_color(rgb(palette().line))
+        .bg(rgb(palette().raised))
         .child(
             div()
                 .flex()
@@ -38,7 +38,7 @@ fn card(title: &'static str, description: &'static str) -> Div {
                 .child(
                     div()
                         .text_size(px(13.))
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(palette().muted))
                         .child(description),
                 ),
         )
@@ -65,10 +65,10 @@ fn choice(
         .py(px(12.))
         .rounded(px(10.))
         .border_1()
-        .border_color(rgb(if selected { ACCENT } else { LINE }))
-        .bg(rgb(if selected { ACCENT_SOFT } else { PANEL }))
+        .border_color(rgb(if selected { palette().accent } else { palette().line }))
+        .bg(rgb(if selected { palette().accent_soft } else { palette().panel }))
         .when(enabled, |d| d.cursor_pointer())
-        .when(enabled && !selected, |d| d.hover(|d| d.bg(rgb(SELECTED))))
+        .when(enabled && !selected, |d| d.hover(|d| d.bg(rgb(palette().selected))))
         .child(
             div()
                 .size(px(16.))
@@ -78,9 +78,9 @@ fn choice(
                 .justify_center()
                 .rounded_full()
                 .border_2()
-                .border_color(rgb(if selected { ACCENT } else { FAINT }))
+                .border_color(rgb(if selected { palette().accent } else { palette().faint }))
                 .when(selected, |d| {
-                    d.child(div().size(px(6.)).rounded_full().bg(rgb(ACCENT)))
+                    d.child(div().size(px(6.)).rounded_full().bg(rgb(palette().accent)))
                 }),
         )
         .child(
@@ -93,14 +93,14 @@ fn choice(
                 .child(
                     div()
                         .text_size(px(14.))
-                        .text_color(rgb(if enabled { TEXT } else { FAINT }))
+                        .text_color(rgb(if enabled { palette().text } else { palette().faint }))
                         .child(title),
                 )
                 .child(
                     div()
                         .truncate()
                         .text_size(px(12.))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(palette().faint))
                         .child(detail),
                 ),
         )
@@ -111,6 +111,7 @@ impl Phoenix {
         self.settings = true;
         self.launcher_open = false;
         w.focus(&self.workspace_focus, cx);
+        self.prepare_font_picker(w, cx);
         self.shells = None;
         let task = cx.background_spawn(async { shell::survey() });
         cx.spawn(async move |this, cx| {
@@ -166,15 +167,15 @@ impl Phoenix {
                     .aria_toggled(if on { Toggled::True } else { Toggled::False })
                     .tab_index(0).flex().items_center().justify_between()
                     .px(px(10.)).py(px(7.)).rounded(px(6.)).cursor_pointer()
-                    .hover(|s| s.bg(rgb(SELECTED))).focus_visible(|s| s.bg(rgb(SELECTED)))
+                    .hover(|s| s.bg(rgb(palette().selected))).focus_visible(|s| s.bg(rgb(palette().selected)))
                     .on_click(cx.listener(move |v, _, w, cx| v.change_agent_access(index, !on, false, w, cx)))
                     .child(div().flex().items_center().gap(px(8.))
                         .child(div().text_size(px(13.)).child(name))
-                        .when(terminal_only, |d| d.child(div().text_size(px(11.)).text_color(rgb(MUTED)).child("Somente no terminal"))))
+                        .when(terminal_only, |d| d.child(div().text_size(px(11.)).text_color(rgb(palette().muted)).child("Somente no terminal"))))
                     .child(div().w(px(30.)).h(px(17.)).rounded_full().px(px(3.))
                         .flex().items_center().when(on, |s| s.justify_end())
-                        .bg(rgb(if on { WARNING } else { SELECTED }))
-                        .child(div().size(px(11.)).rounded_full().bg(rgb(if on { PANEL } else { MUTED })))),
+                        .bg(rgb(if on { palette().warning } else { palette().selected }))
+                        .child(div().size(px(11.)).rounded_full().bg(rgb(if on { palette().panel } else { palette().muted })))),
             );
         }
         card("Acesso completo", "Desligado: o agente segue suas próprias regras de aprovação. A escolha vale para novas sessões em todos os projetos. No chat, depende do suporte nativo do agente.").child(rows)
@@ -229,8 +230,8 @@ impl Phoenix {
                     .p(px(14.))
                     .rounded(px(10.))
                     .border_1()
-                    .border_color(rgb(0x3a2f22))
-                    .bg(rgb(0x2b241c))
+                    .border_color(rgb(palette().warning_border))
+                    .bg(rgb(palette().warning_fill))
                     .child(
                         div()
                             .flex()
@@ -240,13 +241,13 @@ impl Phoenix {
                                     .path("icons/triangle-alert.svg")
                                     .size(px(16.))
                                     .flex_none()
-                                    .text_color(rgb(WARNING)),
+                                    .text_color(rgb(palette().warning)),
                             )
                             .child(
                                 div()
                                     .text_size(px(13.))
                                     .line_height(px(19.))
-                                    .text_color(rgb(WARNING))
+                                    .text_color(rgb(palette().warning))
                                     .child("O PowerShell 7 não está instalado. Ele inicia mais rápido, tem cores, autocompletar e edição de linha melhores e é o que os agentes esperam. Instale para extrair o melhor do terminal."),
                             ),
                     )
@@ -275,7 +276,7 @@ impl Phoenix {
             card = card.child(
                 div()
                     .text_size(px(12.))
-                    .text_color(rgb(WARNING))
+                    .text_color(rgb(palette().warning))
                     .child("Um executável próprio está definido em Caminhos CLI e tem prioridade sobre esta escolha."),
             );
         }
@@ -298,21 +299,20 @@ impl Phoenix {
                 .py(px(9.))
                 .rounded(px(8.))
                 .border_1()
-                .border_color(rgb(LINE))
-                .bg(rgb(PANEL))
+                .border_color(rgb(palette().line))
+                .bg(rgb(palette().panel))
                 .child(
                     svg()
                         .path("icons/folder.svg")
                         .size(px(15.))
                         .flex_none()
-                        .text_color(rgb(MUTED)),
+                        .text_color(rgb(palette().muted)),
                 )
                 .child(
                     div()
                         .flex_1()
                         .min_w_0()
                         .truncate()
-                        .font_family("Consolas")
                         .text_size(px(13.))
                         .child(base.display().to_string()),
                 )
@@ -321,7 +321,7 @@ impl Phoenix {
                         div()
                             .flex_none()
                             .text_size(px(12.))
-                            .text_color(rgb(FAINT))
+                            .text_color(rgb(palette().faint))
                             .child("padrão"),
                     )
                 }),
@@ -363,66 +363,47 @@ impl Phoenix {
         )
     }
 
-    // TODO(themes): make themes selectable. Only the dark theme exists today; the other
-    // cards show the planned choices.
-    fn theme_card(&self) -> Div {
-        let theme = |name: &'static str, colors: [u32; 4], current: bool| {
+    fn theme_card(&self, cx: &Context<Self>) -> Div {
+        let tiles = AppearanceTheme::ALL.into_iter().enumerate().map(|(index, theme)| {
+            let selected = theme == self.prefs.theme;
+            let [frame, panel, accent, muted] = theme.preview();
+            let stroke = |width, color| div().w(relative(width)).h(px(3.)).rounded_full().bg(rgb(color));
             div()
-                .flex_1()
-                .flex()
-                .flex_col()
-                .gap(px(8.))
-                .p(px(10.))
-                .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(if current { ACCENT } else { LINE }))
-                .bg(rgb(PANEL))
-                .when(!current, |d| d.opacity(0.55))
-                .child(
-                    div()
-                        .h(px(54.))
-                        .rounded(px(6.))
-                        .bg(rgb(colors[0]))
-                        .flex()
-                        .gap(px(4.))
-                        .p(px(6.))
-                        .child(div().w(px(18.)).h_full().rounded(px(3.)).bg(rgb(colors[1])))
-                        .child(
-                            div()
-                                .flex_1()
-                                .flex()
-                                .flex_col()
-                                .gap(px(4.))
-                                .child(div().h(px(6.)).w(relative(0.7)).rounded(px(3.)).bg(rgb(colors[2])))
-                                .child(div().h(px(6.)).w(relative(0.45)).rounded(px(3.)).bg(rgb(colors[3]))),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .text_size(px(13.))
-                        .child(name)
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .text_color(rgb(if current { ACCENT } else { FAINT }))
-                                .child(if current { "Em uso" } else { "Em breve" }),
-                        ),
-                )
-        };
-        card("Tema", "Aparência da janela, dos painéis e do terminal.").child(
-            div()
-                .flex()
-                .gap(px(12.))
-                .child(theme("Phoenix Escuro", [FRAME, PANEL, ACCENT, MUTED], true))
-                .child(theme("Phoenix Claro", [0xf4f3f8, 0xffffff, 0x7b68c9, 0xa8a6b5], false))
-                .child(theme("Alto contraste", [0x000000, 0x0d0d0d, 0xffd400, 0xffffff], false)),
+                .id(("appearance-theme", index))
+                .role(Role::RadioButton).aria_label(theme.name()).aria_selected(selected)
+                .tab_index(0).cursor_pointer().flex().flex_col().flex_grow(1.)
+                .flex_basis(relative(0.30)).min_w(px(126.))
+                .p(px(6.)).gap(px(4.)).rounded(px(9.)).border_1()
+                .bg(rgb(palette().panel)).border_color(rgb(if selected { palette().accent } else { palette().line }))
+                .hover(|s| s.bg(rgb(palette().selected)))
+                .focus_visible(|s| s.border_color(rgb(palette().accent)))
+                .child(div().flex().h(px(46.)).gap(px(5.)).p(px(5.)).rounded(px(5.)).bg(rgb(frame))
+                    .child(div().w(px(25.)).rounded(px(3.)).bg(rgb(panel)).p(px(4.))
+                        .child(stroke(0.75, muted)))
+                    .child(div().flex_1().flex().flex_col().justify_center().gap(px(4.))
+                        .rounded(px(3.)).px(px(8.)).bg(rgb(panel))
+                        .child(stroke(0.64, accent)).child(stroke(0.80, muted))
+                        .child(stroke(0.43, muted))))
+                .child(div().flex().items_center().justify_between()
+                    .px(px(4.)).py(px(3.)).text_size(px(13.))
+                    .child(theme.name())
+                    .when(selected, |d| d.child(svg().path("icons/check.svg")
+                        .size(px(14.)).flex_none().text_color(rgb(palette().accent)))))
+                .on_click(cx.listener(move |view, _, _, cx| {
+                    if view.prefs.theme != theme {
+                        view.prefs.theme = theme;
+                        theme.apply(cx);
+                        view.persist();
+                        cx.notify();
+                    }
+                }))
+        });
+        card("Tema", "Paleta da janela, dos painéis e do terminal.").child(
+            div().flex().flex_wrap().gap(px(8.)).children(tiles),
         )
     }
 
-    pub fn settings_page(&self, cx: &Context<Self>) -> Stateful<Div> {
+    pub fn settings_page(&mut self, cx: &mut Context<Self>) -> Stateful<Div> {
         div()
             .id("settings-page")
             .role(Role::Group)
@@ -455,7 +436,7 @@ impl Phoenix {
                             .child(
                                 div()
                                     .text_size(px(13.))
-                                    .text_color(rgb(MUTED))
+                                    .text_color(rgb(palette().muted))
                                     .child("Salvas automaticamente em %LOCALAPPDATA%\\Phoenix IDE\\projects.json."),
                             ),
                     )
@@ -470,7 +451,8 @@ impl Phoenix {
                         )
                         .child(self.cli_paths(cx)),
                     )
-                    .child(self.theme_card()),
+                    .child(self.theme_card(cx))
+                    .child(self.font_settings(cx)),
             )
     }
 }

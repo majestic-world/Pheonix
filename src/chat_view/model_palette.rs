@@ -1,5 +1,5 @@
 use super::model_identity::ModelIdentity;
-use crate::theme::{ACCENT, ACCENT_SOFT, FOCUS, LINE, MUTED, PANEL, RAISED, TEXT};
+use crate::theme::palette;
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     IndexPath,
@@ -113,7 +113,7 @@ impl ListDelegate for ModelCatalog {
                 d.child(
                     div()
                         .truncate()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(palette().muted))
                         .text_size(px(11.))
                         .line_height(px(16.))
                         .child(model.route.clone()),
@@ -140,7 +140,7 @@ impl ListDelegate for ModelCatalog {
                                 .w(px(3.))
                                 .h(px(24.))
                                 .rounded_full()
-                                .when(active, |d| d.bg(rgb(ACCENT))),
+                                .when(active, |d| d.bg(rgb(palette().accent))),
                         )
                         .child(details)
                         .when_some(model.provider.as_ref(), |d, provider| {
@@ -150,8 +150,8 @@ impl ListDelegate for ModelCatalog {
                                     .truncate()
                                     .px(px(6.))
                                     .rounded(px(4.))
-                                    .bg(rgb(ACCENT_SOFT))
-                                    .text_color(rgb(ACCENT))
+                                    .bg(rgb(palette().accent_soft))
+                                    .text_color(rgb(palette().accent))
                                     .text_size(px(11.))
                                     .line_height(px(18.))
                                     .child(provider.clone()),
@@ -169,7 +169,7 @@ impl ListDelegate for ModelCatalog {
         div()
             .px(px(15.))
             .py(px(20.))
-            .text_color(rgb(MUTED))
+            .text_color(rgb(palette().muted))
             .text_size(px(13.))
             .child("Nenhum modelo encontrado. Tente outro nome, provedor ou ID.")
     }
@@ -179,11 +179,11 @@ fn keycap(key: &'static str) -> Div {
     div()
         .rounded(px(4.))
         .border_1()
-        .border_color(rgb(FOCUS))
+        .border_color(rgb(palette().focus))
         .px(px(4.))
         .text_size(px(11.))
         .line_height(px(16.))
-        .text_color(rgb(TEXT))
+        .text_color(rgb(palette().text))
         .child(key)
 }
 
@@ -196,16 +196,16 @@ pub(super) fn panel(list: &Entity<ListState<ModelCatalog>>, w: &Window, cx: &App
         .w(px(412.).min(bounds.width - px(20.)))
         .flex()
         .flex_col()
-        .bg(rgb(PANEL))
-        .text_color(rgb(TEXT))
+        .bg(rgb(palette().panel))
+        .text_color(rgb(palette().text))
         .border_1()
-        .border_color(rgb(FOCUS))
+        .border_color(rgb(palette().focus))
         .rounded(px(13.))
         .overflow_hidden()
         .shadow_lg()
         .child(
             div()
-                .bg(rgb(RAISED))
+                .bg(rgb(palette().raised))
                 .px(px(16.))
                 .py(px(12.))
                 .flex()
@@ -219,7 +219,7 @@ pub(super) fn panel(list: &Entity<ListState<ModelCatalog>>, w: &Window, cx: &App
                 )
                 .child(
                     div()
-                        .text_color(rgb(MUTED))
+                        .text_color(rgb(palette().muted))
                         .text_size(px(12.))
                         .child(format!("{count} no catálogo")),
                 ),
@@ -234,16 +234,16 @@ pub(super) fn panel(list: &Entity<ListState<ModelCatalog>>, w: &Window, cx: &App
         )
         .child(
             div()
-                .bg(rgb(RAISED))
+                .bg(rgb(palette().raised))
                 .border_t_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(palette().line))
                 .px(px(14.))
                 .py(px(7.))
                 .flex()
                 .items_center()
                 .gap(px(5.))
                 .text_size(px(11.))
-                .text_color(rgb(MUTED))
+                .text_color(rgb(palette().muted))
                 .child(keycap("↑ ↓"))
                 .child("Navegar")
                 .child(div().w(px(8.)))

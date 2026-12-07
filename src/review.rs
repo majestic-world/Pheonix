@@ -10,10 +10,7 @@ use crate::{
     Phoenix,
     modal::confirm,
     repository::{self, Change, Snapshot, Stat},
-    theme::{
-        ACCENT, ACCENT_SOFT, FAINT, GIT_ADDED, GIT_DELETED, GIT_RENAMED, LINE, MUTED, PANEL, RAISED,
-        SELECTED, TEXT, UI_FONT, git_status,
-    },
+    theme::{git_status, palette},
     workspace::{Entry, action, copy_with_check, copyable, menu_entry, primary_action},
 };
 use anyhow::Result;
@@ -35,7 +32,6 @@ use std::{
 };
 
 mod history;
-use history::UNPUSHED;
 
 /// Coalesce one burst of writes (an editor's atomic save, a formatter) into one nudge.
 const NUDGE_DELAY: Duration = Duration::from_millis(125);
@@ -101,12 +97,12 @@ fn stat_label(stat: Stat) -> Div {
         .gap(px(4.))
         .text_size(px(12.))
         .when(stat.added > 0, |d| {
-            d.child(div().text_color(rgb(GIT_ADDED)).child(format!("+{}", grouped(stat.added))))
+            d.child(div().text_color(rgb(palette().git_added)).child(format!("+{}", grouped(stat.added))))
         })
         .when(stat.deleted > 0, |d| {
             d.child(
                 div()
-                    .text_color(rgb(GIT_DELETED))
+                    .text_color(rgb(palette().git_deleted))
                     .child(format!("-{}", grouped(stat.deleted))),
             )
         })
@@ -860,7 +856,7 @@ impl Review {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .hover(|s| s.bg(rgb(RAISED)))
+            .hover(|s| s.bg(rgb(palette().raised)))
             .on_click(cx.listener(move |v, _, _, cx| {
                 if !v.collapsed.remove(&section) {
                     v.collapsed.insert(section);
@@ -874,22 +870,22 @@ impl Review {
                     IconName::ChevronDown
                 })
                 .size(px(13.))
-                .text_color(rgb(MUTED)),
+                .text_color(rgb(palette().muted)),
             )
             .child(
                 div()
                     .text_size(px(12.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(section.title()),
             )
             .child(
                 div()
                     .px(px(6.))
                     .rounded_full()
-                    .bg(rgb(SELECTED))
+                    .bg(rgb(palette().selected))
                     .text_size(px(11.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(count.to_string()),
             )
             .child(div().flex_1())
@@ -897,7 +893,7 @@ impl Review {
                 d.child(
                     div()
                         .text_size(px(11.))
-                        .text_color(rgb(FAINT))
+                        .text_color(rgb(palette().faint))
                         .child(format!("desde {base}")),
                 )
             })
@@ -914,13 +910,13 @@ impl Review {
                         .justify_center()
                         .rounded(px(5.))
                         .cursor_pointer()
-                        .hover(|s| s.bg(rgb(LINE)))
+                        .hover(|s| s.bg(rgb(palette().line)))
                         .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                         .on_click(cx.listener(move |v, _, _, cx| {
                             cx.stop_propagation();
                             v.stage_all(staged, cx);
                         }))
-                        .child(svg().path(glyph).size(px(14.)).text_color(rgb(MUTED))),
+                        .child(svg().path(glyph).size(px(14.)).text_color(rgb(palette().muted))),
                 )
             })
             .into_any_element()
@@ -969,13 +965,13 @@ impl Review {
                 .opacity(if selected { 1. } else { 0. })
                 .group_hover(group.clone(), |s| s.opacity(1.))
                 .cursor_pointer()
-                .hover(|s| s.bg(rgb(LINE)))
+                .hover(|s| s.bg(rgb(palette().line)))
                 .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                 .on_click(cx.listener(move |v, _, _, cx| {
                     cx.stop_propagation();
                     v.toggle_staged(&target, cx);
                 }))
-                .child(svg().path(glyph).size(px(14.)).text_color(rgb(TEXT)))
+                .child(svg().path(glyph).size(px(14.)).text_color(rgb(palette().text)))
         });
         div()
             .id(("git-file", row))
@@ -991,8 +987,8 @@ impl Review {
             .items_center()
             .gap(px(6.))
             .cursor_pointer()
-            .when(selected, |d| d.bg(rgb(ACCENT_SOFT)))
-            .when(!selected, |d| d.hover(|s| s.bg(rgb(RAISED))))
+            .when(selected, |d| d.bg(rgb(palette().accent_soft)))
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(palette().raised))))
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |v, _, w, cx| v.open_change(&open, w, cx)))
             .child(
@@ -1005,7 +1001,7 @@ impl Review {
                     .flex_none()
                     .max_w(relative(0.6))
                     .truncate()
-                    .text_color(rgb(if change.code == 'D' { MUTED } else { TEXT }))
+                    .text_color(rgb(if change.code == 'D' { palette().muted } else { palette().text }))
                     .when(change.code == 'D', |d| d.line_through())
                     .child(name),
             )
@@ -1015,7 +1011,7 @@ impl Review {
                     .min_w_0()
                     .truncate()
                     .text_size(px(12.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(palette().faint))
                     .children(folder),
             )
             .children(change.stat.map(stat_label))
@@ -1140,7 +1136,7 @@ impl Review {
                         .items_center()
                         .gap(px(2.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(TEXT))
+                        .text_color(rgb(palette().text))
                         .child(svg().path(glyph).size(px(12.)).text_color(rgb(tint)))
                         .child(n.to_string())
                 };
@@ -1156,9 +1152,9 @@ impl Review {
                         .gap(px(8.))
                         .aria_label(label.clone())
                         .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                        .when(ahead > 0, |d| d.child(count("icons/arrow-up.svg", UNPUSHED, ahead)))
+                        .when(ahead > 0, |d| d.child(count("icons/arrow-up.svg", palette().unpushed, ahead)))
                         .when(behind > 0, |d| {
-                            d.child(count("icons/arrow-down.svg", GIT_RENAMED, behind))
+                            d.child(count("icons/arrow-down.svg", palette().git_renamed, behind))
                         })
                         .into_any_element(),
                 )
@@ -1182,7 +1178,7 @@ impl Review {
                         svg()
                             .path("icons/git-branch.svg")
                             .size(px(14.))
-                            .text_color(rgb(ACCENT)),
+                            .text_color(rgb(palette().accent)),
                     )
                     .child(
                         div().flex_1().min_w_0().child(
@@ -1230,7 +1226,7 @@ impl Review {
                     .items_center()
                     .gap(px(8.))
                     .text_size(px(12.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(palette().faint))
                     .children(sync)
                     .child(div().flex_1())
                     .child(stat_label(totals)),
@@ -1249,9 +1245,9 @@ impl Review {
                 .py(px(4.))
                 .rounded(px(7.))
                 .border_1()
-                .border_color(rgb(LINE))
+                .border_color(rgb(palette().line))
                 .text_size(px(13.))
-                .text_color(rgb(FAINT))
+                .text_color(rgb(palette().faint))
                 .child("Nada para commitar")
                 .into_any_element()
         } else {
@@ -1355,10 +1351,10 @@ impl Review {
             .gap(px(7.))
             .text_size(px(13.))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(if enabled { TEXT } else { FAINT }))
+            .text_color(rgb(if enabled { palette().text } else { palette().faint }))
             .when(enabled, |d| {
                 d.cursor_pointer()
-                    .hover(|s| s.bg(rgb(SELECTED)))
+                    .hover(|s| s.bg(rgb(palette().selected)))
                     .on_click(cx.listener(move |v, _, _, cx| {
                         if pulls { v.pull(cx) } else { v.push(cx) }
                     }))
@@ -1368,14 +1364,14 @@ impl Review {
                 svg()
                     .path(glyph)
                     .size(px(14.))
-                    .text_color(rgb(if enabled { MUTED } else { FAINT })),
+                    .text_color(rgb(if enabled { palette().muted } else { palette().faint })),
             )
             .child(text)
             .when(enabled && !pulls && tracked && repo.ahead > 0, |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(UNPUSHED))
+                        .text_color(rgb(palette().unpushed))
                         .child(format!("↑{}", repo.ahead)),
                 )
             });
@@ -1425,8 +1421,8 @@ impl Review {
                     .flex()
                     .rounded(px(7.))
                     .border_1()
-                    .border_color(rgb(LINE))
-                    .bg(rgb(RAISED))
+                    .border_color(rgb(palette().line))
+                    .bg(rgb(palette().raised))
                     .overflow_hidden()
                     .child(main)
                     .child(
@@ -1439,7 +1435,7 @@ impl Review {
                             .h_full()
                             .w(px(30.))
                             .border_l_1()
-                            .border_color(rgb(LINE))
+                            .border_color(rgb(palette().line))
                             .rounded_none()
                             .dropdown_menu_with_anchor(Anchor::TopRight, menu),
                     ),
@@ -1557,10 +1553,9 @@ impl Render for Review {
             .overflow_hidden()
             .flex()
             .flex_col()
-            .font_family(UI_FONT)
             .text_size(px(13.))
-            .bg(rgb(PANEL))
-            .text_color(rgb(TEXT));
+            .bg(rgb(palette().panel))
+            .text_color(rgb(palette().text));
         let Some(repo) = self.repo.clone() else {
             if self.uninitialized {
                 return panel.child(
@@ -1572,12 +1567,12 @@ impl Render for Review {
                         .p_3()
                         .child(
                             div()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(palette().muted))
                                 .child("Esta pasta ainda não é um repositório Git."),
                         )
                         .child(if self.busy {
                             div()
-                                .text_color(rgb(MUTED))
+                                .text_color(rgb(palette().muted))
                                 .child("Iniciando repositório…")
                                 .into_any_element()
                         } else {
@@ -1597,7 +1592,7 @@ impl Render for Review {
                 div()
                     .id("git-notice")
                     .p_3()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(if self.info.is_empty() {
                         if self.reading {
                             "Lendo repositório…".to_owned()
@@ -1621,7 +1616,7 @@ impl Render for Review {
                     .px(px(12.))
                     .pb(px(8.))
                     .text_size(px(12.))
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .child(self.info.clone()),
             );
         }
@@ -1631,8 +1626,8 @@ impl Render for Review {
                 .flex_none()
                 .p_3()
                 .border_t_1()
-                .border_color(rgb(LINE))
-                .text_color(rgb(MUTED))
+                .border_color(rgb(palette().line))
+                .text_color(rgb(palette().muted))
                 .child("Nenhuma alteração local.")
                 .into_any_element()
         } else {
@@ -1643,7 +1638,7 @@ impl Render for Review {
             )
             .w_full()
             .border_t_1()
-            .border_color(rgb(LINE))
+            .border_color(rgb(palette().line))
             .min_w_0()
             .min_h(px(90.))
             .flex_1()

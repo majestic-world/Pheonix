@@ -1,35 +1,62 @@
-use crate::{Phoenix, Size};
+use crate::{Phoenix, Size, theme::{Palette, palette}};
 use alacritty_terminal::grid::{Dimensions, Indexed};
 use alacritty_terminal::index::{Column, Line, Point as CellPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
-use alacritty_terminal::term::{TermMode, cell::Cell, cell::Flags};
-use alacritty_terminal::vte::ansi::{Color, NamedColor};
+use alacritty_terminal::term::{TermMode, cell::Cell, cell::Flags, color::Colors};
+use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use alacritty_terminal::Term;
 use gpui::{prelude::*, *};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
-const ANSI: [u32; 16] = [
-    0x15222c, 0xde797b, 0x83b69a, 0xe2c887, 0x8ab6df, 0xb59acb, 0x82c4c2, 0xd9e2e9, 0x62798a,
-    0xff9699, 0xa0d6a7, 0xf1da98, 0xa3cdff, 0xd6b7ee, 0xa5e6e2, 0xffffff,
-];
-fn color(c: Color) -> u32 {
+fn packed(s: Rgb) -> u32 {
+    u32::from_be_bytes([0, s.r, s.g, s.b])
+}
+
+fn color(c: Color, p: &Palette, overrides: &Colors) -> u32 {
     let i = match c {
-        Color::Spec(s) => return (u32::from(s.r) << 16) | (u32::from(s.g) << 8) | u32::from(s.b),
+        Color::Spec(s) => return packed(s),
         Color::Named(n) => n as usize,
         Color::Indexed(i) => i as usize,
     };
+    if let Some(rgb) = overrides[i] {
+        return packed(rgb);
+    }
     match i {
-        0..16 => ANSI[i],
+        0..16 => p.ansi[i],
         16..232 => {
             let v = [0, 95, 135, 175, 215, 255];
             let n = i - 16;
             v[n / 36] << 16 | v[n / 6 % 6] << 8 | v[n % 6]
         }
         232..=255 => ((8 + (i - 232) * 10) as u32) * 0x10101,
-        257 => crate::theme::PANEL,
-        _ => 0xe6e5eb,
+        i if i == NamedColor::Background as usize => p.panel,
+        i if i == NamedColor::Cursor as usize => p.cursor,
+        i if (NamedColor::DimBlack as usize..=NamedColor::DimWhite as usize).contains(&i) => {
+            faint(p.ansi[i - NamedColor::DimBlack as usize], p.panel)
+        }
+        i if i == NamedColor::DimForeground as usize => faint(p.terminal_text, p.panel),
+        _ => p.terminal_text,
     }
+}
+
+/// A shell asking for white text on its default paper still needs to be readable
+/// on a light theme. On explicitly colored paper keep the program's ANSI pair.
+fn cell_colors(fg: Color, bg: Color, p: &Palette, overrides: &Colors) -> (u32, u32) {
+    let ink = if bg == Color::Named(NamedColor::Background) && overrides[NamedColor::Background].is_none() {
+        match fg {
+            Color::Named(NamedColor::White) | Color::Indexed(7)
+                if p.light && overrides[7].is_none() => p.muted,
+            Color::Named(NamedColor::BrightWhite) | Color::Indexed(15)
+                if p.light && overrides[15].is_none() => p.terminal_text,
+            Color::Named(NamedColor::Black) | Color::Indexed(0)
+                if p.ansi[0] == p.frame && overrides[0].is_none() => p.faint,
+            _ => color(fg, p, overrides),
+        }
+    } else {
+        color(fg, p, overrides)
+    };
+    (ink, color(bg, p, overrides))
 }
 const HEIGHT: f32 = 20.;
 
@@ -351,6 +378,8 @@ impl Phoenix {
                                 b.origin + point(cw * col as f32, px(HEIGHT) * row as f32)
                             };
                             let content = t.renderable_content();
+                            let p = palette();
+                            let resolve = |c| color(c, p, content.colors);
                             let offset = content.display_offset as i32;
                             let selection = content.selection;
                             let cursor = content
@@ -358,25 +387,27 @@ impl Phoenix {
                                 .contains(TermMode::SHOW_CURSOR)
                                 .then_some(content.cursor.point);
                             let colors = |it: &Indexed<&Cell>| {
-                                let (mut fg, mut bg) = (color(it.cell.fg), color(it.cell.bg));
-                                if it.cell.flags.contains(Flags::INVERSE) {
-                                    std::mem::swap(&mut fg, &mut bg);
-                                }
+                                let (fg, bg) = if it.cell.flags.contains(Flags::INVERSE) {
+                                    (it.cell.bg, it.cell.fg)
+                                } else {
+                                    (it.cell.fg, it.cell.bg)
+                                };
+                                let (mut fg, mut bg) = cell_colors(fg, bg, p, content.colors);
                                 if it.cell.flags.contains(Flags::DIM) {
                                     fg = faint(fg, bg);
                                 }
                                 if selection.is_some_and(|r| r.contains(it.point)) {
-                                    bg = 0x4b4668;
+                                    bg = p.selection;
                                 }
                                 if cursor == Some(it.point) {
-                                    fg = 0x16151b;
-                                    bg = 0xd0c8ea;
+                                    fg = p.cursor_text;
+                                    bg = resolve(Color::Named(NamedColor::Cursor));
                                 }
                                 (fg, bg)
                             };
                             // Backgrounds first, one rectangle per band of equal neighbors, so
                             // block glyphs and text always land on top of them.
-                            let default_bg = color(Color::Named(NamedColor::Background));
+                            let default_bg = p.panel;
                             let mut band: Option<(i32, usize, usize, u32)> = None;
                             let mut paint_band = |(row, start, end, bg): (i32, usize, usize, u32)| {
                                 w.paint_quad(fill(
@@ -503,7 +534,31 @@ impl Phoenix {
 
 #[cfg(test)]
 mod tests {
-    use super::find_link;
+    use super::{Color, Colors, NamedColor, Rgb, cell_colors, color, find_link};
+    use crate::theme::AppearanceTheme;
+
+    #[test]
+    fn ansi_and_defaults_follow_the_theme_but_explicit_program_colors_survive() {
+        let light = AppearanceTheme::PhoenixLight.colors();
+        let dark = AppearanceTheme::PhoenixDark.colors();
+        let mut overrides = Colors::default();
+        for p in [light, dark] {
+            assert_eq!(color(Color::Named(NamedColor::Foreground), p, &overrides), p.terminal_text);
+            assert_eq!(color(Color::Named(NamedColor::Background), p, &overrides), p.panel);
+            assert_eq!(color(Color::Named(NamedColor::Red), p, &overrides), p.ansi[1]);
+            assert_eq!(color(Color::Indexed(1), p, &overrides), p.ansi[1]);
+            assert_eq!(color(Color::Indexed(196), p, &overrides), 0xff0000);
+            assert_eq!(color(Color::Indexed(240), p, &overrides), 0x585858);
+            assert_eq!(color(Color::Spec(Rgb { r: 12, g: 34, b: 56 }), p, &overrides), 0x0c2238);
+        }
+        assert_ne!(light.ansi[1], dark.ansi[1]);
+        let white = Color::Named(NamedColor::BrightWhite);
+        let paper = Color::Named(NamedColor::Background);
+        assert_eq!(cell_colors(white, paper, light, &overrides).0, light.terminal_text);
+        assert_eq!(cell_colors(white, Color::Indexed(0), light, &overrides).0, light.ansi[15]);
+        overrides[1] = Some(Rgb { r: 1, g: 2, b: 3 });
+        assert_eq!(color(Color::Indexed(1), light, &overrides), 0x010203);
+    }
 
     #[test]
     fn links_follow_paths_with_spaces_and_drop_prompt_and_locations() {

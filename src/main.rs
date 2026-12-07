@@ -33,11 +33,9 @@ use alacritty_terminal::term::TermMode;
 use gpui::{prelude::*, *};
 use session::{Session, Size};
 use std::{
-    borrow::Cow,
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
 };
-use theme::{ACCENT, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT, UI_FONT_FILES};
 actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab, ToggleSettings]);
 
 const TOOLS: &[(&str, &str)] = &[
@@ -76,6 +74,7 @@ struct Phoenix {
     next: u64,
     /// The preferences page replaces the center panel's content while open.
     settings: bool,
+    font_picker: settings::fonts::FontPicker,
     resources: Option<resources::ResourcePopover>,
     /// Installed PowerShell families, read while the preferences page is open.
     shells: Option<Vec<shell::Installed>>,
@@ -310,29 +309,13 @@ fn main() {
         .run(|cx| {
             gpui_kit::init(cx);
             cx.set_global(modal::Modal::default());
-            cx.text_system()
-                .add_fonts(UI_FONT_FILES.map(Cow::Borrowed).into())
-                .expect("register embedded Inter fonts");
-            gpui_kit::component::Theme::change(gpui_kit::component::ThemeMode::Dark, None, cx);
-            gpui_kit::component::Theme::update(cx, |t| {
-                t.font_family = UI_FONT.into();
-                t.radius = px(7.);
-                t.background = rgb(PANEL).into();
-                t.foreground = rgb(TEXT).into();
-                t.muted = rgb(RAISED).into();
-                t.muted_foreground = rgb(MUTED).into();
-                t.border = rgb(LINE).into();
-                t.input = rgb(0x2e2f37).into();
-                // Focused fields only brighten their border; no accent halo.
-                t.ring = rgb(0x4a4c58).into();
-                t.focus_ring = false;
-                t.selection = rgba(0xb8aaef38).into();
-                t.popover = rgb(RAISED).into();
-                t.popover_foreground = rgb(TEXT).into();
-                t.list_hover = rgb(RAISED).into();
-                t.primary = rgb(ACCENT).into();
-                t.primary_foreground = rgb(PANEL).into();
-            });
+            let loaded = workspace::Preferences::load();
+            let notice = loaded.as_ref().err()
+                .map(|error| format!("Preferences unavailable: {error}"))
+                .unwrap_or_default();
+            let prefs = loaded.unwrap_or_default();
+            prefs.theme.apply(cx);
+            let font_picker = settings::fonts::init(&prefs.ui_font, cx);
             cx.bind_keys([
                 // Inside the terminal Ctrl+T belongs to the program; Ctrl+Shift+T works anywhere.
                 KeyBinding::new("ctrl-t", NewPowerShellTab, Some("!PhoenixTerminal")),
@@ -358,19 +341,12 @@ fn main() {
                 }),
                 ..Default::default()
             };
-            gpui_kit::open_window(options, cx, |window, cx| {
+            gpui_kit::open_window(options, cx, move |window, cx| {
                 window.set_window_title("Phoenix IDE");
                 cx.new(|cx| {
                     let focus = cx.focus_handle();
                     let workspace_focus = cx.focus_handle();
                     window.focus(&workspace_focus, cx);
-                    let loaded = workspace::Preferences::load();
-                    let notice = loaded
-                        .as_ref()
-                        .err()
-                        .map(|e| format!("Preferences unavailable: {e}"))
-                        .unwrap_or_default();
-                    let prefs = loaded.unwrap_or_default();
                     let weak: WeakEntity<Phoenix> = cx.weak_entity();
                     window.on_window_should_close(cx, move |w, cx| {
                         weak.upgrade()
@@ -406,6 +382,7 @@ fn main() {
                         active: 0,
                         next: 0,
                         settings: false,
+                        font_picker,
                         resources: None,
                         shells: None,
                         notice,

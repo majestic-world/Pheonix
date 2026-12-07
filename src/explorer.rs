@@ -4,7 +4,7 @@ use crate::{
     files::{self, Kind, guard_folders, invalid_name, kind, reason},
     modal::confirm,
     repository::{Side, Snapshot},
-    theme::{ACCENT, FAINT, FOCUS, LINE, MUTED, PANEL, RAISED, TEXT, UI_FONT, git_status},
+    theme::{git_status, palette},
     workspace::{copy_with_check, copyable},
 };
 use gpui::{prelude::*, *};
@@ -23,7 +23,6 @@ use std::{
     sync::Arc,
 };
 
-const WARNING: u32 = 0xeacb9e;
 
 struct Entry {
     path: PathBuf,
@@ -663,7 +662,7 @@ impl Explorer {
                 .gap(px(5.))
                 .pl(px(18. + depth.min(10) as f32 * 12.))
                 .pr_2()
-                .child(Icon::new(icon).size(px(15.)).text_color(rgb(MUTED)))
+                .child(Icon::new(icon).size(px(15.)).text_color(rgb(palette().muted)))
                 .child(
                     div()
                         .flex_1()
@@ -686,7 +685,7 @@ impl Explorer {
             Row::Note(depth, note) => {
                 return line
                     .pl(px(14. + (*depth).min(10) as f32 * 12.))
-                    .text_color(rgb(FAINT))
+                    .text_color(rgb(palette().faint))
                     .text_size(px(13.))
                     .child(*note)
                     .into_any_element();
@@ -724,9 +723,9 @@ impl Explorer {
             .aria_label(entry.name.clone())
             .tab_index(0)
             .when(entry.kind == Kind::Folder, |d| d.aria_expanded(open))
-            .focus_visible(|d| d.bg(rgb(FOCUS)))
+            .focus_visible(|d| d.bg(rgb(palette().focus)))
             .pl(px(6. + depth.min(10) as f32 * 12.))
-            .hover(|s| s.bg(rgb(RAISED)))
+            .hover(|s| s.bg(rgb(palette().raised)))
             .cursor_pointer()
             .child(
                 div()
@@ -734,7 +733,7 @@ impl Explorer {
                     .w(px(12.))
                     .flex()
                     .items_center()
-                    .text_color(rgb(MUTED))
+                    .text_color(rgb(palette().muted))
                     .when(entry.kind == Kind::Folder, |s| {
                         s.child(
                             Icon::new(if open {
@@ -750,9 +749,9 @@ impl Explorer {
                 Icon::new(icon)
                     .size(px(15.))
                     .text_color(rgb(if entry.kind == Kind::Folder {
-                        ACCENT
+                        palette().accent
                     } else {
-                        MUTED
+                        palette().muted
                     })),
             )
             .child(
@@ -803,7 +802,7 @@ impl Render for Explorer {
             .child(
                 Icon::new(IconName::FolderOpen)
                     .size(px(16.))
-                    .text_color(rgb(ACCENT)),
+                    .text_color(rgb(palette().accent)),
             )
             .child({
                 // A branch name is what a merge request needs; a folder without Git copies its name.
@@ -871,10 +870,9 @@ impl Render for Explorer {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(PANEL))
-            .font_family(UI_FONT)
+            .bg(rgb(palette().panel))
             .text_size(px(14.))
-            .text_color(rgb(TEXT))
+            .text_color(rgb(palette().text))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {
                 if event.keystroke.key == "escape" && view.edit.is_some() {
                     view.cancel(cx);
@@ -900,7 +898,7 @@ impl Render for Explorer {
                         .px(px(14.))
                         .pb(px(8.))
                         .text_size(px(12.))
-                        .text_color(rgb(WARNING))
+                        .text_color(rgb(palette().warning))
                         .child(error),
                 )
             })
@@ -912,7 +910,7 @@ impl Render for Explorer {
                     .min_w_0()
                     .overflow_hidden()
                     .border_t_1()
-                    .border_color(rgb(LINE))
+                    .border_color(rgb(palette().line))
                     .child(list)
                     .context_menu(Self::menu(cx.weak_entity(), self.root.clone(), None)),
             )
