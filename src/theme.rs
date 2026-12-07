@@ -20,7 +20,8 @@ pub enum AppearanceTheme {
     HighContrast,
     Atlantic,
     Grove,
-    Ember,
+    #[serde(alias = "ember")]
+    DeepBlue,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -129,12 +130,13 @@ const GROVE: Palette = harmonize(Palette {
     git_added: 0x246739, git_modified: 0x78560b, git_deleted: 0xa03b37,
     git_renamed: 0x28647e, git_conflict: 0x853e73, light: true, ..DARK
 });
-const EMBER: Palette = harmonize(Palette {
-    frame: 0x201317, panel: 0x2d1c21, raised: 0x39262c, selected: 0x4c343a,
-    line: 0x614149, focus: 0x644033, text: 0xf8ece6, muted: 0xd4b8af, faint: 0xb39891,
-    accent: 0xffba89, accent_hover: 0xffcfae, accent_soft: 0x4b302a,
-    git_added: 0xabcf97, git_modified: 0xf4ce83, git_deleted: 0xff9a96,
-    git_renamed: 0x9ac9e7, git_conflict: 0xe8a5d7, ..DARK
+// Workbench colors from the Deep Blue variant of yanfeixin.trae-themes.
+const DEEP_BLUE: Palette = harmonize(Palette {
+    frame: 0x252a38, panel: 0x171b26, raised: 0x282b3a, selected: 0x343b4d,
+    line: 0x343b4d, focus: 0x343b4d, text: 0xe0e3ee, muted: 0xb4bfd4, faint: 0x909db7,
+    accent: 0x6caddf, accent_hover: 0x94c6ec, accent_soft: 0x233448,
+    git_added: 0x82d99f, git_modified: 0xded47e, git_deleted: 0xf29d79,
+    git_renamed: 0x80bbff, git_conflict: 0xb38cff, ..DARK
 });
 
 const fn blend(a: u32, b: u32, percent: u32) -> u32 {
@@ -268,7 +270,7 @@ pub fn palette() -> Rc<Palette> {
 impl AppearanceTheme {
     pub const ALL: [Self; 6] = [
         Self::PhoenixDark, Self::PhoenixLight, Self::HighContrast,
-        Self::Atlantic, Self::Grove, Self::Ember,
+        Self::Atlantic, Self::Grove, Self::DeepBlue,
     ];
 
     pub fn name(self) -> &'static str {
@@ -278,7 +280,7 @@ impl AppearanceTheme {
             Self::HighContrast => "Alto contraste",
             Self::Atlantic => "Atlântico",
             Self::Grove => "Bosque",
-            Self::Ember => "Brasa",
+            Self::DeepBlue => "Deep Blue",
         }
     }
 
@@ -289,7 +291,7 @@ impl AppearanceTheme {
             Self::HighContrast => &CONTRAST,
             Self::Atlantic => &ATLANTIC,
             Self::Grove => &GROVE,
-            Self::Ember => &EMBER,
+            Self::DeepBlue => &DEEP_BLUE,
         }
     }
 
@@ -403,6 +405,13 @@ mod tests {
 
     fn contrast(a: u32, b: u32) -> f64 {
         contrast_ratio(luminance(a), luminance(b))
+    }
+
+    #[test]
+    fn legacy_ember_selection_migrates_to_deep_blue() {
+        let theme: AppearanceTheme = serde_json::from_str(r#""ember""#).unwrap();
+        assert_eq!(theme, AppearanceTheme::DeepBlue);
+        assert_eq!(serde_json::to_string(&theme).unwrap(), r#""deep_blue""#);
     }
 
     #[test]
