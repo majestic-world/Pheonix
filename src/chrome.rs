@@ -566,7 +566,7 @@ impl Phoenix {
                 tool_button(
                     "session-chooser",
                     "Nova sessão",
-                    "icons/chevron-down.svg",
+                    "icons/house.svg",
                     launchpad,
                 )
                 .aria_description("Escolher PowerShell, Codex, Claude Code, Oh My Pi ou OpenCode")
