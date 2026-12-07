@@ -1004,7 +1004,6 @@ impl Render for Explorer {
             .flex()
             .flex_col()
             .overflow_hidden()
-            .bg(rgb(palette().panel))
             .text_size(px(14.))
             .text_color(rgb(palette().text))
             .capture_key_down(cx.listener(|view, event: &KeyDownEvent, _, cx| {

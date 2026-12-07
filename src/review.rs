@@ -1723,7 +1723,6 @@ impl Render for Review {
             .flex()
             .flex_col()
             .text_size(px(13.))
-            .bg(rgb(palette().panel))
             .text_color(rgb(palette().text));
         let Some(repo) = self.repo.clone() else {
             if self.uninitialized {

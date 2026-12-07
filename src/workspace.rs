@@ -386,9 +386,7 @@ fn monogram(name: &str, active: bool) -> Div {
         .items_center()
         .justify_center()
         .rounded(px(6.))
-        .border_1()
-        .border_color(rgb(if active { palette().accent_soft } else { palette().selected }))
-        .bg(rgb(if active { palette().accent_soft } else { palette().selected }))
+        .bg(if active { wash(palette().accent, 0.18) } else { wash(palette().text, 0.1) })
         .text_size(px(11.))
         .font_weight(FontWeight::SEMIBOLD)
         .text_color(rgb(if active { palette().accent } else { palette().text }))
@@ -409,7 +407,7 @@ fn guided(row: Stateful<Div>, selected: bool) -> Div {
                 .bottom_0()
                 .left_0()
                 .w(px(1.))
-                .bg(rgb(if selected { palette().accent } else { palette().selected })),
+                .bg(if selected { rgb(palette().accent) } else { wash(palette().text, 0.14) }),
         )
         .child(row)
 }
@@ -766,6 +764,7 @@ impl Phoenix {
             .px(px(8.))
             .rounded(px(7.))
             .text_size(px(13.))
+            .hover(|s| s.bg(wash(palette().text, 0.06)))
             .on_click(cx.listener(move |v, _, _, cx| {
                 if !v.collapsed_projects.remove(&toggle) {
                     v.collapsed_projects.insert(toggle.clone());
@@ -778,7 +777,7 @@ impl Phoenix {
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_weight(FontWeight::MEDIUM)
+                    .font_weight(FontWeight::SEMIBOLD)
                     .text_color(rgb(palette().text))
                     .child(name.clone()),
             )
@@ -961,7 +960,8 @@ impl Phoenix {
             .rounded(px(7.))
             .text_size(px(13.))
             .text_color(rgb(if selected { palette().text } else { palette().muted }))
-            .when(selected, |r| r.bg(rgb(palette().selected)))
+            .hover(|s| s.bg(wash(palette().text, 0.06)))
+            .when(selected, |r| r.bg(wash(palette().text, 0.1)))
             .aria_description(described(&full, sessions))
             .aria_selected(selected)
             .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
