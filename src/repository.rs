@@ -14,7 +14,9 @@ use std::{
 use std::env;
 
 mod discard;
+mod merge;
 use discard::DiskVersion;
+pub use merge::merge_into;
 
 fn git(dir: &Path) -> Command {
     let mut command = git_globbing(dir);
@@ -728,6 +730,10 @@ impl Snapshot {
             untracked: Arc::new(untracked),
         })
     }
+    /// The local branch checked out in this worktree; detached HEAD has no branch.
+    pub fn current_branch(&self) -> Option<&str> {
+        (!self.detached).then_some(self.branch.as_str())
+    }
     /// The repository has at least one commit.
     pub fn has_commits(&self) -> bool {
         self.head.is_some()
@@ -740,7 +746,7 @@ impl Snapshot {
         );
         Ok(CommitGuard {
             head: self.head.clone(),
-            branch: (!self.detached).then(|| self.branch.clone()),
+            branch: self.current_branch().map(str::to_owned),
             index: self.index.clone(),
             smart_commit: !self.files.iter().any(Change::staged),
             allow_published: false,
