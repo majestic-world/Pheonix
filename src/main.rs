@@ -67,6 +67,7 @@ struct Phoenix {
     advance: f32,
     terminal_links: surface::TerminalLinks,
     wheel: surface::WheelAccumulator,
+    scrollbar: surface::TerminalScrollbar,
     prefs: workspace::Preferences,
     tabs: Vec<tabs::Tab>,
     parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
@@ -432,6 +433,7 @@ fn main() {
                         advance: 8.,
                         terminal_links: surface::TerminalLinks::default(),
                         wheel: Default::default(),
+                        scrollbar: Default::default(),
                     };
                     phoenix.load_all_trees(cx);
                     phoenix

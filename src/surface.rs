@@ -1,5 +1,7 @@
+mod scrollbar;
 mod wheel;
 
+pub(super) use scrollbar::TerminalScrollbar;
 pub(super) use wheel::WheelAccumulator;
 use crate::{Phoenix, Size, theme::{Palette, palette}};
 use alacritty_terminal::grid::{Dimensions, Indexed};
@@ -121,19 +123,7 @@ impl Batch {
     }
 }
 
-/// Shape `text` in the terminal font and paint it from `origin`. `cell` pins each glyph to
-/// its grid column when the text spans several cells.
-#[allow(clippy::too_many_arguments)]
-fn paint_text(
-    text: String,
-    origin: Point<Pixels>,
-    fg: u32,
-    style: Flags,
-    size: Pixels,
-    cell: Option<Pixels>,
-    w: &mut Window,
-    cx: &mut App,
-) {
+fn run(len: usize, fg: u32, style: Flags) -> TextRun {
     let mut face = font(FACE);
     if style.contains(Flags::BOLD) {
         face = face.bold();
@@ -141,16 +131,160 @@ fn paint_text(
     if style.contains(Flags::ITALIC) {
         face = face.italic();
     }
-    let run = TextRun {
-        len: text.len(),
+    TextRun {
+        len,
         font: face,
         color: rgb(fg).into(),
         background_color: None,
         underline: None,
         strikethrough: None,
-    };
-    let line = w.text_system().shape_line(text.into(), size, &[run], cell);
+    }
+}
+
+/// Shape a run of `uniform` text in the terminal font and paint it from `origin`, each glyph
+/// pinned to its grid column.
+#[allow(clippy::too_many_arguments)]
+fn paint_text(
+    text: String,
+    origin: Point<Pixels>,
+    fg: u32,
+    style: Flags,
+    size: Pixels,
+    cell: Pixels,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    let runs = [run(text.len(), fg, style)];
+    let line = w.text_system().shape_line(text.into(), size, &runs, Some(cell));
     let _ = line.paint(origin, px(HEIGHT), TextAlign::Left, None, w, cx);
+}
+
+/// Paint one cell's glyph, shrunk into its `span` when a fallback font draws it wider (Segoe UI
+/// Emoji overflows two Consolas cells), so it never covers the next character.
+#[allow(clippy::too_many_arguments)]
+fn paint_glyph(
+    text: String,
+    origin: Point<Pixels>,
+    fg: u32,
+    style: Flags,
+    size: Pixels,
+    span: Pixels,
+    w: &mut Window,
+    cx: &mut App,
+) {
+    let text = SharedString::from(text);
+    let runs = [run(text.len(), fg, style)];
+    let mut line = w.text_system().shape_line(text.clone(), size, &runs, None);
+    if line.width > span {
+        line = w.text_system().shape_line(text, size * (span / line.width), &runs, None);
+    }
+    let _ = line.paint(origin, px(HEIGHT), TextAlign::Left, None, w, cx);
+}
+
+/// Weights (0 none, 1 light, 2 heavy) of the left, up, right and down arms of a box-drawing line.
+fn box_arms(c: char) -> Option<[u8; 4]> {
+    Some(match c {
+        '─' => [1, 0, 1, 0],
+        '━' => [2, 0, 2, 0],
+        '│' => [0, 1, 0, 1],
+        '┃' => [0, 2, 0, 2],
+        '┌' | '╭' => [0, 0, 1, 1],
+        '┏' => [0, 0, 2, 2],
+        '┐' | '╮' => [1, 0, 0, 1],
+        '┓' => [2, 0, 0, 2],
+        '└' | '╰' => [0, 1, 1, 0],
+        '┗' => [0, 2, 2, 0],
+        '┘' | '╯' => [1, 1, 0, 0],
+        '┛' => [2, 2, 0, 0],
+        '├' => [0, 1, 1, 1],
+        '┣' => [0, 2, 2, 2],
+        '┤' => [1, 1, 0, 1],
+        '┫' => [2, 2, 0, 2],
+        '┬' => [1, 0, 1, 1],
+        '┳' => [2, 0, 2, 2],
+        '┴' => [1, 1, 1, 0],
+        '┻' => [2, 2, 2, 0],
+        '┼' => [1, 1, 1, 1],
+        '╋' => [2, 2, 2, 2],
+        '╴' => [1, 0, 0, 0],
+        '╵' => [0, 1, 0, 0],
+        '╶' => [0, 0, 1, 0],
+        '╷' => [0, 0, 0, 1],
+        '╸' => [2, 0, 0, 0],
+        '╹' => [0, 2, 0, 0],
+        '╺' => [0, 0, 2, 0],
+        '╻' => [0, 0, 0, 2],
+        _ => return None,
+    })
+}
+
+/// Draw a box-drawing line across the whole `cell`, as xterm.js does, so borders stay
+/// continuous: Consolas glyphs are shorter than the row and leave gaps between rows.
+/// `cell` must already sit on device pixels; line bands are rounded to whole device pixels.
+fn paint_box(c: char, cell: Bounds<Pixels>, scale: f32, color: u32, w: &mut Window) -> bool {
+    let Some(arms) = box_arms(c) else { return false };
+    let device = |p: Pixels| (f32::from(p) * scale).round();
+    let logical = |x: f32, y: f32| point(px(x / scale), px(y / scale));
+    let (left, top, right, bottom) = (device(cell.left()), device(cell.top()), device(cell.right()), device(cell.bottom()));
+    let thick = |weight: u8| scale.round().max(1.) * f32::from(weight);
+    let band = |mid: f32, t: f32| {
+        let start = (mid - t / 2.).round();
+        (start, start + t)
+    };
+    let (mx, my) = ((left + right) / 2., (top + bottom) / 2.);
+    let ink = rgb(color);
+    if matches!(c, '╭' | '╮' | '╯' | '╰') {
+        // A quarter of a rounded outline whose center sits on the line bands, clipped to the cell.
+        let t = thick(1);
+        let (x0, x1) = band(mx, t);
+        let (y0, y1) = band(my, t);
+        let r = ((right - left) / 2.).min((bottom - top) / 2.).round();
+        let (corner, edges, from, to) = match c {
+            '╭' => (Corners { top_left: r, ..Default::default() }, Edges { top: t, left: t, ..Default::default() },
+                (x0, y0), (right + r, bottom + r)),
+            '╮' => (Corners { top_right: r, ..Default::default() }, Edges { top: t, right: t, ..Default::default() },
+                (left - r, y0), (x1, bottom + r)),
+            '╯' => (Corners { bottom_right: r, ..Default::default() }, Edges { bottom: t, right: t, ..Default::default() },
+                (left - r, top - r), (x1, y1)),
+            _ => (Corners { bottom_left: r, ..Default::default() }, Edges { bottom: t, left: t, ..Default::default() },
+                (x0, top - r), (right + r, y1)),
+        };
+        let outline = quad(
+            Bounds::from_corners(logical(from.0, from.1), logical(to.0, to.1)),
+            corner.map(|v| px(*v / scale)),
+            transparent_black(),
+            edges.map(|v| px(*v / scale)),
+            ink,
+            BorderStyle::Solid,
+        );
+        w.with_content_mask(Some(ContentMask { bounds: cell }), |w| w.paint_quad(outline));
+        return true;
+    }
+    let [l, u, r, d] = arms;
+    // Every arm reaches across the heaviest crossing line, so junctions have no notch.
+    let heavy = thick(arms.into_iter().max().unwrap_or(1));
+    let (hx0, hx1) = band(mx, heavy);
+    let (hy0, hy1) = band(my, heavy);
+    let mut rect = |x0: f32, y0: f32, x1: f32, y1: f32| {
+        w.paint_quad(fill(Bounds::from_corners(logical(x0, y0), logical(x1, y1)), ink))
+    };
+    if l > 0 {
+        let (y0, y1) = band(my, thick(l));
+        rect(left, y0, hx1, y1);
+    }
+    if r > 0 {
+        let (y0, y1) = band(my, thick(r));
+        rect(hx0, y0, right, y1);
+    }
+    if u > 0 {
+        let (x0, x1) = band(mx, thick(u));
+        rect(x0, top, x1, hy1);
+    }
+    if d > 0 {
+        let (x0, x1) = band(mx, thick(d));
+        rect(x0, hy0, x1, bottom);
+    }
+    true
 }
 
 /// Emit the solid parts of a Unicode block element in eighths of a terminal cell.
@@ -615,6 +749,9 @@ impl Phoenix {
                 MouseButton::Left,
                 cx.listener(|v, e: &MouseDownEvent, w, cx| {
                     w.focus(&v.focus, cx);
+                    if v.press_scrollbar(e.position, cx) {
+                        return;
+                    }
                     // Ctrl+click opens a path in File Explorer, as Windows Terminal opens links.
                     v.terminal_links.click = None;
                     v.terminal_links.pointer = e.position;
@@ -628,7 +765,9 @@ impl Phoenix {
                 }),
             )
             .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
-                if e.pressed_button == Some(MouseButton::Left) {
+                if v.scrollbar.dragging() {
+                    // The window-wide listener the canvas registers drives the thumb.
+                } else if e.pressed_button == Some(MouseButton::Left) {
                     v.terminal_links.pointer = e.position;
                     v.select_at(e.position, false, cx)
                 } else {
@@ -643,7 +782,27 @@ impl Phoenix {
                     |_, _, _| (),
                     move |b, _, w, cx| {
                         w.handle_input(&focus, ElementInputHandler::new(b, view.clone()), cx);
+                        // Window-wide, so the thumb follows the pointer outside the terminal too.
+                        let drag = view.clone();
+                        w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                            if phase != DispatchPhase::Bubble { return; }
+                            drag.update(cx, |v, cx| {
+                                if !v.scrollbar.dragging() { return; }
+                                if e.pressed_button == Some(MouseButton::Left) {
+                                    v.drag_scrollbar(e.position, cx);
+                                } else {
+                                    v.scrollbar.release();
+                                }
+                            });
+                        });
+                        let release = view.clone();
+                        w.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                            if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                                release.update(cx, |v, _| v.scrollbar.release());
+                            }
+                        });
                         view.update(cx, |v, cx| {
+                            v.scrollbar.hide();
                             let fs = px(15.);
                             let cw = w.text_system().layout_width(
                                 w.text_system().resolve_font(&font(FACE)),
@@ -652,7 +811,7 @@ impl Phoenix {
                             );
                             v.origin = b.origin;
                             v.advance = cw.into();
-                            let cols = (b.size.width / cw).floor().max(2.) as usize;
+                            let cols = ((b.size.width - px(scrollbar::GUTTER)) / cw).floor().max(2.) as usize;
                             let rows = (b.size.height / px(HEIGHT)).floor().max(2.) as usize;
                             let size = Size(cols, rows);
                             if (cols, rows) != (v.size.0, v.size.1) {
@@ -748,7 +907,7 @@ impl Phoenix {
                                     batch.fg,
                                     batch.style,
                                     fs,
-                                    Some(cw),
+                                    cw,
                                     w,
                                     cx,
                                 )
@@ -777,7 +936,7 @@ impl Phoenix {
                                 let blank = cell.c == ' ' || cell.flags.contains(Flags::HIDDEN);
                                 let solid = !blank
                                     && cell.zerowidth().is_none()
-                                    && block_rects(cell.c, |x, y, right, bottom| {
+                                    && (block_rects(cell.c, |x, y, right, bottom| {
                                         let left = col as f32 + f32::from(x) / 8.;
                                         let right = col as f32 + f32::from(right) / 8.;
                                         w.paint_quad(fill(
@@ -787,7 +946,13 @@ impl Phoenix {
                                             ),
                                             rgb(fg),
                                         ));
-                                    });
+                                    }) || paint_box(
+                                        cell.c,
+                                        Bounds::from_corners(corner(col as f32, row, 0), corner(col as f32 + 1., row, 8)),
+                                        scale,
+                                        fg,
+                                        w,
+                                    ));
                                 if blank || solid {
                                     // Nothing to shape here, but a run may continue past it.
                                     if let Some(run) = &mut batch
@@ -822,11 +987,15 @@ impl Phoenix {
                                 if let Some(extra) = cell.zerowidth() {
                                     text.extend(extra);
                                 }
-                                paint_text(text, at(col, row), fg, style, fs, None, w, cx);
+                                let span = if cell.flags.contains(Flags::WIDE_CHAR) { cw * 2. } else { cw };
+                                paint_glyph(text, at(col, row), fg, style, fs, span, w, cx);
                             }
                             if let Some(done) = batch {
                                 flush(done, w, cx);
                             }
+                            let (screen, history) = (t.screen_lines(), t.grid().history_size());
+                            drop(t);
+                            v.scrollbar.paint(b, screen, history, offset as usize, p.ring, w);
                         });
                     },
                 )
