@@ -5,6 +5,7 @@ use crate::{
     Phoenix,
     modal::confirm,
     repository::{run, text},
+    tabs::RemovalPlan,
     theme::*,
     workspace::{action, folder_name, primary_action},
 };
@@ -228,12 +229,26 @@ pub struct Creator {
 }
 
 impl Phoenix {
-    fn uses_folder(&self, path: &Path, cx: &App) -> bool {
+    fn worktree_removal_plan(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<RemovalPlan> {
         let inside = |p: &Path| {
             p.ancestors()
                 .any(|a| same_file::is_same_file(a, path).unwrap_or(true))
         };
-        self.live_sessions(cx).any(|(dir, ..)| inside(dir))
+        let result = if self.removing.is_some() {
+            Err("Aguarde a remoção da outra worktree.".into())
+        } else if self.sessions_to_stop(cx, inside).next().is_some() {
+            Err("Encerre as sessões desta worktree antes de removê-la.".into())
+        } else {
+            self.plan_removal(path, cx)
+        };
+        match result {
+            Ok(plan) => Some(plan),
+            Err(message) => {
+                self.notice = message;
+                cx.notify();
+                None
+            }
+        }
     }
 
     /// Read a project's worktrees in the background; the rail keeps the last listing meanwhile.
@@ -245,26 +260,25 @@ impl Phoenix {
         cx.spawn(async move |this, cx| {
             let listing = task.await;
             let _ = this.update(cx, |v, cx| {
-                v.project_trees.insert(root, listing);
-                cx.notify();
+                if v.prefs.folders.contains(&root) {
+                    v.project_trees.insert(root, listing);
+                    cx.notify();
+                }
             });
         })
         .detach();
     }
 
-    /// Re-read the worktrees of the project holding `folder`, after its repository was
-    /// created or another branch was checked out there.
+    /// Registered subfolders may share a checkout. Refresh every rail group that lists it.
     pub fn reload_trees_holding(&mut self, folder: &Path, cx: &mut Context<Self>) {
-        let root = self.prefs.folders.iter().find(|root| {
-            root.as_path() == folder
-                || self
-                    .project_trees
-                    .get(*root)
-                    .and_then(|trees| trees.as_ref().ok())
-                    .is_some_and(|trees| trees.iter().any(|t| t.path == folder))
-        });
-        if let Some(root) = root.cloned() {
-            self.load_trees(root, cx);
+        for index in 0..self.prefs.folders.len() {
+            let root = &self.prefs.folders[index];
+            if root == folder || self.project_trees.get(root)
+                .and_then(|trees| trees.as_ref().ok())
+                .is_some_and(|trees| trees.iter().any(|t| folder.starts_with(&t.path)))
+            {
+                self.load_trees(root.clone(), cx);
+            }
         }
     }
 
@@ -425,7 +439,7 @@ impl Phoenix {
                     Ok(path) => {
                         v.close_creator(w, cx);
                         v.collapsed_projects.remove(&root);
-                        v.load_trees(root, cx);
+                        v.reload_trees_holding(&root, cx);
                         v.choose(path, w, cx);
                     }
                     Err(e) => {
@@ -444,10 +458,7 @@ impl Phoenix {
 
     /// Ask, then remove a clean linked worktree; its branch stays.
     pub fn remove_tree(&mut self, root: PathBuf, tree: Tree, w: &mut Window, cx: &mut Context<Self>) {
-        const BUSY: &str = "Encerre as sessões desta worktree antes de removê-la.";
-        if self.uses_folder(&tree.path, cx) {
-            self.notice = BUSY.into();
-            cx.notify();
+        if self.worktree_removal_plan(&tree.path, cx).is_none() {
             return;
         }
         let mut detail = tree.path.display().to_string();
@@ -462,11 +473,7 @@ impl Phoenix {
             w,
             cx,
             move |v, w, cx| {
-                if v.uses_folder(&tree.path, cx) {
-                    v.notice = BUSY.into();
-                    cx.notify();
-                    return;
-                }
+                let Some(plan) = v.worktree_removal_plan(&tree.path, cx) else { return; };
                 let path = tree.path.clone();
                 v.removing = Some(path.clone());
                 let task = cx.background_spawn({
@@ -479,16 +486,22 @@ impl Phoenix {
                         v.removing = None;
                         match result {
                             Ok(()) => {
-                                if v.directory.starts_with(&path) {
+                                v.documents_removed(&plan, w, cx);
+                                // Keep a group reachable if editing or saving raced Git.
+                                if v.directory.starts_with(&path)
+                                    && !v.tabs.iter().any(|t| t.unsaved_path(cx).is_some())
+                                {
                                     v.choose(root.clone(), w, cx);
                                 }
-                                v.parked.retain(|dir, _| !dir.starts_with(&path));
+                                v.parked.retain(|dir, group| {
+                                    !dir.starts_with(&path) || group.items.iter().any(|t| t.unsaved_path(cx).is_some())
+                                });
                             }
                             Err(e) => {
                                 v.notice = format!("Não foi possível remover a worktree: {e:#}")
                             }
                         }
-                        v.load_trees(root, cx);
+                        v.reload_trees_holding(&root, cx);
                         cx.notify();
                     });
                 })

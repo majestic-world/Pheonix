@@ -52,6 +52,10 @@ pub fn is_open(cx: &App) -> bool {
     cx.global::<Modal>().0.is_some()
 }
 
+pub(crate) fn cancel(window: &mut Window, cx: &mut App) {
+    close(false, window, cx);
+}
+
 fn close(accept: bool, window: &mut Window, cx: &mut App) {
     let Some(pending) = cx.global_mut::<Modal>().0.take() else {
         return;

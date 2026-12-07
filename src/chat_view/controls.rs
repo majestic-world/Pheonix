@@ -600,8 +600,11 @@ impl ChatView {
         }
         let mut heading = div().flex().items_center().gap(px(10.)).child(
             div()
+                .id(("chat-question-heading", serial as usize))
                 .min_w_0()
-                .truncate()
+                .max_h(px(60.))
+                .flex_1()
+                .overflow_y_scroll()
                 .text_size(px(13.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(rgb(palette().text))

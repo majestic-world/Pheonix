@@ -238,6 +238,20 @@ impl Explorer {
         self.rebuild(cx);
     }
 
+    fn folder_visible(&self, folder: &Path) -> bool {
+        folder.starts_with(&self.root) && folder.ancestors()
+            .take_while(|p| *p != self.root)
+            .all(|p| self.expanded.contains(p))
+    }
+
+    pub(crate) fn sync_without_git(&mut self, cx: &mut Context<Self>) {
+        if self.branch.take().is_some() || !self.git.is_empty() {
+            self.git.clear();
+            cx.notify();
+        }
+        self.reload(cx);
+    }
+
     /// Re-read the folders already shown, keeping the tree in place while it updates.
     fn reload(&mut self, cx: &mut Context<Self>) {
         let revision = self.revision;
@@ -265,6 +279,7 @@ impl Explorer {
                 }
                 let mut changed = false;
                 for (path, result) in results {
+                    if !view.folder_visible(&path) { continue; }
                     let listing = match result {
                         Ok(entries) => Listing::Ready(entries),
                         Err(e) => Listing::Failed(reason(e)),
@@ -341,7 +356,7 @@ impl Explorer {
         cx.spawn(async move |this, cx| {
             let (path, result) = task.await;
             let _ = this.update(cx, |view, cx| {
-                if view.revision != revision {
+                if view.revision != revision || !view.folder_visible(&path) {
                     return;
                 }
                 let listing = match result {
@@ -367,6 +382,8 @@ impl Explorer {
             if !self.expanded.remove(&entry.path) {
                 self.expanded.insert(entry.path.clone());
                 self.load(entry.path.clone(), cx);
+            } else {
+                self.folders.retain(|path, _| !path.starts_with(&entry.path));
             }
             self.rebuild(cx);
             return;
@@ -490,7 +507,22 @@ impl Explorer {
         .detach();
     }
 
+    fn deletion_plan(&mut self, path: &Path, cx: &mut Context<Self>) -> Option<crate::tabs::RemovalPlan> {
+        let owner = self.owner.upgrade()?;
+        match owner.read(cx).plan_removal(path, cx) {
+            Ok(plan) => Some(plan),
+            Err(message) => {
+                self.error = Some(message.into());
+                cx.notify();
+                None
+            }
+        }
+    }
+
     fn delete(&mut self, path: PathBuf, name: SharedString, window: &mut Window, cx: &mut Context<Self>) {
+        if self.deletion_plan(&path, cx).is_none() {
+            return;
+        }
         confirm(
             "Mover para a Lixeira?",
             &format!("{name} será movido para a Lixeira do Windows."),
@@ -499,6 +531,8 @@ impl Explorer {
             window,
             cx,
             move |view, window, cx| {
+                let Some(plan) = view.deletion_plan(&path, cx) else { return; };
+                let owner = view.owner.clone();
                 let root = view.root.clone();
                 let task = cx.background_spawn({
                     let path = path.clone();
@@ -506,16 +540,17 @@ impl Explorer {
                 });
                 cx.spawn_in(window, async move |this, cx| {
                     let result = task.await;
-                    let _ = this.update_in(cx, |view, window, cx| {
-                        match result {
-                            Ok(()) => {
-                                view.error = None;
-                                let _ = view.owner.update(cx, |owner, cx| {
-                                    owner.documents_removed(&path, window, cx)
-                                });
-                            }
-                            Err(error) => view.error = Some(error.to_string().into()),
+                    // The user can switch projects and release this Explorer while the
+                    // shell works. Reconcile every tab on the window's owner regardless.
+                    let _ = owner.update_in(cx, |owner, window, cx| match &result {
+                        Ok(()) => owner.documents_removed(&plan, window, cx),
+                        Err(error) => {
+                            owner.notice = format!("Não foi possível mover para a Lixeira: {error}");
+                            cx.notify();
                         }
+                    });
+                    let _ = this.update(cx, |view, cx| {
+                        view.error = result.err().map(|error| error.to_string().into());
                         view.refresh(cx);
                     });
                 })

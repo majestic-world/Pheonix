@@ -138,9 +138,10 @@ fn image_capability_controls_entire_ordered_request() {
             assert_eq!(peer.call()["params"]["prompt"], json!([
                 {"type":"text","text":"before"}, {"type":"image","mimeType":"image/png","data":"+/8="}, {"type":"text","text":"after"}
             ]));
+            assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true)]));
         } else {
             assert!(peer.wire.test_frames().is_empty());
-            assert!(matches!(peer.drain().as_slice(), [Event::Text { kind: Kind::Error, .. }, Event::Busy(false)]));
+            assert!(matches!(peer.drain().as_slice(), [Event::Text { kind: Kind::Error, .. }, Event::SendRejected, Event::Busy(false)]));
             peer.prompt();
         }
     }
@@ -167,7 +168,7 @@ fn wrong_version_and_auth_failure_never_become_ready() {
 
 #[test]
 fn native_config_replaces_choices_and_orders_the_next_prompt_after_model_change() {
-    let model = json!({"type":"select", "id":"model", "name":"Model", "currentValue":"a", "options":[
+    let mut model = json!({"type":"select", "id":"model", "name":"Model", "currentValue":"a", "options":[
         {"group":"provider", "name":"Provider", "options":[{"value":"a","name":"Alpha"},{"value":"b","name":"Beta"}]}]});
     let mut peer = Peer::open(
         json!({"sessionId":"s", "configOptions":[model], "modes":{"currentModeId":"x","availableModes":[{"id":"x","name":"X"}]}}),
@@ -188,10 +189,12 @@ fn native_config_replaces_choices_and_orders_the_next_prompt_after_model_change(
     peer.action(Action::Send("use Beta".into()));
     assert!(peer.wire.test_frames().is_empty());
     let speed = json!({"type":"boolean", "id":"fast", "name":"Fast", "currentValue":false});
-    peer.answer(&set, json!({"configOptions":[speed]}));
+    assert!(peer.drain().is_empty());
+    model["currentValue"] = json!("b");
+    peer.answer(&set, json!({"configOptions":[model, speed]}));
     assert_eq!(peer.call()["method"], "session/prompt");
     assert!(
-        matches!(peer.drain().as_slice(), [Event::Options(s), Event::Busy(true)] if s.len()==1 && s[0].key=="fast")
+        matches!(peer.drain().as_slice(), [Event::Options(s), Event::SendAccepted, Event::Busy(true)] if s.len()==2 && s[0].value=="b" && s[1].key=="fast")
     );
     peer.action(Action::Set {
         key: "fast".into(),
@@ -200,6 +203,54 @@ fn native_config_replaces_choices_and_orders_the_next_prompt_after_model_change(
     let boolean = peer.call();
     assert_eq!(boolean["params"]["value"], true);
     assert_eq!(boolean["params"]["type"], "boolean");
+}
+
+#[test]
+fn unconfirmed_or_overridden_config_never_releases_the_waiting_prompt() {
+    let fast = |value| json!({"type":"boolean","id":"fast","currentValue":value});
+    let model = |value| json!({"type":"select","id":"model","currentValue":value,"options":[{"value":"a"},{"value":"b"}]});
+    for snapshot in [
+        json!([model("b")]), json!([model("b"), fast(false)]),
+        json!([model("a"), fast(true)]), json!([model("b"), fast(false), fast(true)]),
+    ] {
+        let mut p = Peer::open(json!({"sessionId":"s","configOptions":[model("a"),fast(false)]}));
+        p.action(Action::Set { key: "model".into(), value: "b".into() });
+        let first = p.call();
+        p.action(Action::Set { key: "fast".into(), value: "true".into() });
+        p.action(Action::Send("use B with Fast".into()));
+        p.answer(&first, json!({"configOptions":[model("b"),fast(false)]}));
+        let second = p.call();
+        p.answer(&second, json!({"configOptions":snapshot}));
+        assert!(p.wire.test_frames().is_empty());
+        let events = p.drain();
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::SendRejected)).count(), 1);
+        assert!(!events.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+        let last = events.iter().rev().find_map(|e| match e { Event::Options(s) => Some(s), _ => None }).unwrap();
+        assert_eq!(last.len(), snapshot.as_array().unwrap().len());
+        assert_eq!(last[0].value, snapshot[0]["currentValue"].as_str().unwrap());
+        p.prompt(); // The user can explicitly retry with the reported settings.
+    }
+}
+
+#[test]
+fn cancelling_a_queued_prompt_and_a_failed_write_both_reject_the_draft() {
+    let fast = |value| json!({"type":"boolean","id":"fast","currentValue":value});
+    let mut p = Peer::open(json!({"sessionId":"s","configOptions":[fast(false)]}));
+    p.action(Action::Set { key: "fast".into(), value: "true".into() });
+    let set = p.call();
+    p.action(Action::Send("cancel me".into()));
+    p.action(Action::Cancel);
+    p.answer(&set, json!({"configOptions":[fast(true)]}));
+    assert!(p.wire.test_frames().is_empty());
+    let events = p.drain();
+    assert!(events.iter().any(|e| matches!(e, Event::SendRejected)));
+    assert!(!events.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+    let (tx, rx) = async_channel::unbounded();
+    let mut broken = Wire::new(std::io::Cursor::new([0_u8; 1]), tx);
+    p.driver.action(Action::Send("not written".into()), &mut broken);
+    let result: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(result.iter().any(|e| matches!(e, Event::SendRejected)));
+    assert!(!result.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
 }
 
 #[test]
@@ -229,7 +280,7 @@ fn legacy_mode_and_model_use_native_methods_and_failed_change_does_not_spend_on_
     peer.action(Action::Send("wait for B".into()));
     peer.frame(json!({"id":set["id"], "error":{"code":-32602,"message":"unavailable"}}));
     assert!(peer.wire.test_frames().is_empty());
-    assert!(peer.drain().iter().any(|e| matches!(e, Event::Busy(false))));
+    assert!(matches!(peer.drain().as_slice(), [.., Event::SendRejected, Event::Busy(false)]));
     peer.prompt();
 }
 
@@ -351,6 +402,9 @@ fn completion_selects_only_the_last_uninterrupted_answer_of_the_matching_request
     }).unwrap();
     assert!(!messages.iter().any(|e| matches!(e, Event::FinalAnswer(_))));
     peer.answer(&second, json!({"stopReason":"end_turn"}));
+    // The stop gesture can arrive before the UI consumes the already queued final answer.
+    peer.action(Action::Cancel);
+    assert!(peer.wire.test_frames().is_empty());
     assert!(matches!(peer.drain().as_slice(), [Event::FinalAnswer(k), Event::Busy(false)] if k == key));
 
     let third = peer.prompt();
@@ -547,6 +601,31 @@ fn omp_batch_progress_and_final_results_correlate_by_slot_not_display_name_or_or
     assert_eq!((&finished[0].id, finished[0].state), (&requested[1].id, WorkState::Cancelled));
     assert_eq!((&finished[1].id, finished[1].state), (&requested[0].id, WorkState::Done));
     assert_eq!(finished[1].name.as_deref(), Some("Audit2"));
+}
+
+#[test]
+fn omp_cancellation_and_spawn_failure_close_only_unconfirmed_slots() {
+    for (stop, expected) in [("cancelled", WorkState::Cancelled), ("failed", WorkState::Failed)] {
+        let mut p = Peer::open(json!({"sessionId":"s"}));
+        let call = p.prompt();
+        p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"batch","name":"task","rawInput":{
+            "tasks":[{"task":"Not allocated yet"},{"task":"Already working"}]}}));
+        let requested = workers(p.drain());
+        p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"batch","rawOutput":{
+            "details":{"progress":[{"index":1,"id":"Runner","status":"running"}]}}}));
+        let confirmed = workers(p.drain());
+        assert_eq!(confirmed[0].id, requested[1].id);
+        if stop == "cancelled" {
+            p.action(Action::Cancel);
+            p.answer(&call, json!({"stopReason":"cancelled"}));
+        } else {
+            p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"batch","status":"failed"}));
+            p.answer(&call, json!({"stopReason":"end_turn"}));
+        }
+        let closed = workers(p.drain());
+        assert_eq!(closed.len(), 1);
+        assert_eq!((&closed[0].id, closed[0].state), (&requested[0].id, expected));
+    }
 }
 
 #[test]

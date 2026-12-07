@@ -39,10 +39,30 @@ const NUDGE_DELAY: Duration = Duration::from_millis(125);
 const MIN_GAP: Duration = Duration::from_millis(1000);
 /// Catch changes the watcher missed, such as an overflowed event queue.
 const SAFETY_POLL: Duration = Duration::from_secs(60);
-/// How often a commit asked for during other Git work checks whether it may start.
-const COMMIT_RETRY: Duration = Duration::from_millis(50);
 
 type Operation = Box<dyn FnOnce() -> Result<String> + Send>;
+
+enum Write {
+    Git(Operation),
+    /// The receiver holds the window context for a possible amend confirmation.
+    Commit(async_channel::Sender<()>),
+}
+
+#[derive(Default)]
+struct WriteQueue {
+    jobs: VecDeque<Write>,
+    failed: bool,
+}
+
+impl WriteQueue {
+    /// A commit depends on all preceding writes. Keep independent writes in order.
+    fn fail(&mut self) -> bool {
+        self.failed = true;
+        let before = self.jobs.len();
+        self.jobs.retain(|job| !matches!(job, Write::Commit(_)));
+        before != self.jobs.len()
+    }
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash)]
 enum Section {
@@ -75,6 +95,29 @@ impl Section {
 enum Row {
     Header(Section, usize),
     Change(Section, usize),
+}
+
+struct ChangeRows([(Section, Range<usize>, bool); 3]);
+
+impl ChangeRows {
+    fn len(&self) -> usize {
+        self.0.iter().map(|(_, range, expanded)| {
+            usize::from(!range.is_empty()) + if *expanded { range.len() } else { 0 }
+        }).sum()
+    }
+
+    fn get(&self, mut index: usize) -> Option<Row> {
+        for (section, range, expanded) in &self.0 {
+            if range.is_empty() { continue; }
+            if index == 0 { return Some(Row::Header(*section, range.len())); }
+            index -= 1;
+            if *expanded {
+                if index < range.len() { return Some(Row::Change(*section, range.start + index)); }
+                index -= range.len();
+            }
+        }
+        None
+    }
 }
 
 /// Thousands grouped the Brazilian way: 2.449.
@@ -120,11 +163,14 @@ pub struct Review {
     pub(crate) busy: bool,
     reading: bool,
     /// Git operations wait here and run one at a time, so clicks never get refused.
-    queue: VecDeque<Operation>,
+    queue: WriteQueue,
     /// The list shows the expected result of queued operations, not yet read from Git.
     predicted: bool,
-    /// A commit waits for the queued operations and the read that confirms them.
+    /// A commit has reserved a slot, including while its confirmation is open.
     commit_waiting: bool,
+    /// Keep a background result/draft available when the user returns to this project.
+    unseen_result: bool,
+    read_failed: bool,
     revision: u64,
     watcher: Option<notify::RecommendedWatcher>,
     /// While the folder has no repository: watches for `.git` appearing, as `git init`
@@ -136,6 +182,8 @@ pub struct Review {
     pending: bool,
     /// A nudge is armed and will request a run when it fires.
     armed: bool,
+    changes: u8,
+    trees_changed: bool,
     /// A paced run is waiting for the minimum gap.
     scheduled: bool,
     last_finish: Option<Instant>,
@@ -201,9 +249,11 @@ impl Review {
             window_active: w.is_window_active(),
             busy: false,
             reading: false,
-            queue: VecDeque::new(),
+            queue: WriteQueue::default(),
             predicted: false,
             commit_waiting: false,
+            unseen_result: false,
+            read_failed: false,
             revision: 0,
             watcher: None,
             awaiting: None,
@@ -211,6 +261,8 @@ impl Review {
             pending: false,
             armed: false,
             scheduled: false,
+            changes: 0,
+            trees_changed: false,
             last_finish: None,
             last_duration: Duration::ZERO,
             collapsed: HashSet::from([Section::History]),
@@ -228,8 +280,13 @@ impl Review {
         }
         self.visible = visible;
         if visible {
+            self.unseen_result = false;
             self.refresh(cx);
         } else {
+            self.unseen_result |= self.queue.failed;
+            if !self.busy && self.queue.jobs.is_empty() {
+                self.predicted = false;
+            }
             self.revision += 1;
             self.watcher = None;
             self.awaiting = None;
@@ -240,7 +297,9 @@ impl Review {
 
     /// A file changed: arm one nudge unless one is already armed, so continuous writes
     /// cannot keep postponing the refresh.
-    fn nudge(&mut self, cx: &mut Context<Self>) {
+    fn nudge(&mut self, changes: u8, cx: &mut Context<Self>) {
+        self.changes |= changes;
+        self.trees_changed |= changes & crate::changes::TREES != 0;
         if self.armed || !self.visible || !self.window_active {
             return;
         }
@@ -249,10 +308,24 @@ impl Review {
             cx.background_executor().timer(NUDGE_DELAY).await;
             let _ = this.update(cx, |v, cx| {
                 v.armed = false;
-                v.request(cx);
+                if !v.visible || !v.window_active { return; }
+                let changes = std::mem::take(&mut v.changes);
+                if v.uninitialized && changes == crate::changes::FILES {
+                    v.refresh_plain_explorer(cx);
+                } else {
+                    v.request(cx);
+                }
             });
         })
         .detach();
+    }
+
+    fn refresh_plain_explorer(&self, cx: &mut Context<Self>) {
+        let _ = self.owner.update(cx, |p, cx| {
+            if p.directory == self.folder && let Some(explorer) = &p.explorer {
+                explorer.update(cx, |e, cx| e.sync_without_git(cx));
+            }
+        });
     }
 
     /// Run when the minimum gap since the last run allows, or once the current run ends.
@@ -331,12 +404,13 @@ impl Review {
                 }
                 match result {
                     Ok((repo, watcher)) => {
-                        if v.repo.is_none() {
+                        if std::mem::take(&mut v.read_failed) {
                             v.info.clear();
                         }
                         // A repository created, or a branch checked out, since the last
                         // read also changes the project's worktrees in the rail.
-                        let moved = std::mem::take(&mut v.uninitialized)
+                        let rediscovered = std::mem::take(&mut v.uninitialized);
+                        let moved = std::mem::take(&mut v.trees_changed) || rediscovered
                             || v.repo.as_ref().is_some_and(|r| r.branch != repo.branch);
                         v.awaiting = None;
                         match watcher {
@@ -362,13 +436,17 @@ impl Review {
                         let repo = Arc::new(repo);
                         sync = Some((v.owner.clone(), v.folder.clone(), Arc::clone(&repo), moved));
                         v.predicted = false;
+                        v.queue.failed = false;
                         v.repo = Some(repo);
                     }
                     Err((e, missing)) => {
                         v.repo = None;
+                        v.read_failed = true;
                         v.predicted = false;
                         v.selected = None;
                         v.uninitialized = missing;
+                        v.watcher = None;
+                        v.refresh_plain_explorer(cx);
                         v.info = if missing {
                             String::new()
                         } else {
@@ -395,6 +473,7 @@ impl Review {
             if let Some((owner, folder, repo, moved)) = sync {
                 let _ = owner.update(cx, |p, cx| {
                     if p.directory == folder {
+                        p.adopt_parked_review(&folder, &repo.root, cx);
                         p.sync_diff(&repo, cx);
                     }
                     if moved {
@@ -408,10 +487,10 @@ impl Review {
     }
 
     /// Nudge a read for every batch of watcher events, until the watcher is dropped.
-    fn listen(&self, events: async_channel::Receiver<()>, cx: &mut Context<Self>) {
+    fn listen(&self, events: crate::changes::Events, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
-            while events.recv().await.is_ok() {
-                if this.update(cx, |v, cx| v.nudge(cx)).is_err() {
+            while let Some(changes) = events.next().await {
+                if this.update(cx, |v, cx| v.nudge(changes, cx)).is_err() {
                     break;
                 }
             }
@@ -458,41 +537,43 @@ impl Review {
             .update(cx, |p, cx| p.open_document(path, w, cx));
     }
 
-    /// Show `moved` changes on their new side right away; the queued Git work confirms it.
-    fn predict(&mut self, moved: impl Fn(&Change) -> bool, cx: &mut Context<Self>) {
-        if let Some(repo) = &self.repo {
-            self.repo = Some(Arc::new(repo.predict(moved)));
-            self.predicted = true;
-            cx.notify();
-        }
+    /// Project the move now; seal the exact index in this queue slot before the next
+    /// action can run. A later commit cannot certify itself by re-reading changed rows.
+    fn prepare(
+        &mut self,
+        moved: impl Fn(&Change) -> bool,
+        apply: impl FnOnce(&Path) -> Result<()> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(repo) = &self.repo else { return };
+        let root = repo.root.clone();
+        let (snapshot, preparation) = repo.predict(moved);
+        self.repo = Some(Arc::new(snapshot));
+        self.predicted = true;
+        cx.notify();
+        self.modify(cx, move || {
+            apply(&root)?;
+            preparation.record(&root)?;
+            Ok(String::new())
+        });
     }
 
     fn toggle_staged(&mut self, target: &Change, cx: &mut Context<Self>) {
-        let Some(repo) = &self.repo else { return };
-        let root = repo.root.clone();
         let change = target.clone();
-        self.predict(|c| c == target, cx);
-        self.modify(cx, move || {
-            repository::stage(&root, &change)?;
-            Ok(String::new())
-        });
+        self.prepare(|c| c == target, move |root| repository::stage(root, &change), cx);
     }
 
     fn stage_all(&mut self, staged: bool, cx: &mut Context<Self>) {
-        let Some(repo) = &self.repo else { return };
-        let root = repo.root.clone();
-        self.predict(|c| c.staged() == staged, cx);
-        self.modify(cx, move || {
-            if staged {
-                repository::unstage_all(&root)?;
-            } else {
-                repository::stage_all(&root)?;
-            }
-            Ok(String::new())
-        });
+        self.prepare(
+            |c| c.staged() == staged,
+            move |root| if staged { repository::unstage_all(root) } else { repository::stage_all(root) },
+            cx,
+        );
     }
 
     fn discard(&mut self, change: Change, w: &mut Window, cx: &mut Context<Self>) {
+        if !change.can_discard() { return; }
+        let Some(root) = self.repo.as_ref().map(|r| r.root.clone()) else { return };
         let detail = if change.code == '?' {
             format!("{} é um arquivo novo e irá para a Lixeira.", change.path)
         } else {
@@ -509,8 +590,6 @@ impl Review {
             w,
             cx,
             move |v, _, cx| {
-                let Some(repo) = &v.repo else { return };
-                let root = repo.root.clone();
                 v.modify(cx, move || {
                     repository::discard(&root, &change)?;
                     Ok("Alterações descartadas.".into())
@@ -528,24 +607,12 @@ impl Review {
     /// Fold the changes, and the message when one is written, into the last commit. An
     /// already pushed commit is rewritten only after the user agrees.
     fn amend(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let Some(repo) = &self.repo else { return };
-        if !repo.head_published() {
-            return self.commit_with(true, w, cx);
-        }
-        confirm(
-            "Commit amend em um commit já enviado?",
-            "O último commit já está no remoto. O commit amend reescreve o histórico, e o próximo envio precisará de push forçado.",
-            "Commit amend",
-            true,
-            w,
-            cx,
-            |v, w, cx| v.commit_with(true, w, cx),
-        );
+        self.commit_with(true, w, cx);
     }
 
     fn commit_with(&mut self, amend: bool, w: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = &self.repo else { return };
-        if self.commit_waiting {
+        if self.commit_waiting || self.queue.failed {
             return;
         }
         let message = self.message.read(cx).value().to_string();
@@ -568,51 +635,81 @@ impl Review {
                 return;
             }
         }
-        if self.busy || self.predicted || !self.queue.is_empty() {
-            self.commit_waiting = true;
-            cx.spawn_in(w, async move |this, cx| {
-                loop {
-                    cx.background_executor().timer(COMMIT_RETRY).await;
-                    let Ok(ready) = this.update(cx, |v, _| {
-                        !(v.busy || v.predicted || !v.queue.is_empty())
-                    }) else {
-                        return;
-                    };
-                    if ready {
-                        let _ = this.update_in(cx, |v, w, cx| {
-                            v.commit_waiting = false;
-                            v.commit_with(amend, w, cx);
+        let guard = match repo.commit_guard() {
+            Ok(guard) => guard,
+            Err(e) => {
+                self.info = e.to_string();
+                return cx.notify();
+            }
+        };
+        let root = Arc::new(repo.root.clone());
+        let requested_in = self.folder.clone();
+        let message: Arc<str> = message.into();
+        let (turn, ready) = async_channel::bounded(1);
+        self.queue.jobs.push_back(Write::Commit(turn));
+        self.commit_waiting = true;
+        cx.spawn_in(w, async move |this, cx| {
+            // A failed predecessor removes the barrier, closing this channel before any
+            // Git command (including smart commit's add -A) can run.
+            if ready.recv().await.is_err() {
+                return;
+            }
+            let mut guard = guard;
+            let result = loop {
+                let (dir, text) = (root.clone(), message.clone());
+                let attempt = cx.background_executor().spawn(async move {
+                    repository::commit(&dir, guard, &text, amend)
+                }).await;
+                match attempt {
+                    Ok(repository::CommitResult::Created) => break Ok(true),
+                    Err(e) => break Err(e),
+                    Ok(repository::CommitResult::ConfirmPublished { sha, guard: approved }) => {
+                        let (accept, answer) = async_channel::bounded(1);
+                        let shown = this.update_in(cx, |v, w, cx| {
+                            if v.folder != requested_in || !v.is_current(cx) || crate::modal::is_open(cx) {
+                                return false;
+                            }
+                            let confirmed_in = requested_in.clone();
+                            confirm(
+                                "Commit amend em um commit já enviado?",
+                                &format!("O commit {sha} já está no remoto. O amend reescreve o histórico, e o próximo envio precisará de push forçado."),
+                                "Commit amend", true, w, cx,
+                                move |v, _, cx| {
+                                    if v.folder == confirmed_in && v.is_current(cx) {
+                                        let _ = accept.try_send(());
+                                    }
+                                },
+                            );
+                            true
                         });
-                        return;
+                        if !matches!(shown, Ok(true)) {
+                            break Err(anyhow::anyhow!("O commit já foi enviado. Volte ao projeto e confirme o amend."));
+                        }
+                        if answer.recv().await.is_err() {
+                            break Ok(false);
+                        }
+                        guard = approved;
                     }
                 }
-            })
-            .detach();
-            return;
-        }
-        let root = repo.root.clone();
-        let guard = repo.commit_guard();
-        self.busy = true;
-        self.revision += 1;
-        let task = cx.background_spawn(async move {
-            repository::commit(&root, guard?, &message, amend)
-        });
-        cx.spawn_in(w, async move |this, cx| {
-            let result = task.await;
+            };
             let _ = this.update_in(cx, |v, w, cx| {
-                v.busy = false;
-                v.info = match result {
-                    Ok(()) => {
-                        // A failed commit keeps its message for another try.
-                        v.message.update(cx, |input, cx| input.set_value("", w, cx));
-                        if amend { "Commit amend feito." } else { "Commit criado." }.into()
+                v.commit_waiting = false;
+                let result = result.map(|created| {
+                    if !created {
+                        return "Commit amend cancelado.".to_owned();
                     }
-                    Err(e) => format!("Falha na operação do Git: {e}"),
-                };
-                v.next(cx);
+                    if &*v.message.read(cx).value() == &*message {
+                        v.message.update(cx, |input, cx| input.set_value("", w, cx));
+                    }
+                    if amend { "Commit amend feito." } else { "Commit criado." }.into()
+                });
+                v.finish_write(result, cx);
             });
         })
         .detach();
+        if !self.busy {
+            self.next(cx);
+        }
         cx.notify();
     }
 
@@ -726,15 +823,14 @@ impl Review {
     /// Drop every unprepared change listed, after one confirmation.
     fn discard_all(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let Some(repo) = &self.repo else { return };
+        if !repo.can_discard_all { return; }
+        let root = repo.root.clone();
         let changes: Vec<Change> = repo
             .files
             .iter()
             .filter(|c| c.side == repository::Side::Worktree)
             .cloned()
             .collect();
-        if changes.is_empty() {
-            return;
-        }
         let new = changes.iter().filter(|c| c.code == '?').count();
         let recycled = match new {
             1 => "1 arquivo novo irá para a Lixeira.".to_owned(),
@@ -753,8 +849,6 @@ impl Review {
             w,
             cx,
             move |v, _, cx| {
-                let Some(repo) = &v.repo else { return };
-                let root = repo.root.clone();
                 v.modify(cx, move || {
                     repository::discard_all(&root, &changes)?;
                     Ok("Alterações descartadas.".into())
@@ -775,27 +869,70 @@ impl Review {
         cx: &mut Context<Self>,
         f: impl FnOnce() -> Result<String> + Send + 'static,
     ) {
-        self.queue.push_back(Box::new(f));
+        self.queue.jobs.push_back(Write::Git(Box::new(f)));
         if !self.busy {
             self.next(cx);
         }
     }
 
+    fn is_current(&self, cx: &App) -> bool {
+        self.owner.upgrade().is_some_and(|p| p.read(cx).directory == self.folder)
+    }
+
+    pub(crate) fn has_pending_writes(&self) -> bool {
+        self.busy || self.predicted || self.commit_waiting || !self.queue.jobs.is_empty() || self.unseen_result
+    }
+
+    fn finish_write(&mut self, result: Result<String>, cx: &mut Context<Self>) {
+        self.busy = false;
+        match result {
+            Ok(info) if !self.queue.failed => self.info = info,
+            Ok(_) => {}
+            Err(e) => {
+                let canceled = self.queue.fail();
+                self.info = if canceled {
+                    self.commit_waiting = false;
+                    format!("Commit cancelado: uma operação anterior do Git falhou. {e}")
+                } else {
+                    format!("Falha na operação do Git: {e}")
+                };
+            }
+        }
+        if !self.visible && (self.queue.failed || !self.message.read(cx).value().is_empty()) {
+            self.unseen_result = true;
+        }
+        self.next(cx);
+        cx.notify();
+    }
+
     /// Start the next queued operation, or read the repository once the queue is empty.
     fn next(&mut self, cx: &mut Context<Self>) {
-        let Some(operation) = self.queue.pop_front() else {
+        let Some(job) = self.queue.jobs.pop_front() else {
+            if !self.visible {
+                self.predicted = false;
+                let owner = self.owner.clone();
+                let folder = self.folder.clone();
+                cx.spawn(async move |_, cx| {
+                    let _ = owner.update(cx, |p, cx| p.release_parked_review(&folder, cx));
+                }).detach();
+            }
             self.refresh(cx);
             return;
         };
         self.busy = true;
         self.revision += 1;
+        let operation = match job {
+            Write::Git(operation) => operation,
+            Write::Commit(turn) => {
+                let _ = turn.try_send(());
+                return;
+            }
+        };
         let task = cx.background_spawn(async move { operation() });
         cx.spawn(async move |this, cx| {
             let result = task.await;
             let _ = this.update(cx, |v, cx| {
-                v.busy = false;
-                v.info = result.unwrap_or_else(|e| format!("Falha na operação do Git: {e}"));
-                v.next(cx);
+                v.finish_write(result, cx);
             });
         })
         .detach();
@@ -803,27 +940,15 @@ impl Review {
 }
 
 impl Review {
-    fn rows(&self) -> Vec<Row> {
-        let Some(repo) = &self.repo else {
-            return Vec::new();
-        };
-        let staged = repo.files.partition_point(Change::staged);
-        let sections = [
+    fn rows(&self) -> ChangeRows {
+        let (files, staged, committed) = self.repo.as_ref().map_or((0, 0, 0), |repo| {
+            (repo.files.len(), repo.files.partition_point(Change::staged), repo.committed.len())
+        });
+        ChangeRows([
             (Section::Staged, 0..staged),
-            (Section::Changes, staged..repo.files.len()),
-            (Section::Branch, 0..repo.committed.len()),
-        ];
-        let mut rows = Vec::new();
-        for (section, range) in sections {
-            if range.is_empty() {
-                continue;
-            }
-            rows.push(Row::Header(section, range.len()));
-            if !self.collapsed.contains(&section) {
-                rows.extend(range.map(|i| Row::Change(section, i)));
-            }
-        }
-        rows
+            (Section::Changes, staged..files),
+            (Section::Branch, 0..committed),
+        ].map(|(section, range)| (section, range, !self.collapsed.contains(&section))))
     }
 
     fn change(&self, section: Section, index: usize) -> Option<&Change> {
@@ -1079,7 +1204,7 @@ impl Review {
                     Box::new(move |v, _, cx| v.toggle_staged(&toggle, cx)),
                 ));
             }
-            if section == Section::Changes && change.code != 'U' {
+            if section == Section::Changes && change.can_discard() {
                 menu = menu.item(
                     item(
                         "Descartar alterações",
@@ -1115,10 +1240,10 @@ impl Review {
         let rows = self.rows();
         range
             .filter_map(|i| match rows.get(i)? {
-                Row::Header(section, count) => Some(self.header_row(*section, *count, cx)),
+                Row::Header(section, count) => Some(self.header_row(section, count, cx)),
                 Row::Change(section, index) => {
-                    let change = self.change(*section, *index)?;
-                    Some(self.change_row(i, *section, change, cx))
+                    let change = self.change(section, index)?;
+                    Some(self.change_row(i, section, change, cx))
                 }
             })
             .collect()
@@ -1499,7 +1624,7 @@ impl Review {
     fn more_menu(&self, repo: &Snapshot, cx: &Context<Self>) -> impl IntoElement {
         let this = cx.weak_entity();
         let changed = !repo.files.is_empty();
-        let discardable = repo.files.iter().any(|c| c.side == repository::Side::Worktree);
+        let discardable = repo.can_discard_all;
         let stashed = repo.stashed;
         Button::new("git-more")
             .ghost()
@@ -1610,6 +1735,8 @@ impl Render for Review {
             panel = panel.child(
                 div()
                     .id("git-notice")
+                    .role(Role::Status)
+                    .aria_label(self.info.clone())
                     .max_h(px(84.))
                     .overflow_y_scroll()
                     .flex_shrink_0()

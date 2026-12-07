@@ -1,8 +1,10 @@
 //! A project file opened in a central tab. Text files up to `EDIT_BYTES` open in a code
 //! editor and save with Ctrl+S; larger files show a read-only preview of their start.
 //! Markdown files open formatted, with a switch to the editor.
+mod format;
+use self::format::Format;
 use crate::{
-    files::{Kind, guard_folders, kind, reason, write_text},
+    files::{DiskConflict, EDIT_BYTES, Kind, Recovery, WriteOutcome, is_artifact, kind, open_document, reason, recoveries, restore, write_text},
     theme::palette,
     workspace::{action, primary_action},
 };
@@ -13,21 +15,18 @@ use gpui_kit::component::{
     input::{Editor, EditorState, InputEvent},
     text::TextView,
 };
-#[cfg(windows)]
-use std::os::windows::fs::OpenOptionsExt;
 use std::{
     fmt::Write as _,
-    fs::{self, OpenOptions},
+    fs,
     io::{self, Read},
     ops::Range,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 actions!(document, [SaveDocument]);
 
 const PREVIEW_BYTES: usize = 16 * 1024;
-/// Larger files open as a read-only preview; the editor stays responsive below this size.
-const EDIT_BYTES: u64 = 1024 * 1024;
 
 enum DocumentBody {
     Notice(&'static str),
@@ -104,16 +103,7 @@ fn open_file(root: &Path, path: &Path) -> io::Result<Result<fs::File, &'static s
             "Este tipo de arquivo não pode ser exibido."
         }
     };
-    let file_kind = kind(&fs::symlink_metadata(path)?);
-    if file_kind != Kind::File {
-        return Ok(Err(unsupported(file_kind)));
-    }
-    let _guards = guard_folders(root, path.parent().ok_or(io::ErrorKind::InvalidInput)?)?;
-    let mut options = OpenOptions::new();
-    options.read(true);
-    #[cfg(windows)]
-    options.custom_flags(0x0020_0000); // FILE_FLAG_OPEN_REPARSE_POINT
-    let file = options.open(path)?;
+    let file = open_document(root, path)?;
     let opened_kind = kind(&file.metadata()?);
     if opened_kind != Kind::File {
         return Ok(Err(unsupported(opened_kind)));
@@ -126,14 +116,7 @@ fn is_binary(text: &str) -> bool {
         .any(|ch| ch.is_control() && !matches!(ch, '\t' | '\r' | '\n'))
 }
 
-fn read_document(root: &Path, path: &Path, theme: &HighlightTheme) -> io::Result<DocumentBody> {
-    let file = match open_file(root, path)? {
-        Ok(file) => file,
-        Err(notice) => return Ok(DocumentBody::Notice(notice)),
-    };
-    let mut bytes = Vec::with_capacity(PREVIEW_BYTES + 1);
-    file.take((PREVIEW_BYTES + 1) as u64)
-        .read_to_end(&mut bytes)?;
+fn preview_bytes(mut bytes: Vec<u8>, path: &Path, theme: &HighlightTheme) -> io::Result<DocumentBody> {
     let truncated = bytes.len() > PREVIEW_BYTES;
     bytes.truncate(PREVIEW_BYTES);
     match std::str::from_utf8(&bytes) {
@@ -167,43 +150,54 @@ fn read_document(root: &Path, path: &Path, theme: &HighlightTheme) -> io::Result
     })
 }
 
-/// How the file stored its text, so saving writes it back the same way.
-#[derive(Clone, Copy)]
-struct Format {
-    crlf: bool,
-    bom: bool,
-}
 
 enum Loaded {
     Edit(String, Format),
     Read(DocumentBody),
+    Recover(DocumentBody, Vec<Recovery>),
 }
 
 fn load(root: &Path, path: &Path, theme: &HighlightTheme) -> io::Result<Loaded> {
-    let mut file = match open_file(root, path)? {
-        Ok(file) => file,
-        Err(notice) => return Ok(Loaded::Read(DocumentBody::Notice(notice))),
-    };
-    if file.metadata()?.len() > EDIT_BYTES {
-        return read_document(root, path, theme).map(Loaded::Read);
+    if is_artifact(path) {
+        let choices = recoveries(root, path, false)?;
+        if !choices.is_empty() {
+            let body = if let Some(choice) = choices.iter().find(|choice| choice.source == path) {
+                preview_bytes(choice.preview(PREVIEW_BYTES + 1)?, &choice.target, theme)?
+            } else {
+                DocumentBody::Notice("Gravação interrompida. Confira uma versão antes de restaurar.")
+            };
+            return Ok(Loaded::Recover(body, choices));
+        }
     }
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes)?;
-    let Ok(mut text) = String::from_utf8(bytes) else {
+    let file = match open_file(root, path) {
+        Ok(Ok(file)) => file,
+        Ok(Err(notice)) => return Ok(Loaded::Read(DocumentBody::Notice(notice))),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {
+            let choices = recoveries(root, path, true)?;
+            if choices.is_empty() { return Err(e); }
+            return Ok(Loaded::Recover(DocumentBody::Notice("O arquivo está ausente. Uma gravação interrompida deixou versões recuperáveis."), choices));
+        }
+        Err(e) => return Err(e),
+    };
+    let size = file.metadata()?.len();
+    load_stream(file, size, path, theme)
+}
+
+fn load_stream(file: impl Read, size: u64, path: &Path, theme: &HighlightTheme) -> io::Result<Loaded> {
+    let limit = if size > EDIT_BYTES as u64 { PREVIEW_BYTES } else { EDIT_BYTES };
+    let mut bytes = Vec::with_capacity(size.min(limit as u64 + 1) as usize);
+    file.take(limit as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > limit {
+        return preview_bytes(bytes, path, theme).map(Loaded::Read);
+    }
+    let Ok(raw) = String::from_utf8(bytes) else {
         return Ok(Loaded::Read(DocumentBody::Notice(BINARY)));
     };
-    let bom = text.starts_with('\u{feff}');
-    if bom {
-        text.remove(0);
-    }
-    if is_binary(&text) {
+    if is_binary(&raw) {
         return Ok(Loaded::Read(DocumentBody::Notice(BINARY)));
     }
-    let crlf = text.contains("\r\n");
-    if crlf {
-        text = text.replace("\r\n", "\n");
-    }
-    Ok(Loaded::Edit(text, Format { crlf, bom }))
+    let format = Format(Arc::new(raw));
+    Ok(Loaded::Edit(format.editor_text(), format))
 }
 
 enum Body {
@@ -227,6 +221,10 @@ pub struct Document {
     revision: u64,
     saved_revision: u64,
     saving: bool,
+    disk_generation: u64,
+    conflict: Option<DiskConflict>,
+    recoveries: Vec<Recovery>,
+    previewed_recovery: Option<usize>,
     error: Option<SharedString>,
     scroll: ScrollHandle,
     /// Markdown shows formatted until the user switches to the editor.
@@ -237,45 +235,7 @@ impl EventEmitter<DocumentChanged> for Document {}
 
 impl Document {
     pub fn new(root: PathBuf, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
-        let theme = cx.theme().highlight_theme.clone();
-        let task = cx.background_spawn({
-            let (root, path) = (root.clone(), path.clone());
-            async move { load(&root, &path, &theme) }
-        });
-        cx.spawn_in(window, async move |this, cx| {
-            let loaded = task.await;
-            let _ = this.update_in(cx, |document, window, cx| {
-                document.body = match loaded {
-                    Ok(Loaded::Edit(text, format)) => {
-                        let language = language(&document.path).name().to_string();
-                        let state = cx.new(|cx| {
-                            EditorState::new(window, cx)
-                                .language(language)
-                                .default_value(text)
-                        });
-                        let _changes = cx.subscribe(&state, |document, _, event, cx| {
-                            if matches!(event, InputEvent::Change) {
-                                document.revision += 1;
-                                if document.revision == document.saved_revision + 1 {
-                                    cx.emit(DocumentChanged);
-                                }
-                                cx.notify();
-                            }
-                        });
-                        Body::Edit {
-                            state,
-                            format,
-                            _changes,
-                        }
-                    }
-                    Ok(Loaded::Read(body)) => Body::Read(body),
-                    Err(error) => Body::Read(DocumentBody::Notice(reason(error))),
-                };
-                cx.notify();
-            });
-        })
-        .detach();
-        Self {
+        let mut document = Self {
             display: Self::display(&root, &path),
             formatted: is_markdown(&path),
             root,
@@ -284,9 +244,81 @@ impl Document {
             revision: 0,
             saved_revision: 0,
             saving: false,
+            disk_generation: 0,
+            conflict: None,
+            recoveries: Vec::new(),
+            previewed_recovery: None,
             error: None,
             scroll: ScrollHandle::new(),
-        }
+        };
+        document.read_disk(false, window, cx);
+        document
+    }
+
+    fn read_disk(&mut self, discard: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving { return; }
+        let revision = self.revision;
+        let generation = self.disk_generation;
+        let path = self.path.clone();
+        let theme = cx.theme().highlight_theme.clone();
+        let task = cx.background_spawn({
+            let (root, path) = (self.root.clone(), path.clone());
+            async move { load(&root, &path, &theme) }
+        });
+        self.saving = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let loaded = task.await;
+            let _ = this.update_in(cx, |document, window, cx| {
+                document.saving = false;
+                if generation != document.disk_generation { cx.notify(); return; }
+                if discard && (document.revision != revision || document.path != path) {
+                    document.error = Some("O rascunho mudou; o recarregamento foi cancelado.".into());
+                    cx.notify();
+                    return;
+                }
+                document.recoveries.clear();
+                document.previewed_recovery = None;
+                document.body = match loaded {
+                    Ok(Loaded::Edit(text, format)) => {
+                        let language = language(&document.path).name().to_string();
+                        let state = cx.new(|cx| EditorState::new(window, cx).language(language).default_value(text));
+                        let _changes = cx.subscribe(&state, |document, _, event, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                let was_dirty = document.dirty();
+                                document.revision += 1;
+                                if !was_dirty { cx.emit(DocumentChanged); }
+                                cx.notify();
+                            }
+                        });
+                        Body::Edit { state, format, _changes }
+                    }
+                    Ok(Loaded::Recover(_, _)) if discard && document.dirty() => {
+                        document.error = Some("Arquivo ausente; o rascunho não foi descartado. Abra o registro de recuperação no Explorador.".into());
+                        cx.notify();
+                        return;
+                    }
+                    Ok(Loaded::Recover(body, choices)) => {
+                        document.previewed_recovery = choices.iter().position(|choice| choice.source == document.path);
+                        document.recoveries = choices;
+                        Body::Read(body)
+                    }
+                    Ok(Loaded::Read(body)) => Body::Read(body),
+                    Err(error) if discard => {
+                        document.error = Some(format!("Rascunho mantido: {}", reason(error)).into());
+                        cx.notify();
+                        return;
+                    }
+                    Err(error) => Body::Read(DocumentBody::Notice(reason(error))),
+                };
+                if discard { document.revision += 1; }
+                document.saved_revision = document.revision;
+                document.error = None;
+                document.conflict = None;
+                cx.emit(DocumentChanged);
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn display(root: &Path, path: &Path) -> SharedString {
@@ -301,43 +333,78 @@ impl Document {
         self.revision != self.saved_revision
     }
 
+    pub(crate) fn edit_revision(&self) -> u64 { self.revision }
+
+    pub(crate) fn disk_removed(&mut self, cx: &mut Context<Self>) {
+        self.revision += 1;
+        self.disk_generation += 1;
+        self.conflict = Some(DiskConflict::Missing);
+        self.error = Some("Arquivo removido. Copie o rascunho ou recrie o arquivo.".into());
+        cx.emit(DocumentChanged);
+        cx.notify();
+    }
+
     /// Follow a rename of the file or of a folder above it.
     pub fn moved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.display = Self::display(&self.root, &path);
         if !is_markdown(&path) {
             self.formatted = false;
         }
+        if self.saving && matches!(self.body, Body::Edit { .. }) {
+            self.disk_generation += 1;
+            self.error = Some("Arquivo movido. Confira o rascunho e tente novamente.".into());
+        }
         self.path = path;
         cx.notify();
     }
 
-    fn save(&mut self, cx: &mut Context<Self>) {
+    fn save(&mut self, resolve: bool, cx: &mut Context<Self>) {
         let Body::Edit { state, format, .. } = &self.body else {
             return;
         };
-        if self.saving || !self.dirty() {
+        if self.saving || !self.dirty() || resolve != self.conflict.is_some() {
             return;
         }
-        let mut text = state.read(cx).value().to_string();
-        if format.crlf {
-            text = text.replace('\n', "\r\n");
-        }
-        if format.bom {
-            text.insert(0, '\u{feff}');
-        }
+        if matches!(self.conflict, Some(DiskConflict::Unavailable)) { return; }
+        let conflict = self.conflict.clone();
+        let format = format.clone();
+        let edit = state.read(cx).value();
+        let generation = self.disk_generation;
         let revision = self.revision;
         let (root, path) = (self.root.clone(), self.path.clone());
-        let task = cx.background_spawn(async move { write_text(&root, &path, &text) });
+        let task = cx.background_spawn(async move {
+            let expected = match &conflict {
+                Some(DiskConflict::Changed(bytes)) => Some(bytes.as_ref()),
+                Some(DiskConflict::Missing) => None,
+                Some(DiskConflict::Unavailable) => unreachable!("not eligible for overwrite"),
+                None => Some(format.0.as_bytes()),
+            };
+            let text = format.encode(&edit);
+            (write_text(&root, &path, expected, &text), text)
+        });
         self.saving = true;
         cx.notify();
         cx.spawn(async move |this, cx| {
-            let result = task.await;
+            let (result, text) = task.await;
             let _ = this.update(cx, |document, cx| {
                 document.saving = false;
+                if generation != document.disk_generation { cx.notify(); return; }
                 match result {
-                    Ok(()) => {
+                    Ok(WriteOutcome::Saved(warning)) => {
+                        if let Body::Edit { format, .. } = &mut document.body {
+                            *format = Format(Arc::new(text));
+                        }
                         document.saved_revision = revision;
-                        document.error = None;
+                        document.conflict = None;
+                        document.error = warning.map(Into::into);
+                    }
+                    Ok(WriteOutcome::Conflict(conflict)) => {
+                        document.error = Some(match conflict {
+                            DiskConflict::Missing => "Arquivo removido. O rascunho foi mantido.",
+                            DiskConflict::Changed(_) => "O arquivo mudou no disco. O rascunho foi mantido.",
+                            DiskConflict::Unavailable => "O destino mudou e não pode ser sobrescrito.",
+                        }.into());
+                        document.conflict = Some(conflict);
                     }
                     Err(error) => {
                         document.error = Some(format!("Não foi possível salvar: {error}").into());
@@ -348,6 +415,54 @@ impl Document {
             });
         })
         .detach();
+    }
+
+    fn inspect_recovery(&mut self, index: usize, cx: &mut Context<Self>) {
+        if self.saving { return; }
+        let Some(choice) = self.recoveries.get(index).cloned() else { return; };
+        let theme = cx.theme().highlight_theme.clone();
+        let task = cx.background_spawn(async move {
+            preview_bytes(choice.preview(PREVIEW_BYTES + 1)?, &choice.target, &theme)
+        });
+        self.saving = true;
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            let preview = task.await;
+            let _ = this.update(cx, |document, cx| {
+                document.saving = false;
+                match preview {
+                    Ok(body) => {
+                        document.previewed_recovery = Some(index);
+                        document.body = Body::Read(body);
+                        document.error = None;
+                    }
+                    Err(e) => document.error = Some(format!("Não foi possível ler a versão: {e}").into()),
+                }
+                cx.notify();
+            });
+        }).detach();
+    }
+
+    fn restore_copy(&mut self, choice: Recovery, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving { return; }
+        let root = self.root.clone();
+        let task = cx.background_spawn(async move { (restore(&root, &choice), choice.target) });
+        self.saving = true;
+        cx.notify();
+        cx.spawn_in(window, async move |this, cx| {
+            let (result, target) = task.await;
+            let _ = this.update_in(cx, |document, window, cx| {
+                document.saving = false;
+                match result {
+                    Ok(()) if document.path == target => document.read_disk(false, window, cx),
+                    Ok(()) => document.error = Some(format!("Versão restaurada em {}. As cópias foram mantidas.", target.display()).into()),
+                    Err(e) if e.kind() == io::ErrorKind::AlreadyExists =>
+                        document.error = Some("O destino já existe. Nenhum arquivo foi substituído.".into()),
+                    Err(e) => document.error = Some(format!("Não foi possível restaurar: {e}").into()),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     fn preview(&self, body: &DocumentBody) -> AnyElement {
@@ -451,12 +566,29 @@ impl Render for Document {
                     .py(px(2.)),
                 )
             })
-            .when(editable && self.dirty() && !self.saving, |d| {
+            .when(editable && self.conflict.is_some() && !self.saving, |d| {
+                d.child(action("copy-draft", "Copiar rascunho", cx.listener(|document, _, _, cx| {
+                    if let Body::Edit { state, .. } = &document.body {
+                        let text = state.read(cx).value().to_string();
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
+                    }
+                })))
+                .when(!matches!(self.conflict, Some(DiskConflict::Missing)), |d| {
+                    d.child(action("reload-document", "Descartar e recarregar", cx.listener(|document, _, window, cx| {
+                        document.read_disk(true, window, cx);
+                    })))
+                })
+                .when(!matches!(self.conflict, Some(DiskConflict::Unavailable)), |d| {
+                    let label = if matches!(self.conflict, Some(DiskConflict::Missing)) { "Recriar arquivo" } else { "Sobrescrever" };
+                    d.child(action("overwrite-document", label, cx.listener(|document, _, _, cx| document.save(true, cx))))
+                })
+            })
+            .when(editable && self.dirty() && !self.saving && self.conflict.is_none(), |d| {
                 d.child(
                     primary_action(
                         "save-document",
                         "Salvar",
-                        cx.listener(|document, _, _, cx| document.save(cx)),
+                        cx.listener(|document, _, _, cx| document.save(false, cx)),
                     )
                     .aria_description("Atalho: Ctrl+S")
                     .py(px(2.)),
@@ -498,7 +630,7 @@ impl Render for Document {
                 "Visualizador de documento"
             })
             .key_context("PhoenixDocument")
-            .on_action(cx.listener(|document, _: &SaveDocument, _, cx| document.save(cx)))
+            .on_action(cx.listener(|document, _: &SaveDocument, _, cx| document.save(false, cx)))
             .size_full()
             .min_h_0()
             .min_w_0()
@@ -508,13 +640,28 @@ impl Render for Document {
             .bg(rgb(palette().panel))
             .text_color(rgb(palette().text))
             .child(header)
+            .children(self.recoveries.iter().enumerate().map(|(i, item)| {
+                let choice = item.clone();
+                div().flex().items_center().gap_2().px_3().py_1().text_size(px(12.))
+                    .child(format!("{}: {} → {}", item.label(), Self::display(&self.root, &item.source), Self::display(&self.root, &item.target)))
+                    .when(!self.saving, |row| {
+                        if self.previewed_recovery == Some(i) {
+                            row.child(action(format!("restore-{i}"), "Restaurar sem substituir",
+                                cx.listener(move |document, _, window, cx| document.restore_copy(choice.clone(), window, cx))))
+                        } else {
+                            row.child(action(format!("preview-{i}"), "Ver versão",
+                                cx.listener(move |document, _, _, cx| document.inspect_recovery(i, cx))))
+                        }
+                    })
+            }))
             .child(content)
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{DocumentBody, HighlightTheme, Loaded, PREVIEW_BYTES, fs, load, read_document};
+    use super::{DocumentBody, EDIT_BYTES, HighlightTheme, Loaded, PREVIEW_BYTES, fs, load, load_stream, preview_bytes, write_text, WriteOutcome};
+    use std::io::Seek;
 
     #[test]
     fn highlights_use_displayed_utf8_offsets_in_a_truncated_document() {
@@ -532,7 +679,7 @@ mod tests {
             highlights,
             truncated,
             ..
-        } = read_document(dir.path(), &path, &theme).unwrap()
+        } = preview_bytes(fs::read(&path).unwrap(), &path, &theme).unwrap()
         else {
             panic!("a truncated UTF-8 character must not hide the valid prefix");
         };
@@ -553,7 +700,7 @@ mod tests {
         fs::write(&path, "{\"count\": 42}").unwrap();
         let dark = HighlightTheme::default_dark();
         let light = HighlightTheme::default_light();
-        let mut preview = read_document(dir.path(), &path, &dark).unwrap();
+        let mut preview = preview_bytes(fs::read(&path).unwrap(), &path, &dark).unwrap();
         fs::remove_file(&path).unwrap();
         preview.recolor(&path, &light);
         let DocumentBody::Text { highlights, .. } = preview else { panic!("text preview") };
@@ -566,13 +713,31 @@ mod tests {
     fn editable_text_records_line_endings_and_bom_for_saving() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("index.php");
-        fs::write(&path, "\u{feff}<?php\r\necho 1;\r\n").unwrap();
+        fs::write(&path, "\u{feff}<?php\r\necho 1;\nend\r\nbye\r").unwrap();
         let Loaded::Edit(text, format) =
             load(dir.path(), &path, &HighlightTheme::default_dark()).unwrap()
         else {
             panic!("a small UTF-8 file must open for editing");
         };
-        assert_eq!(text, "<?php\necho 1;\n");
-        assert!(format.crlf && format.bom);
+        assert_eq!(text, "<?php\necho 1;\nend\nbye\n");
+        let edit = "<?php\necho 2;\nend\ninserted\nbye\n";
+        let encoded = format.encode(edit);
+        assert!(matches!(write_text(dir.path(), &path, Some(format.0.as_bytes()), &encoded).unwrap(), WriteOutcome::Saved(_)));
+        assert_eq!(fs::read_to_string(&path).unwrap(), "\u{feff}<?php\r\necho 2;\nend\r\ninserted\r\nbye\r");
+    }
+
+    #[test]
+    fn growing_file_is_previewed_from_the_bounded_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("growing.txt");
+        fs::write(&path, vec![b'x'; EDIT_BYTES]).unwrap();
+        let mut opened = fs::File::open(&path).unwrap();
+        let observed = opened.metadata().unwrap().len();
+        fs::OpenOptions::new().write(true).open(&path).unwrap().set_len(observed + 128).unwrap();
+        let Loaded::Read(DocumentBody::Text { text, truncated: true, .. }) =
+            load_stream(&mut opened, observed, &path, &HighlightTheme::default_dark()).unwrap()
+        else { panic!("the growing file must not become editable"); };
+        assert_eq!(text.len(), PREVIEW_BYTES);
+        assert_eq!(opened.stream_position().unwrap(), EDIT_BYTES as u64 + 1);
     }
 }

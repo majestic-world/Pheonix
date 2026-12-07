@@ -7,8 +7,10 @@ use gpui_kit::component::{
 };
 use rfd::AsyncFileDialog;
 use serde::{Deserialize, Serialize};
+#[cfg(windows)]
+use std::os::windows::fs::OpenOptionsExt;
 use std::{
-    collections::{BTreeSet, HashMap},
+    collections::{BTreeSet, HashMap, HashSet},
     env, fs,
     io::ErrorKind,
     path::{Path, PathBuf},
@@ -118,6 +120,24 @@ impl Preferences {
                 .join("projects.json"),
         )
     }
+    /// Keep the handle alive until the application exits. The lock file is stable across
+    /// replacements of projects.json; Windows also refuses to unlink a held lock file.
+    pub fn lock_profile() -> Result<fs::File> {
+        Self::lock_profile_at(&Self::path()?.with_extension("lock"))
+    }
+
+    fn lock_profile_at(path: &Path) -> Result<fs::File> {
+        fs::create_dir_all(path.parent().context("Perfil sem diretório")?)?;
+        let mut options = fs::OpenOptions::new();
+        options.create(true).truncate(false).read(true).write(true);
+        #[cfg(windows)]
+        options.share_mode(0);
+        let file = options.open(path)?;
+        #[cfg(not(windows))]
+        file.try_lock()?;
+        Ok(file)
+    }
+
     pub fn load() -> Result<Self> {
         match fs::read(Self::path()?) {
             Ok(b) => Ok(serde_json::from_slice(&b)?),
@@ -424,24 +444,50 @@ fn dot_field() -> impl IntoElement {
     .inset_0()
 }
 
+/// A registered folder is always an exact navigation target. Git may also report its
+/// containing checkout and other worktrees, which are separate tab contexts.
+fn project_places<'a>(
+    root: &'a Path,
+    trees: Option<&'a [crate::worktrees::Tree]>,
+) -> impl Iterator<Item = (&'a Path, Option<&'a crate::worktrees::Tree>)> {
+    let trees = trees.unwrap_or_default();
+    (!trees.iter().any(|t| t.path == root)).then_some((root, None)).into_iter()
+        .chain(trees.iter().map(|t| (t.path.as_path(), Some(t))))
+}
+
+fn exclusive_contexts(
+    root: &Path,
+    projects: &[PathBuf],
+    listings: &HashMap<PathBuf, Result<Vec<crate::worktrees::Tree>, String>>,
+) -> HashSet<PathBuf> {
+    let places = |folder: &Path| listings.get(folder).and_then(|r| r.as_deref().ok());
+    let mut owned: HashSet<_> = project_places(root, places(root)).map(|(p, _)| p.to_owned()).collect();
+    for other in projects.iter().filter(|folder| *folder != root) {
+        for (shared, _) in project_places(other, places(other)) {
+            owned.remove(shared);
+        }
+        // With a pending listing even an explicitly registered root could turn out to
+        // be another project's linked checkout. Unlisting is safe; closing tabs isn't.
+        if !listings.contains_key(other) {
+            return HashSet::new();
+        }
+    }
+    owned
+}
+
 impl Phoenix {
     /// Take a project and its worktrees off the rail; nothing on disk changes.
     /// Running sessions and unsaved files in its folders are confirmed first.
     fn remove_project(&mut self, root: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
-        let mut folders = vec![root.clone()];
-        if let Some(Ok(trees)) = self.project_trees.get(&root) {
-            folders.extend(trees.iter().map(|t| t.path.clone()));
-        }
-        let inside = |path: &Path| folders.iter().any(|f| path.starts_with(f));
+        let folders = exclusive_contexts(&root, &self.prefs.folders, &self.project_trees);
         let mut losses: Vec<String> = self
-            .live_sessions(cx)
-            .filter(|(dir, ..)| inside(dir))
-            .map(|(dir, _, name, _)| format!("{name} · {}", dir.display()))
+            .sessions_to_stop(cx, |dir| folders.contains(dir))
+            .map(|(dir, name)| format!("{name} · {}", dir.display()))
             .collect();
         losses.extend(
-            self.unsaved_documents(cx)
-                .into_iter()
-                .filter(|p| inside(p))
+            self.tab_groups()
+                .filter(|(dir, _)| folders.contains(*dir))
+                .flat_map(|(_, tabs)| tabs.iter().filter_map(|t| t.unsaved_path(cx)))
                 .map(|p| format!("{} (não salvo)", p.display())),
         );
         if losses.is_empty() {
@@ -461,8 +507,9 @@ impl Phoenix {
         );
     }
 
-    fn forget_project(&mut self, root: &Path, folders: &[PathBuf], w: &mut Window, cx: &mut Context<Self>) {
-        let inside = |path: &Path| folders.iter().any(|f| path.starts_with(f));
+    fn forget_project(&mut self, root: &Path, folders: &HashSet<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
+        let still_owned = exclusive_contexts(root, &self.prefs.folders, &self.project_trees);
+        let inside = |dir: &Path| folders.contains(dir) && still_owned.contains(dir);
         self.prefs.folders.retain(|f| f != root);
         self.project_trees.remove(root);
         self.collapsed_projects.remove(root);
@@ -492,6 +539,7 @@ impl Phoenix {
     }
     pub fn choose(&mut self, folder: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         if folder != self.directory {
+            crate::modal::cancel(w, cx);
             let previous = std::mem::replace(&mut self.directory, folder);
             if !self.tabs.is_empty() {
                 self.parked.insert(
@@ -507,13 +555,13 @@ impl Phoenix {
             self.active = restored.active;
             self.prefs.current = Some(self.directory.clone());
         }
-        self.persist();
         self.activate_tab(self.active, w, cx);
+        self.persist();
     }
     pub fn may_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let active: Vec<_> = self
-            .live_sessions(cx)
-            .map(|(dir, _, name, _)| format!("{name} · {}", dir.display()))
+            .sessions_to_stop(cx, |_| true)
+            .map(|(dir, name)| format!("{name} · {}", dir.display()))
             .collect();
         let unsaved = self.unsaved_documents(cx);
         if active.is_empty() && unsaved.is_empty() {
@@ -666,13 +714,9 @@ impl Phoenix {
         let trees = self.project_trees.get(root).and_then(|t| t.as_ref().ok());
         // The project holds the open folder, and how many sessions run in its folders.
         let (mut active, mut live) = (false, 0);
-        let mut visit = |path: &Path| {
+        for (path, _) in project_places(root, trees.map(Vec::as_slice)) {
             active |= path == self.directory;
             live += running.get(path).copied().unwrap_or(0);
-        };
-        match trees {
-            Some(trees) => trees.iter().for_each(|t| visit(&t.path)),
-            None => visit(root),
         }
         let id = format!("project-{i}");
         let toggle = root.to_path_buf();
@@ -795,35 +839,24 @@ impl Phoenix {
         }
         // The guide line sits under the monogram's center: 8px padding + half of 22px.
         let mut rows = div().flex().flex_col().ml(px(18.5));
-        let Some(trees) = trees else {
-            let row = self.place_row(
-                format!("tree-{i}-0"),
-                root,
-                name,
-                None,
-                Place::Root,
-                running,
-                cx,
-            );
-            return group.child(rows.child(guided(row, root == self.directory)));
-        };
-        for (j, tree) in trees.iter().enumerate() {
-            let (title, place) = if tree.primary {
-                (name.clone(), Place::Primary)
-            } else {
-                (folder_name(&tree.path), Place::Linked)
+        for (j, (path, tree)) in project_places(root, trees.map(Vec::as_slice)).enumerate() {
+            let place = match tree {
+                None => Place::Root,
+                Some(t) if t.primary => Place::Primary,
+                Some(_) => Place::Linked,
             };
+            let title = folder_name(path);
             let id = format!("tree-{i}-{j}");
             let mut row = self.place_row(
                 id.clone(),
-                &tree.path,
+                path,
                 title.clone(),
-                Some(tree.branch.clone().unwrap_or_else(|| "HEAD destacado".into())),
+                tree.map(|t| t.branch.clone().unwrap_or_else(|| "HEAD destacado".into())),
                 place,
                 running,
                 cx,
             );
-            if !tree.primary && !tree.locked {
+            if let Some(tree) = tree.filter(|t| !t.primary && !t.locked) {
                 let (root, tree) = (root.to_path_buf(), tree.clone());
                 row = row.child(
                     small_button(
@@ -840,7 +873,7 @@ impl Phoenix {
                     })),
                 );
             }
-            rows = rows.child(guided(row, tree.path == self.directory));
+            rows = rows.child(guided(row, path == self.directory));
         }
         group.child(rows)
     }
@@ -993,8 +1026,39 @@ impl Phoenix {
 
 #[cfg(test)]
 mod tests {
-    use super::Preferences;
+    use super::{Preferences, exclusive_contexts, project_places};
+    use crate::worktrees::Tree;
+    use std::collections::{HashMap, HashSet};
     use std::path::{Path, PathBuf};
+
+    #[test]
+    fn profile_excludes_stale_writers_but_not_other_profiles() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("primary/projects.lock");
+        let first = Preferences::lock_profile_at(&path).unwrap();
+        assert!(Preferences::lock_profile_at(&path).is_err());
+        let _other = Preferences::lock_profile_at(&dir.path().join("other/projects.lock")).unwrap();
+        drop(first);
+        let _reopened = Preferences::lock_profile_at(&path).unwrap();
+    }
+
+    #[test]
+    fn registering_a_subfolder_keeps_its_own_row_and_shared_checkouts() {
+        let repo = Path::new("repo");
+        let a = repo.join("a");
+        let b = repo.join("b");
+        let child = a.join("child");
+        let trees = vec![Tree {
+            path: repo.into(), branch: Some("main".into()), primary: true, locked: false,
+        }];
+        let rows: Vec<_> = project_places(&a, Some(&trees)).map(|(p, _)| p).collect();
+        assert_eq!(rows, [a.as_path(), repo]);
+        let folders = vec![a.clone(), child.clone(), b.clone()];
+        let listings = HashMap::from([
+            (a.clone(), Ok(trees.clone())), (child, Ok(trees.clone())), (b, Ok(trees)),
+        ]);
+        assert_eq!(exclusive_contexts(&a, &folders, &listings), HashSet::from([a.clone()]));
+    }
 
     #[test]
     fn appearance_survives_restarting_and_old_profiles_keep_the_original_defaults() {

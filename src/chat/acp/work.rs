@@ -43,16 +43,36 @@ struct OmpRow {
 
 enum Call {
     OmpTodo,
-    OmpTask { background: bool, turn: u64 },
+    OmpTask { background: bool, turn: u64, slots: HashMap<u64, Slot> },
     OmpWait,
     OmpProc,
     OpenCodeTodo,
     OpenCodeTask { agent: Option<String>, detail: Option<String> },
 }
 
+enum Slot { Requested, Resolved }
+
+// A terminal spawning call tells us about unallocated slots, not confirmed children.
+fn close_requested(turn: u64, call: &str, slots: &mut HashMap<u64, Slot>, state: WorkState, io: &mut Wire) {
+    for (index, slot) in slots {
+        if matches!(slot, Slot::Requested) {
+            *slot = Slot::Resolved;
+            io.emit(Event::Worker(WorkerUpdate {
+                id: format!("omp:{turn}:{call}:{index}"), name: None, detail: None, state,
+            }));
+        }
+    }
+}
+
 impl Tracker {
-    pub(super) fn end_turn(&mut self) {
-        self.calls.retain(|_, c| matches!(c, Call::OmpTask { background: true, .. }));
+    pub(super) fn end_turn(&mut self, unresolved: WorkState, io: &mut Wire) {
+        self.calls.retain(|id, call| {
+            if let Call::OmpTask { background, turn, slots } = call {
+                if *background { return true; }
+                close_requested(*turn, id, slots, unresolved, io);
+            }
+            false
+        });
         self.omp_mirror = None;
     }
 
@@ -65,19 +85,12 @@ impl Tracker {
 
     pub(super) fn tool(&mut self, agent: Agent, turn: u64, id: &str, frame: &Value, io: &mut Wire) {
         let input = &frame["rawInput"];
-        if let Some(name) = text(frame, "name") {
+        if let Some(name) = text(frame, "name")
+            && (frame["sessionUpdate"] == "tool_call" || !self.calls.contains_key(id))
+        {
             let call = match (agent, name) {
                 (Agent::Omp, "todo") => Call::OmpTodo,
-                (Agent::Omp, "task") => {
-                    if let Some(rows) = input["tasks"].as_array() {
-                        for (index, row) in rows.iter().enumerate() {
-                            requested(turn, id, index, row, io);
-                        }
-                    } else {
-                        requested(turn, id, 0, input, io);
-                    }
-                    Call::OmpTask { background: false, turn }
-                }
+                (Agent::Omp, "task") => Call::OmpTask { background: false, turn, slots: HashMap::new() },
                 (Agent::Omp, "wait") => Call::OmpWait,
                 (Agent::Omp, "read" | "write") if text(input, "path").is_some_and(|p| p.starts_with("proc://")) => Call::OmpProc,
                 (Agent::OpenCode, "todowrite") => Call::OpenCodeTodo,
@@ -112,7 +125,14 @@ impl Tracker {
                 self.omp_mirror = (frame["status"] == "completed" && output["isError"] != true).then_some(mirror);
                 io.emit(Event::Plan(rich));
             }
-            Some(Call::OmpTask { background, turn }) => {
+            Some(Call::OmpTask { background, turn, slots }) => {
+                if let Some(tasks) = input["tasks"].as_array() {
+                    for (index, task) in tasks.iter().enumerate() {
+                        requested(*turn, id, index as u64, task, slots, io);
+                    }
+                } else {
+                    requested(*turn, id, 0, input, slots, io);
+                }
                 if let Some(s) = text(&details["async"], "state") {
                     *background = matches!(s, "running" | "pending" | "queued");
                 }
@@ -121,11 +141,21 @@ impl Tracker {
                 for (field, result) in [("progress", false), ("results", true)] {
                     for row in details[field].as_array().into_iter().flatten() {
                         let Some(real_id) = text(row, "id") else { continue };
-                        let slot = row["index"].as_u64().map(|index| format!("omp:{turn}:{id}:{index}"));
+                        let slot = row["index"].as_u64().map(|index| {
+                            slots.insert(index, Slot::Resolved);
+                            format!("omp:{turn}:{id}:{index}")
+                        });
                         let status = if result { Some(result_state(row)) } else { text(row, "status").map(|s| state(Some(s))) };
                         let detail = text(row, "currentToolIntent").or_else(|| text(row, "stage"))
                             .or_else(|| text(row, "description")).or_else(|| text(row, "task"));
                         publish_omp(&mut self.omp_slots, real_id, slot, status, detail, io);
+                    }
+                }
+                if !*background {
+                    if frame["status"] == "failed" || output["isError"] == true {
+                        close_requested(*turn, id, slots, WorkState::Failed, io);
+                    } else if frame["status"] == "cancelled" {
+                        close_requested(*turn, id, slots, WorkState::Cancelled, io);
                     }
                 }
             }
@@ -215,9 +245,11 @@ fn job_snapshot(slots: &mut HashMap<String, OmpRow>, details: &Value, io: &mut W
     }
 }
 
-fn requested(turn: u64, call: &str, index: usize, row: &Value, io: &mut Wire) {
+fn requested(turn: u64, call: &str, index: u64, row: &Value, slots: &mut HashMap<u64, Slot>, io: &mut Wire) {
     let task = text(row, "task").or_else(|| row["steps"].as_array()?.first()?.as_str());
     let Some(task) = task else { return };
+    if slots.contains_key(&index) { return; }
+    slots.insert(index, Slot::Requested);
     io.emit(Event::Worker(WorkerUpdate {
         id: format!("omp:{turn}:{call}:{index}"),
         name: text(row, "name").or_else(|| text(row, "agent")).map(str::to_owned),

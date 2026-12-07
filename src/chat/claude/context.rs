@@ -68,7 +68,7 @@ impl Context {
             }
             _ => return,
         }
-        if before != (self.used, self.total) && (self.used.is_some() || self.total.is_some()) {
+        if before != (self.used, self.total) {
             io.emit(Event::ContextUsage {
                 used: self.used,
                 total: self.total,

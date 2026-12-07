@@ -106,11 +106,38 @@ function chatHover(win, find, get, marker, pid) {
     }
     await clipboardFixture(['-Expected64',Buffer.from(text).toString('base64'),'-Marker',marker,'-SourcePid',String(pid)],clickCopy);
   };
-  return {hidden,copy};
+  const settledPatch = async (title, footerTitle, comparison) => {
+    const shot = await capture();
+    const chat = await box(await get('Conversa com o agente'),shot);
+    const footer = await box(await get(footerTitle),shot);
+    // The plan is above the composer. A virtual header can exist in UIA while
+    // its code lines are clipped by the transcript's bottom edge.
+    const viewport = {...chat,height:footer.y-chat.y};
+    const [x,y] = center(viewport);
+    const scrollToTail = () => win.scroll(x,y,{dy:Math.max(1,Math.round(2*viewport.height))});
+    await get(title); // The fixture now holds this final patch at the tail.
+    await scrollToTail();
+    let bounds;
+    try {
+      await until(async () => {
+        const header = await find(title);
+        bounds = header && await box(header,shot);
+        if (!bounds || !bounds.height || bounds.y < chat.y || bounds.y+3*bounds.height > footer.y) {
+          await scrollToTail();
+          return false;
+        }
+        return win.expect(comparison,{threshold:0.9});
+      },`visible settled patch: ${title}`);
+    } catch (error) {
+      error.message += `\nHeader ${JSON.stringify(bounds)}, viewport ${JSON.stringify(viewport)}, screenshot ${(await capture()).path}`;
+      throw error;
+    }
+  };
+  return {hidden,copy,settledPatch};
 }
 
 // Replay a real ACP handshake offline, including a burst, a declined permission and cancellation.
-export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false, burstCancel=false, tracker=false}={}) {
+export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false, burstCancel=false, tracker=false, codexRecovery=false}={}) {
   const root = await mkdtemp(join(tmpdir(), 'Phoenix chat '));
   const profile = join(root, 'profile'), project = join(root, 'workspace');
   const settings = join(profile, 'Phoenix IDE', 'projects.json');
@@ -123,8 +150,9 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     await mkdir(join(project,'docs'));
     await writeFile(join(project,'docs','guia rápido.md'),'');
   }
-  await writeFile(shim, `@echo off\r\nnode.exe "${resolve('tests/fixtures/chat-acp.mjs')}" %*\r\n`);
-  await writeFile(settings, JSON.stringify({folders:[project],current:project,agent_chat:tracker,programs:[null,process.env.ComSpec,null,shim]}));
+  const fixture = codexRecovery ? 'tests/fixtures/chat-codex.mjs' : 'tests/fixtures/chat-acp.mjs';
+  await writeFile(shim, `@echo off\r\nnode.exe "${resolve(fixture)}" %*\r\n`);
+  await writeFile(settings, JSON.stringify({folders:[project],current:project,agent_chat:tracker || codexRecovery,programs:[null,codexRecovery ? shim : process.env.ComSpec,null,shim]}));
   const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer,PHOENIX_CHAT_BURST:burstCancel?'1':'0'},stdio:'ignore'});
   const exited = new Promise(resolve => app.once('exit',resolve));
   let win;
@@ -140,7 +168,41 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     };
     const get = title => until(()=>find(title),title);
     const click = async title => (await get(title)).click();
-    const frames = async () => (await readFile(trace,'utf8').catch(()=>'' )).split('\n').filter(Boolean).map(l=>JSON.parse(l));
+    const frames = async () => (await readFile(trace,'utf8').catch(()=>'' )).split('\n').slice(0,-1).map(l=>JSON.parse(l));
+    if (codexRecovery) {
+      const starts = async () => (await frames()).filter(f=>f.method==='turn/start');
+      await click('Abrir Codex'); await get('Modelo: Visão local');
+      await click('Mensagem ao agente'); await win.type('Revisar imagem ');
+      await pasteFixture(win,'amber',()=>get('Remover imagem #1'));
+      await click('Enviar');
+      await get('Cancelar envio');
+      assert.equal(await find('Sua mensagem'),undefined);
+      await until(async()=>(await starts()).length===1,'first turn requested');
+      await writeFile(`${trace}.reject-turn`,'');
+      await until(async()=>(await get('Enviar')).enabled,'Codex unlocked the rejected draft');
+      assert.equal(await find('Sua mensagem'),undefined);
+      await get('Remover imagem #1');
+      await click('Enviar'); await get('Cancelar envio');
+      const attempts = await until(async()=>{const rows=await starts(); return rows.length===2 && rows;},'second turn requested');
+      const input = attempts[0].params.input;
+      assert.deepEqual(input.map(p=>p.type),['text','image']);
+      assert.equal(input[0].text,'Revisar imagem ');
+      assert.equal(Buffer.from(input[1].url.split(',')[1],'base64').readUInt32BE(16),96);
+      assert.deepEqual(attempts[1].params.input,input,'retry must preserve original bytes and interleaved text');
+      await win.press('ctrl+t'); await get('Sessão 2: PowerShell');
+      const terminalMarker = async name => {
+        await win.type(`[IO.File]::WriteAllText('${name}.txt','terminal')`); await win.press('enter');
+        await until(async()=>(await readFile(join(project,`${name}.txt`),'utf8').catch(()=>''))==='terminal',`terminal kept focus: ${name}`);
+      };
+      await terminalMarker('before');
+      await writeFile(`${trace}.accept-turn`,'');
+      // Closure is ordered after SendAccepted and completion in the chat's event queue.
+      await until(()=>win.expect('The inactive Codex chat tab shows its encerrada badge while the PowerShell terminal is still visible.'),'background acceptance processed');
+      await terminalMarker('after');
+      await click('Chat 1: Codex'); await get('Sua mensagem'); await get('Resposta final');
+      assert.equal(await find('Remover imagem #1'),undefined);
+      return {draftAndImageRecovered:true,backgroundAcceptanceKeptFocus:true};
+    }
     if (tracker) {
       await click('Abrir Oh My Pi');
       await get('Modelo local: Venice · DeepSeek');
@@ -270,6 +332,7 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     await hover.hidden('Mensagem do agente');
     await writeFile(`${trace}.partial`, '');
     await get('Negar uma vez: Recusar teste');
+    assert.ok(await win.expect('In the permission card before answering, the operation heading is readable through its last word DESTINO.json, not cut off with an ellipsis.'));
     await click('Expandir Ferramenta'); await get('Recolher Ferramenta');
     await click('Expandir Raciocínio'); await get('Recolher Raciocínio');
     assert.ok(!(await frames()).some(f => f.id==='approval' && f.result),'permission must wait for user');
@@ -310,8 +373,8 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     await get('Recolher alteração: catalog.js');
     assert.ok(await win.expect('The open catalog.js code change shows the literal proposed line “const next = 2;”, before the tool result.'));
     await writeFile(`${trace}.edit-input`,'');
-    await get(`Expandir alteração: ${join(project,'catalog.js')}`);
-    assert.ok(await win.expect('The collapsed catalog.js diff visibly compares the removed “const prior = 1;” with the added “const next = 2;”.'));
+    await hover.settledPatch(`Expandir alteração: ${join(project,'catalog.js')}`, 'Tarefas: 0/1',
+      'Both rows under the collapsed catalog.js header are visible together: the minus row contains “2|const prior = 1;” and the plus row contains “2|const next = 2;”. The 2| in each row is the provider’s source-line number.');
     await writeFile(`${trace}.edit-result`,'');
     await click('Interromper');
     await until(async () => (await frames()).some(f => f.method==='session/cancel'),'cancel reached provider');
@@ -326,6 +389,15 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
       await field.click(); await win.press('end');
       await pasteFixture(win,'blue',()=>get('Remover imagem #3'));
       if (inspect) await inspect(win,'images');
+      await writeFile(`${trace}.hold-model`,'');
+      await click(selectedModel); await win.type('Atlas'); await win.press('enter');
+      await until(async()=>(await frames()).some(f=>f.method==='session/set_config_option' && f.params.value==='atlas'),'pending Atlas selection');
+      await click('Enviar'); await get('Cancelar envio');
+      assert.equal((await frames()).filter(f=>f.method==='session/prompt').length,2,'no prompt before model confirmation');
+      await writeFile(`${trace}.reject-model`,'');
+      await until(async()=>(await get('Enviar')).enabled,'effective ACP model changed back without losing draft');
+      await get(selectedModel); await get('Remover imagem #1'); await get('Remover imagem #3');
+      assert.equal((await frames()).filter(f=>f.method==='session/prompt').length,2,'overridden model must reject this attempt');
       await click('Enviar');
       const sent = await until(async ()=>(await frames()).filter(f=>f.method==='session/prompt')[2], 'image prompt');
       const parts = sent.params.prompt.filter(p=>p.type!=='text'||p.text.trim());

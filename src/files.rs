@@ -2,6 +2,18 @@
 //! the project root, and the folders on the way are pinned while the operation runs, so a
 //! junction swapped in mid-operation cannot redirect it outside the project.
 #[cfg(windows)]
+mod relative;
+#[cfg(windows)]
+mod staging;
+#[cfg(windows)]
+mod recycle_bin;
+mod recovery;
+pub(crate) use recovery::{Recovery, is_artifact, recoveries, restore};
+mod save;
+pub(crate) use save::{DiskConflict, EDIT_BYTES, WriteOutcome, write_text};
+#[cfg(windows)]
+use std::collections::HashSet;
+#[cfg(windows)]
 use std::os::windows::{
     ffi::OsStrExt,
     fs::{MetadataExt, OpenOptionsExt},
@@ -9,18 +21,15 @@ use std::os::windows::{
 #[cfg(windows)]
 use windows::{
     Win32::UI::{
-        Shell::{
-            FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT,
-            ILCreateFromPathW, ILFree, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW, SHFILEOPSTRUCTW,
-            SHFileOperationW, SHOpenFolderAndSelectItems, ShellExecuteExW,
-        },
+        Shell::{ILCreateFromPathW, ILFree, SEE_MASK_CLASSNAME, SEE_MASK_FLAG_NO_UI, SHELLEXECUTEINFOW,
+            SHOpenFolderAndSelectItems, ShellExecuteExW},
         WindowsAndMessaging::{ASFW_ANY, AllowSetForegroundWindow, SW_SHOWNORMAL},
     },
     core::{PCWSTR, w},
 };
 use std::{
     fs::{self, Metadata, OpenOptions},
-    io::{self, Write},
+    io,
     path::{Component, Path, PathBuf},
 };
 
@@ -55,15 +64,14 @@ pub fn guard_folders(root: &Path, path: &Path) -> io::Result<Vec<fs::File>> {
     let relative = path
         .strip_prefix(root)
         .map_err(|_| io::ErrorKind::InvalidInput)?;
-    let mut folder = root.to_owned();
-    let mut guards = Vec::new();
-    let mut guard = |path: &Path| -> io::Result<()> {
+    let mut guards: Vec<fs::File> = Vec::new();
+    let guard = |path: &Path, parent: Option<&fs::File>| -> io::Result<fs::File> {
         #[cfg(windows)]
-        let handle = OpenOptions::new()
-            .read(true)
-            .share_mode(1) // FILE_SHARE_READ; no writes or renames during traversal
-            .custom_flags(0x0220_0000) // BACKUP_SEMANTICS | OPEN_REPARSE_POINT
-            .open(path)?;
+        let handle = match parent {
+            Some(parent) => relative::open(parent, relative::basename(path)?, relative::Mode::Directory)?,
+            None => OpenOptions::new().read(true).share_mode(3)
+                .custom_flags(0x0220_0000).open(path)?,
+        };
         #[cfg(not(windows))]
         let handle = {
             if kind(&fs::symlink_metadata(path)?) != Kind::Folder {
@@ -74,18 +82,35 @@ pub fn guard_folders(root: &Path, path: &Path) -> io::Result<Vec<fs::File>> {
         if kind(&handle.metadata()?) != Kind::Folder {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        guards.push(handle);
-        Ok(())
+        Ok(handle)
     };
-    guard(&folder)?;
+    guards.push(guard(root, None)?);
+    #[cfg(not(windows))]
+    let mut folder = root.to_owned();
     for component in relative.components() {
         let Component::Normal(name) = component else {
             return Err(io::ErrorKind::InvalidInput.into());
         };
-        folder.push(name);
-        guard(&folder)?;
+        #[cfg(not(windows))]
+        let child = { folder.push(name); folder.as_path() };
+        #[cfg(windows)]
+        let child = Path::new(name);
+        let handle = guard(child, guards.last())?;
+        guards.push(handle);
     }
     Ok(guards)
+}
+
+pub(crate) fn open_document(root: &Path, path: &Path) -> io::Result<fs::File> {
+    let guards = pinned_parent(root, path)?;
+    #[cfg(windows)]
+    return relative::open(guards.last().expect("pinned root"), relative::basename(path)?, relative::Mode::Read);
+    #[cfg(not(windows))]
+    {
+        let _ = guards;
+        if kind(&fs::symlink_metadata(path)?) == Kind::Link { return Err(io::ErrorKind::InvalidInput.into()); }
+        fs::File::open(path)
+    }
 }
 
 pub fn reason(error: io::Error) -> &'static str {
@@ -101,9 +126,10 @@ pub fn reason(error: io::Error) -> &'static str {
 
 /// Why `name` cannot name a file or folder on Windows, if it cannot.
 pub fn invalid_name(name: &str) -> Option<&'static str> {
-    const RESERVED: [&str; 22] = [
+    const RESERVED: &[&str] = &[
         "CON", "PRN", "AUX", "NUL", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7",
         "COM8", "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+        "CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹", "LPT²", "LPT³",
     ];
     let stem = name.split('.').next().unwrap_or_default().trim_end();
     if name.trim().is_empty() {
@@ -119,49 +145,59 @@ pub fn invalid_name(name: &str) -> Option<&'static str> {
     }
 }
 
-/// Pin the folders above `folder` so it cannot be swapped for a link, while leaving
-/// `folder` itself writable: a pinned folder refuses new, renamed and deleted entries.
-fn pin_folder(root: &Path, folder: &Path) -> io::Result<Vec<fs::File>> {
-    let guards = match folder.parent() {
-        Some(parent) if folder != root => guard_folders(root, parent)?,
-        _ if folder == root => Vec::new(),
-        _ => return Err(io::ErrorKind::InvalidInput.into()),
-    };
-    if kind(&fs::symlink_metadata(folder)?) != Kind::Folder {
-        return Err(io::ErrorKind::NotADirectory.into());
+fn check_name(name: &str) -> io::Result<()> {
+    match invalid_name(name) {
+        Some(message) => Err(io::Error::new(io::ErrorKind::InvalidInput, message)),
+        None => Ok(()),
     }
-    Ok(guards)
 }
 
-/// The folder holding `path`, pinned as in [`pin_folder`].
 fn pinned_parent(root: &Path, path: &Path) -> io::Result<Vec<fs::File>> {
-    pin_folder(root, path.parent().ok_or(io::ErrorKind::InvalidInput)?)
+    if path.file_name().is_none() {
+        return Err(io::ErrorKind::InvalidInput.into());
+    }
+    guard_folders(root, path.parent().ok_or(io::ErrorKind::InvalidInput)?)
 }
 
 pub fn create_file(root: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
-    let _guards = pin_folder(root, folder)?;
+    check_name(name)?;
+    let _guards = guard_folders(root, folder)?;
     let path = folder.join(name);
+    #[cfg(windows)]
+    relative::open(_guards.last().expect("pinned root"), name.as_ref(), relative::Mode::Create)?;
+    #[cfg(not(windows))]
     OpenOptions::new().write(true).create_new(true).open(&path)?;
     Ok(path)
 }
 
 pub fn create_folder(root: &Path, folder: &Path, name: &str) -> io::Result<PathBuf> {
-    let _guards = pin_folder(root, folder)?;
+    check_name(name)?;
+    let _guards = guard_folders(root, folder)?;
     let path = folder.join(name);
+    #[cfg(windows)]
+    relative::open(_guards.last().expect("pinned root"), name.as_ref(), relative::Mode::NewDirectory)?;
+    #[cfg(not(windows))]
     fs::create_dir(&path)?;
     Ok(path)
 }
 
 pub fn rename(root: &Path, from: &Path, name: &str) -> io::Result<PathBuf> {
+    check_name(name)?;
     let _guards = pinned_parent(root, from)?;
     let to = from.with_file_name(name);
-    // A case-only rename targets the same entry; anything else must not overwrite.
-    let same = to.to_string_lossy().eq_ignore_ascii_case(&from.to_string_lossy());
-    if !same && fs::symlink_metadata(&to).is_ok() {
-        return Err(io::ErrorKind::AlreadyExists.into());
+    #[cfg(windows)]
+    {
+        staging::protect_rules(from)?;
+        let parent = _guards.last().expect("pinned root");
+        let source = relative::open(parent, relative::basename(from)?, relative::Mode::Rename)?;
+        relative::rename(&source, parent, name.as_ref())?;
+        Ok(to)
     }
-    fs::rename(from, &to)?;
-    Ok(to)
+    #[cfg(not(windows))]
+    {
+        let _ = to;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 /// Move `path` to the Recycle Bin, so a deletion can be undone from Windows.
@@ -173,34 +209,24 @@ pub fn recycle(root: &Path, path: &Path) -> io::Result<()> {
 /// Move `paths` to the Recycle Bin, a few hundred per shell operation.
 #[cfg(windows)]
 pub fn recycle_all(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
-    for batch in paths.chunks(256) {
-        let _guards = batch
-            .iter()
-            .map(|path| pinned_parent(root, path))
-            .collect::<io::Result<Vec<_>>>()?;
-        // SHFileOperation takes NUL-separated paths, the list ending in two NULs.
-        let from: Vec<u16> = batch
-            .iter()
-            .flat_map(|path| path.as_os_str().encode_wide().chain([0]))
-            .chain([0])
-            .collect();
-        let mut operation = SHFILEOPSTRUCTW {
-            wFunc: FO_DELETE,
-            pFrom: PCWSTR(from.as_ptr()),
-            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_NOERRORUI | FOF_SILENT).0 as u16,
-            ..Default::default()
-        };
-        let code = unsafe { SHFileOperationW(&mut operation) };
-        if code != 0 {
-            return Err(io::Error::other(format!(
-                "A Lixeira recusou a exclusão (código {code})."
-            )));
+    recycle_bin::in_apartment(|| {
+        for batch in paths.chunks(256) {
+            let selected: HashSet<&Path> = batch.iter().map(PathBuf::as_path).collect();
+            let mut folders = HashSet::new();
+            let mut guards = Vec::new();
+            for path in batch {
+                staging::protect_rules(path)?;
+                let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
+                if folders.insert(folder) {
+                    let pins = pinned_parent(root, path)?;
+                    let anchor = staging::shell_anchor(pins.last().expect("pinned root"), folder, &selected)?;
+                    guards.push((anchor, pins));
+                }
+            }
+            recycle_bin::batch(batch)?;
         }
-        if operation.fAnyOperationsAborted.as_bool() {
-            return Err(io::Error::other("Exclusão cancelada."));
-        }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
 /// Select `path` in a File Explorer window, or open it when `select` is false. The shell
@@ -209,8 +235,11 @@ pub fn recycle_all(root: &Path, paths: &[PathBuf]) -> io::Result<()> {
 /// `SHOpenFolderAndSelectItems` needs.
 #[cfg(windows)]
 pub fn reveal(path: &Path, select: bool) -> io::Result<()> {
+    // Explorer rows and terminal links may be stale. For navigation, hold the actual
+    // folder until the Shell call returns; never dispatch to a file association.
+    let _folder = (!select).then(|| guard_folders(path, path)).transpose()?;
     let wide: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
-    let path = PCWSTR(wide.as_ptr());
+    let shell_path = PCWSTR(wide.as_ptr());
     // Explorer's window belongs to the shell's process. Phoenix holds the foreground after
     // the click and must pass that right on, or Windows leaves Explorer behind Phoenix.
     // It fails only when Phoenix is not in front, and then there is nothing to pass on.
@@ -220,7 +249,7 @@ pub fn reveal(path: &Path, select: bool) -> io::Result<()> {
         // SAFETY: `wide` is NUL-terminated and outlives both calls; the ID list is freed
         // right after use.
         unsafe {
-            let item = ILCreateFromPathW(path);
+            let item = ILCreateFromPathW(shell_path);
             if item.is_null() {
                 return Err(io::ErrorKind::NotFound.into());
             }
@@ -232,9 +261,10 @@ pub fn reveal(path: &Path, select: bool) -> io::Result<()> {
         let mut info = SHELLEXECUTEINFOW {
             cbSize: size_of::<SHELLEXECUTEINFOW>() as u32,
             // Report failures to the caller instead of a shell dialog.
-            fMask: SEE_MASK_FLAG_NO_UI,
-            lpVerb: w!("open"),
-            lpFile: path,
+            fMask: SEE_MASK_FLAG_NO_UI | SEE_MASK_CLASSNAME,
+            lpClass: w!("Folder"),
+            lpVerb: w!("explore"),
+            lpFile: shell_path,
             nShow: SW_SHOWNORMAL.0,
             ..Default::default()
         };
@@ -243,26 +273,21 @@ pub fn reveal(path: &Path, select: bool) -> io::Result<()> {
     }
 }
 
-/// Replace a project file's contents through a temporary file in the same folder, so a
-/// failed write never leaves it half written.
-pub fn write_text(root: &Path, path: &Path, text: &str) -> io::Result<()> {
-    let _guards = pinned_parent(root, path)?;
-    if let Ok(meta) = fs::symlink_metadata(path)
-        && kind(&meta) != Kind::File
-    {
-        return Err(io::Error::other("O destino não é um arquivo comum."));
-    }
-    let folder = path.parent().ok_or(io::ErrorKind::InvalidInput)?;
-    let mut temp = tempfile::NamedTempFile::new_in(folder)?;
-    temp.write_all(text.as_bytes())?;
-    temp.as_file().sync_all()?;
-    temp.persist(path).map_err(|e| e.error)?;
-    Ok(())
-}
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn folder_navigation_refuses_a_replaced_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("entry");
+        fs::create_dir(&path).unwrap();
+        fs::remove_dir(&path).unwrap();
+        fs::write(&path, "replacement").unwrap();
+        assert_eq!(reveal(&path, false).unwrap_err().kind(), io::ErrorKind::NotADirectory);
+    }
 
     #[test]
     fn names_windows_cannot_hold_are_rejected() {
@@ -288,6 +313,44 @@ mod tests {
     }
 
     #[test]
+    fn external_writes_and_removals_require_a_new_decision() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let file = root.join("source.txt");
+        fs::write(&file, "agent").unwrap();
+        let WriteOutcome::Conflict(DiskConflict::Changed(observed)) =
+            write_text(root, &file, Some(b"local"), "draft").unwrap() else { panic!("conflict") };
+        assert_eq!(fs::read(&file).unwrap(), b"agent");
+        fs::write(&file, "newer").unwrap();
+        assert!(matches!(write_text(root, &file, Some(&observed), "draft").unwrap(), WriteOutcome::Conflict(_)));
+        assert_eq!(fs::read(&file).unwrap(), b"newer");
+        fs::remove_file(&file).unwrap();
+        assert!(matches!(write_text(root, &file, Some(b"newer"), "draft").unwrap(), WriteOutcome::Conflict(DiskConflict::Missing)));
+        assert!(!file.exists());
+        assert!(matches!(write_text(root, &file, None, "draft").unwrap(), WriteOutcome::Saved(_)));
+        assert_eq!(fs::read(&file).unwrap(), b"draft");
+        assert!(matches!(write_text(root, &file, None, "another").unwrap(), WriteOutcome::Conflict(_)));
+        assert_eq!(fs::read(&file).unwrap(), b"draft");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn pinned_destination_allows_child_io_but_not_replacement() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        fs::create_dir(&project).unwrap();
+        let root = project.as_path();
+        let folder = create_folder(root, root, "nested").unwrap();
+        let guards = guard_folders(root, &folder).unwrap();
+        let entry = create_file(root, &folder, "new").unwrap();
+        assert!(fs::rename(&folder, root.join("moved")).is_err());
+        assert!(fs::rename(root, root.with_extension("moved")).is_err());
+        fs::remove_file(entry).unwrap();
+        drop(guards);
+        fs::rename(&folder, root.join("moved")).unwrap();
+    }
+
+    #[test]
     fn operations_stay_inside_the_project() {
         let project = tempfile::tempdir().unwrap();
         let outside = tempfile::tempdir().unwrap();
@@ -302,7 +365,7 @@ mod tests {
         let sub = create_folder(root, root, "sub").unwrap();
         let deep = create_folder(root, &sub, "deep").unwrap();
         let file = create_file(root, &deep, "notes.txt").unwrap();
-        write_text(root, &file, "olá\r\n").unwrap();
+        assert!(matches!(write_text(root, &file, Some(b""), "olá\r\n").unwrap(), WriteOutcome::Saved(_)));
         let renamed = rename(root, &file, "renamed.txt").unwrap();
         assert_eq!(fs::read_to_string(&renamed).unwrap(), "olá\r\n");
         let moved = rename(root, &sub, "outer").unwrap();

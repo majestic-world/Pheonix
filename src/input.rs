@@ -52,11 +52,14 @@ impl EntityInputHandler for Phoenix {
         _: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let had_composition = !self.composing.is_empty();
         self.composing.clear();
         if let Some(session) = self.session() {
             session.send(text.as_bytes().to_vec());
         }
-        cx.notify();
+        if had_composition {
+            cx.notify();
+        }
     }
     fn bounds_for_range(
         &mut self,

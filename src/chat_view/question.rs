@@ -14,7 +14,7 @@ impl RequestText {
     pub fn new(source: String) -> Self {
         let (heading, rest) = source.split_once('\n').unwrap_or((&source, ""));
         let heading = heading.trim_end_matches('\r');
-        // If the pinned heading might elide the target, keep the entire first line inspectable.
+        // Short headings wrap and scroll; the full text of abbreviated headings stays in the details.
         let cutoff = heading.char_indices().nth(96).map(|(offset, _)| offset);
         let summary = if let Some(end) = cutoff {
             SharedString::from(format!("{}…", &heading[..end]))

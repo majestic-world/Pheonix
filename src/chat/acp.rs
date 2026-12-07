@@ -47,6 +47,8 @@ pub(super) struct Driver {
     commands: Value,
     controls: Vec<Control>,
     changing: bool,
+    // Recheck every selection made since the last send against the latest snapshot.
+    required: HashMap<String, Option<(Route, String)>>,
     queued: VecDeque<Action>,
     turn: u64,
     active: bool,
@@ -58,6 +60,11 @@ pub(super) struct Driver {
     tools: HashMap<String, Tool>,
     work: work::Tracker,
     permissions: HashMap<String, Permission>,
+}
+
+fn confirms(controls: &[Control], key: &str, route: Route, value: &str) -> bool {
+    let mut found = controls.iter().filter(|c| c.setting.key == key);
+    found.next().is_some_and(|c| c.route == route && c.setting.value == value) && found.next().is_none()
 }
 
 fn context_usage(update: &Value) -> (Option<u64>, Option<u64>) {
@@ -77,6 +84,7 @@ impl Driver {
             commands: Value::Null,
             controls: Vec::new(),
             changing: false,
+            required: HashMap::new(),
             queued: VecDeque::new(),
             turn: 0,
             active: false,
@@ -271,6 +279,8 @@ impl Driver {
         self.queued.retain(|a| !matches!(a, Action::Send(_)));
         if len != self.queued.len() {
             self.note(Kind::Info, reason, io);
+            self.required.clear();
+            io.emit(Event::SendRejected);
             if !self.active {
                 io.emit(Event::Busy(false));
             }
@@ -286,7 +296,7 @@ impl Driver {
         self.chunk_id = None;
     }
 
-    fn finish_turn(&mut self, io: &mut Wire) {
+    fn finish_turn(&mut self, unresolved: WorkState, io: &mut Wire) {
         self.cancel_permissions(io);
         self.active = false;
         self.cancelling = false;
@@ -295,7 +305,7 @@ impl Driver {
             tool.close_code(self.turn, id, io);
         }
         self.tools.clear();
-        self.work.end_turn();
+        self.work.end_turn(unresolved, io);
         self.answer_key = None;
         io.emit(Event::Busy(false));
     }
@@ -376,6 +386,13 @@ impl Driver {
                 io.emit(Event::Ready);
             }
             Request::Prompt => {
+                let unresolved = if self.cancelling || result["stopReason"] == "cancelled" {
+                    WorkState::Cancelled
+                } else if failure.is_some() {
+                    WorkState::Failed
+                } else {
+                    WorkState::Unknown
+                };
                 if let Some(error) = failure {
                     self.note(Kind::Error, error, io);
                 } else {
@@ -396,13 +413,20 @@ impl Driver {
                         ),
                     }
                 }
-                self.finish_turn(io);
+                self.finish_turn(unresolved, io);
             }
             Request::Set { route, key, value } => {
                 self.changing = false;
                 let failure = failure.or_else(|| match route {
-                    Route::Select | Route::Boolean => (!self.config_snapshot(result, io))
-                        .then(|| "O agente não retornou as opções atualizadas.".into()),
+                    Route::Select | Route::Boolean => {
+                        if !self.config_snapshot(result, io) {
+                            Some("O agente não retornou as opções atualizadas.".into())
+                        } else if !confirms(&self.controls, &key, route, &value) {
+                            Some("O agente não confirmou o valor solicitado.".into())
+                        } else {
+                            None
+                        }
+                    }
                     Route::LegacyMode | Route::LegacyModel => {
                         self.legacy_value(route, &value, io);
                         None
@@ -414,10 +438,13 @@ impl Driver {
                         format!("Não foi possível alterar {key}: {error}"),
                         io,
                     );
+                    self.required.insert(key, None);
                     self.discard_waiting_prompt(
                         "Mensagem não enviada: as opções solicitadas não foram aplicadas.",
                         io,
                     );
+                } else {
+                    self.required.insert(key, Some((route, value)));
                 }
                 while !self.changing {
                     let Some(next) = self.queued.pop_front() else {
@@ -662,6 +689,7 @@ impl Protocol for Driver {
         }
         let Some(session) = self.session.as_deref() else {
             self.note(Kind::Error, "A sessão ACP ainda não está pronta.", io);
+            if matches!(a, Action::Send(_)) { io.emit(Event::SendRejected); }
             io.emit(Event::Busy(false));
             return;
         };
@@ -669,10 +697,20 @@ impl Protocol for Driver {
             Action::Send(prompt) => {
                 if self.active {
                     self.note(Kind::Error, "Já existe uma resposta em andamento.", io);
+                    io.emit(Event::SendRejected);
+                    return;
+                }
+                if !self.required.drain().all(|(key, change)| {
+                    change.is_some_and(|(route, value)| confirms(&self.controls, &key, route, &value))
+                }) {
+                    self.note(Kind::Error, "Mensagem não enviada: confira as opções efetivas antes de tentar novamente.", io);
+                    io.emit(Event::SendRejected);
+                    io.emit(Event::Busy(false));
                     return;
                 }
                 if !self.image_support && prompt.has_images() {
                     self.note(Kind::Error, "O agente ACP não aceita imagens.", io);
+                    io.emit(Event::SendRejected);
                     io.emit(Event::Busy(false));
                     return;
                 }
@@ -680,8 +718,15 @@ impl Protocol for Driver {
                 params["prompt"] = prompt.into_content(self.agent);
                 self.end_chunk(io);
                 self.turn = self.request("session/prompt", params, Request::Prompt, io);
+                if io.failure.is_some() || io.closed {
+                    self.pending.remove(&self.turn);
+                    io.emit(Event::SendRejected);
+                    io.emit(Event::Busy(false));
+                    return;
+                }
                 self.answer_key = None;
                 self.active = true;
+                io.emit(Event::SendAccepted);
                 io.emit(Event::Busy(true));
             }
             Action::Set { key, value } => {
@@ -695,6 +740,7 @@ impl Protocol for Driver {
                     })
                 else {
                     self.note(Kind::Error, format!("Opção indisponível: {key}."), io);
+                    self.required.insert(key, None);
                     self.discard_waiting_prompt(
                         "Mensagem não enviada: as opções solicitadas não foram aplicadas.",
                         io,

@@ -61,6 +61,11 @@ for await (const line of createInterface({input:process.stdin})) {
         emit({id,error:{code:-32602,message:'Unsupported option or value'}});
         break;
       }
+      if (config === model && params.value === 'atlas' && existsSync(`${process.env.PHOENIX_CHAT_TRACE}.hold-model`)) {
+        await displayed('reject-model');
+        reply({configOptions:configSnapshot()}); // An RPC success, but the requested model was not applied.
+        break;
+      }
       config.currentValue = params.value;
       reply({configOptions:configSnapshot()});
       break;
@@ -118,7 +123,7 @@ for await (const line of createInterface({input:process.stdin})) {
       update({sessionUpdate:'agent_message_chunk',messageId:'commentary',content:{type:'text',text:'A leitura começou.'}});
       await displayed('partial');
       update({sessionUpdate:'plan',entries:[{content:'Conferir o exemplo',status:'completed'}]});
-      emit({method:'session/request_permission',id:'approval',params:{sessionId,toolCall:{toolCallId:'next',title:'Pedido de teste'},options:[{optionId:'deny',name:'Recusar teste',kind:'reject_once'},{optionId:'allow',name:'Permitir teste',kind:'allow_once'}]}});
+      emit({method:'session/request_permission',id:'approval',params:{sessionId,toolCall:{toolCallId:'next',title:`Ler ${'W'.repeat(52)} DESTINO.json`},options:[{optionId:'deny',name:'Recusar teste',kind:'reject_once'},{optionId:'allow',name:'Permitir teste',kind:'allow_once'}]}});
       break;
     }
     case 'session/cancel': emit({id:turn,result:{stopReason:'cancelled'}}); turn = undefined; break;

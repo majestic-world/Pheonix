@@ -14,7 +14,7 @@ mod tracker;
 mod transcript;
 
 use crate::{
-    chat::{Action, Agent, ChatSession, Choice, Event, Kind},
+    chat::{Action, ChatSession, Choice, Event, Kind, process::Job},
     chrome::agent_logo,
     theme::palette,
 };
@@ -32,6 +32,7 @@ use gpui_kit::component::{
 use question::RequestText;
 use std::{
     collections::VecDeque,
+    sync::Arc,
     time::{Duration, Instant},
 };
 use timeline::Timeline;
@@ -178,8 +179,8 @@ impl ChatView {
     pub fn running(&self) -> bool {
         self.live
     }
-    pub fn pid(&self) -> Option<u32> {
-        if self.live { self.session.pid() } else { None }
+    pub(crate) fn job(&self) -> &Arc<Job> {
+        &self.session.job
     }
 
     fn close(&mut self, reason: String, cx: &mut Context<Self>) {
@@ -281,11 +282,8 @@ impl ChatView {
                     self.timeline.code(key, path, &text, append, done);
                 }
                 Event::EndThought(key) => self.timeline.end_thought(&key),
-                Event::FinalAnswer(key) => {
-                    if !self.cancelling {
-                        self.timeline.mark_final_answer(&key);
-                    }
-                }
+                // Only the adapter knows if cancellation preceded completion on the wire.
+                Event::FinalAnswer(key) => self.timeline.mark_final_answer(&key),
                 Event::ImageSupport(supported) => self.image_support = Some(supported),
                 Event::Commands(commands) => self.completion.set_commands(commands),
                 Event::ContextUsage { used, total } => self.context_meter.update(used, total),
@@ -414,14 +412,11 @@ impl ChatView {
         if !self.dispatch(Action::Send(prompt), cx) {
             return;
         }
-        if matches!(self.session.agent, Agent::Claude | Agent::Codex) {
-            // The adapter can still refuse this draft even if the last UI snapshot allowed it.
-            self.awaiting_send = true;
-            self.close_pickers();
-            cx.notify();
-        } else {
-            self.commit_prompt(&text, w, cx);
-        }
+        // Keep the original editor content and attachment bytes until the adapter accepts.
+        self.awaiting_send = true;
+        self.close_pickers();
+        self.focus(w, cx);
+        cx.notify();
     }
 
     fn commit_prompt(&mut self, text: &str, w: &mut Window, cx: &mut Context<Self>) {
@@ -434,7 +429,6 @@ impl ChatView {
         self.start_work(cx);
         self.composer.update(cx, |s, cx| s.set_value("", w, cx));
         self.has_draft = false;
-        self.focus(w, cx);
         cx.notify();
     }
 

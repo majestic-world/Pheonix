@@ -236,6 +236,78 @@ fn invalidation_discards_stale_lists_and_a_failed_refresh_cannot_bind_an_old_pat
 }
 
 #[test]
+fn a_draft_is_accepted_once_on_the_first_real_turn_and_not_before() {
+    for notice_first in [true, false] {
+        let mut d = Driver::new(false, Path::new("."));
+        let (mut io, rx) = Wire::test();
+        open_thread(&mut d, &mut io, "model");
+        let drain = || std::iter::from_fn(|| rx.try_recv().ok()).collect::<Vec<_>>();
+        drain();
+        d.action(Action::Send("keep my draft".into()), &mut io);
+        let start = io.test_frames().pop().unwrap();
+        d.frame(json!({"method":"turn/started","params":{"threadId":"other","turn":{"id":"foreign"}}}), &mut io);
+        d.frame(json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":""}}}), &mut io);
+        assert!(drain().is_empty());
+        d.frame(json!({"method":"error","params":{"threadId":"thread","error":{"message":"diagnostic without a turn"},"willRetry":false}}), &mut io);
+        assert!(matches!(drain().as_slice(), [Event::Text { kind: Kind::Error, .. }]));
+        let notice = json!({"method":"turn/started","params":{"threadId":"thread","turn":{"id":"valid"}}});
+        let reply = json!({"id":start["id"],"result":{"turn":{"id":"valid"}}});
+        let (first, second) = if notice_first { (notice, reply) } else { (reply, notice) };
+        d.frame(first, &mut io);
+        assert!(matches!(drain().as_slice(), [Event::SendAccepted, Event::Busy(true)]));
+        d.frame(second, &mut io);
+        assert!(drain().is_empty());
+    }
+}
+
+#[test]
+fn a_rejected_turn_or_broken_pipe_never_commits_the_draft() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, rx) = Wire::test();
+    open_thread(&mut d, &mut io, "model");
+    for mut rejection in [json!({"error":{"message":"invalid prompt"}}), json!({"result":{"turn":{}}})] {
+        d.action(Action::Send("retry".into()), &mut io);
+        rejection["id"] = io.test_frames().pop().unwrap()["id"].clone();
+        d.frame(rejection, &mut io);
+        let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(events.iter().any(|e| matches!(e, Event::SendRejected)));
+        assert!(!events.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+    }
+    let (tx, rx) = async_channel::unbounded();
+    let mut broken = Wire::new(std::io::Cursor::new([0_u8; 1]), tx);
+    d.action(Action::Send("not written".into()), &mut broken);
+    let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(events.iter().any(|e| matches!(e, Event::SendRejected)));
+    assert!(!events.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
+}
+
+#[test]
+fn binary_tool_content_preserves_text_and_metadata_but_not_payloads() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, rx) = Wire::test();
+    let payload = "AAAABBBBCCCC";
+    for item in [
+        json!({"type":"mcpToolCall","id":"m","tool":"read","result":{"content":[
+            {"type":"text","text":"metadata kept"},{"type":"image","mimeType":"image/png","data":payload},
+            {"type":"audio","mimeType":"audio/wav","data":payload},
+            {"type":"resource","resource":{"uri":"file:///photo","mimeType":"image/png","blob":payload}}],
+            "structuredContent":{"caption":"structured metadata"}}}),
+        json!({"type":"dynamicToolCall","id":"d","tool":"read","contentItems":[
+            {"type":"inputText","text":"metadata kept"},
+            {"type":"inputImage","imageUrl":format!("data:image/png;base64,{payload}")}]}),
+    ] {
+        let id = item["id"].as_str().unwrap();
+        d.frame(json!({"method":"item/completed","params":{"item":item}}), &mut io);
+        let Event::Text { kind: Kind::Tool, text, .. } = rx.try_recv().unwrap() else { panic!("missing tool transcript") };
+        assert!(text.contains("metadata kept") && text.contains("image/png"));
+        assert!(!text.contains(payload));
+        if id == "m" {
+            assert!(text.contains("file:///photo") && text.contains("audio/wav") && text.contains("structured metadata"));
+        }
+    }
+}
+
+#[test]
 fn cancellation_before_acknowledgement_preserves_the_thread_for_the_next_turn() {
     let mut d = Driver::new(false, Path::new("."));
     let (mut io, _events) = Wire::test();
@@ -780,4 +852,36 @@ fn child_activity_can_finish_after_its_parent_without_reopening_or_overwriting_a
     later["params"]["completedAtMs"] = json!(200);
     d.frame(later, &mut io);
     assert!(matches!(events.try_recv().unwrap(), Event::Worker(w) if w.id == "worker" && w.state == WorkState::Done));
+}
+
+#[test]
+fn a_child_without_a_timestamp_can_finish_its_assignment_during_a_later_turn() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, rx) = Wire::test();
+    d.thread = "root".into();
+    let start = |turn| json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":turn}}});
+    let activity = |turn, kind| json!({"method":"item/completed","params":{"threadId":"root","turnId":turn,
+        "item":{"type":"subAgentActivity","kind":kind,"agentThreadId":"worker"}}});
+    let states = || std::iter::from_fn(|| rx.try_recv().ok()).filter_map(|e| match e {
+        Event::Worker(w) => Some(w.state), _ => None,
+    }).collect::<Vec<_>>();
+    d.frame(start("first"), &mut io);
+    d.frame(json!({"method":"thread/started","params":{"thread":{"id":"worker","parentThreadId":"root","status":{"type":"active"}}}}), &mut io);
+    d.frame(json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"first","status":"completed"}}}), &mut io);
+    d.frame(start("next"), &mut io);
+    d.frame(activity("first", "completed"), &mut io);
+    assert_eq!(states(), [WorkState::Running, WorkState::Done]);
+    let mut reassigned = activity("next", "started");
+    reassigned["params"]["startedAtMs"] = json!(100);
+    d.frame(reassigned, &mut io);
+    d.frame(json!({"method":"thread/status/changed","params":{"threadId":"worker","status":{"type":"active"}}}), &mut io);
+    let mut stale = activity("first", "interrupted");
+    stale["params"]["completedAtMs"] = json!(150);
+    d.frame(stale, &mut io);
+    let mut out_of_order = activity("next", "completed");
+    out_of_order["params"]["completedAtMs"] = json!(90);
+    d.frame(out_of_order, &mut io);
+    assert_eq!(states(), [WorkState::Running]);
+    d.frame(activity("next", "completed"), &mut io);
+    assert_eq!(states(), [WorkState::Done]);
 }

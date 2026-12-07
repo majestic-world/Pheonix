@@ -7,9 +7,12 @@ use std::{
     os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::SystemTime,
 };
+
+mod discard;
+use discard::DiskVersion;
 
 fn git(dir: &Path) -> Command {
     let mut command = git_globbing(dir);
@@ -105,6 +108,8 @@ pub struct Change {
     pub side: Side,
     /// Changed lines; `None` for binary files and files too large to count.
     pub stat: Option<Stat>,
+    /// Index content and disk identity observed for a possible working-tree discard.
+    discard: Option<(String, DiskVersion)>,
 }
 
 // A change keeps its identity while its line counts move, so an open comparison
@@ -129,6 +134,9 @@ impl Change {
     }
     pub fn staged(&self) -> bool {
         self.side == Side::Index
+    }
+    pub fn can_discard(&self) -> bool {
+        self.side == Side::Worktree && self.discard.is_some()
     }
 }
 
@@ -164,17 +172,16 @@ pub struct Snapshot {
     pub behind: u32,
     /// A remote to publish to when the branch has no upstream yet.
     pub remote: Option<String>,
-    /// At least one remote is configured.
-    pub has_remote: bool,
     /// Index changes first, then working-tree changes, each in Git's path order.
     pub files: Vec<Change>,
+    pub can_discard_all: bool,
     pub base: Option<Base>,
     pub committed: Vec<Change>,
     /// The latest commits reachable from HEAD, newest first; empty unless read.
     pub history: Arc<Vec<Commit>>,
     /// Whether `history` was read: it is skipped while the Commits pane is closed.
     pub history_loaded: bool,
-    /// Commits on HEAD that no remote has, up to the history limit.
+    /// All commits reachable from HEAD that no remote-tracking branch has.
     pub unpushed: usize,
     /// Local branches, by name.
     pub branches: Vec<String>,
@@ -182,18 +189,27 @@ pub struct Snapshot {
     pub remote_branches: Vec<String>,
     /// A stash exists to reapply.
     pub stashed: bool,
-    index: Option<Vec<u8>>,
+    index: IndexProof,
     head: Option<String>,
+    detached: bool,
     history_key: HistoryKey,
     untracked: Arc<HashMap<String, Counted>>,
 }
 
-/// One record of `git status --porcelain=v2 -z`, before it becomes changes.
-fn status_changes(raw: &[u8]) -> Result<(BranchInfo, Vec<Change>)> {
+struct Status {
+    info: BranchInfo,
+    files: Vec<Change>,
+    index: IndexEntries,
+}
+
+/// Both the staged rows and their commit signature come from the very same Git index
+/// read. Worktree-only fields must not invalidate a partially staged file's signature.
+fn status_changes(raw: &[u8], stamp: impl Fn(&str) -> Option<DiskVersion>) -> Result<Status> {
     let mut info = BranchInfo::default();
     let mut records = raw.split(|&c| c == 0);
     let mut index = Vec::new();
     let mut worktree = Vec::new();
+    let mut signature = IndexEntries::new();
     while let Some(record) = records.next().filter(|r| !r.is_empty()) {
         let record = std::str::from_utf8(record)?;
         let change = |code: u8, path: &str, previous: Option<&str>, side: Side| Change {
@@ -204,13 +220,30 @@ fn status_changes(raw: &[u8]) -> Result<(BranchInfo, Vec<Change>)> {
                 .map(str::to_owned),
             side,
             stat: None,
+            discard: None,
         };
-        let mut push = |xy: &[u8], path: &str, previous: Option<&str>| {
+        let mut push = |fields: &[&str], path: &str, previous: Option<&str>| {
+            let xy = fields[1].as_bytes();
             if xy[0] != b'.' {
+                // Normalize renames to a deletion and an addition, so changing rename
+                // detection doesn't make an untouched path appear to have a new blob.
+                if xy[0] == b'R' && let Some(from) = previous {
+                    signature.insert(from.to_owned(), String::new());
+                }
+                let version = if xy[0] == b'D' {
+                    String::new()
+                } else {
+                    format!("{} {}", fields[4], fields[7])
+                };
+                signature.insert(path.to_owned(), version);
                 index.push(change(xy[0], path, previous, Side::Index));
             }
             if xy[1] != b'.' {
-                worktree.push(change(xy[1], path, previous, Side::Worktree));
+                let mut row = change(xy[1], path, previous, Side::Worktree);
+                row.discard = stamp(path)
+                    .filter(|disk| matches!(disk, DiskVersion::Missing) == (xy[1] == b'D'))
+                    .map(|disk| (format!("{} {}", fields[4], fields[7]), disk));
+                worktree.push(row);
             }
         };
         match record.as_bytes()[0] {
@@ -218,25 +251,31 @@ fn status_changes(raw: &[u8]) -> Result<(BranchInfo, Vec<Change>)> {
             b'1' => {
                 let fields: Vec<_> = record.splitn(9, ' ').collect();
                 ensure!(fields.len() == 9, "Malformed git status");
-                push(fields[1].as_bytes(), fields[8], None);
+                push(&fields, fields[8], None);
             }
             b'2' => {
                 let fields: Vec<_> = record.splitn(10, ' ').collect();
                 ensure!(fields.len() == 10, "Malformed git status");
                 let previous = std::str::from_utf8(records.next().context("Missing rename source")?)?;
-                push(fields[1].as_bytes(), fields[9], Some(previous));
+                push(&fields, fields[9], Some(previous));
             }
             b'u' => {
                 let fields: Vec<_> = record.splitn(11, ' ').collect();
                 ensure!(fields.len() == 11, "Malformed git status");
                 worktree.push(change(b'U', fields[10], None, Side::Worktree));
             }
-            b'?' => worktree.push(change(b'?', &record[2..], None, Side::Worktree)),
+            b'?' => {
+                let path = &record[2..];
+                let mut row = change(b'?', path, None, Side::Worktree);
+                row.discard = stamp(path).filter(|disk| !matches!(disk, DiskVersion::Missing))
+                    .map(|disk| (String::new(), disk));
+                worktree.push(row);
+            }
             _ => {}
         }
     }
     index.append(&mut worktree);
-    Ok((info, index))
+    Ok(Status { info, files: index, index: signature })
 }
 
 #[derive(Default)]
@@ -362,10 +401,9 @@ fn read_refs(root: &Path) -> Result<Vec<RefEntry>> {
         .collect())
 }
 
-/// Changes when a branch, local or remote, moves, appears or goes, or a remote is added.
-fn refs_fingerprint(refs: &[RefEntry], has_remote: bool) -> u64 {
+/// Changes when a local or remote-tracking branch moves, appears or disappears.
+fn refs_fingerprint(refs: &[RefEntry]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    has_remote.hash(&mut hasher);
     for entry in refs.iter().filter(|r| r.name != "refs/stash") {
         entry.name.hash(&mut hasher);
         entry.oid.hash(&mut hasher);
@@ -434,6 +472,7 @@ fn range_changes(root: &Path, from: &str, to: &str, side: Side) -> Result<Vec<Ch
             path,
             previous,
             side: side.clone(),
+            discard: None,
         });
     }
     Ok(changes)
@@ -441,19 +480,14 @@ fn range_changes(root: &Path, from: &str, to: &str, side: Side) -> Result<Vec<Ch
 
 const HISTORY_LIMIT: &str = "300";
 
-/// Commits on HEAD that no remote has yet, newest first, up to the history limit.
-fn unpushed(root: &Path, has_remote: bool) -> Result<Vec<String>> {
-    if !has_remote {
-        return Ok(Vec::new());
-    }
-    Ok(text(root, &["rev-list", "-n", HISTORY_LIMIT, "HEAD", "--not", "--remotes"])?
-        .lines()
-        .map(str::to_owned)
-        .collect())
-}
-
-/// The latest commits from HEAD; `unpushed` marks those no remote has yet.
-fn read_history(root: &Path, unpushed: &[String]) -> Result<Vec<Commit>> {
+/// Only the visible history needs individual marks; a closed pane needs just a count.
+fn read_history(root: &Path, head: &str, unpushed: usize, remote_refs: bool) -> Result<Vec<Commit>> {
+    let local = if remote_refs && unpushed > 0 {
+        text(root, &["rev-list", "-n", HISTORY_LIMIT, head, "--not", "--remotes"])?
+    } else {
+        String::new()
+    };
+    let local: HashSet<&str> = local.lines().collect();
     let raw = run(
         root,
         &[
@@ -462,11 +496,10 @@ fn read_history(root: &Path, unpushed: &[String]) -> Result<Vec<Commit>> {
             HISTORY_LIMIT,
             "--date=format:%d/%m/%Y %H:%M",
             "--format=%H%x00%P%x00%an%x00%ae%x00%ad%x00%D%x00%s%x1e",
-            "HEAD",
+            head,
             "--",
         ],
     )?;
-    let local: HashSet<&str> = unpushed.iter().map(String::as_str).collect();
     let raw = String::from_utf8_lossy(&raw);
     Ok(raw
         .split('\x1e')
@@ -489,7 +522,7 @@ fn read_history(root: &Path, unpushed: &[String]) -> Result<Vec<Commit>> {
                 .collect();
             let subject = f.next().unwrap_or_default().trim_end().to_owned();
             Some(Commit {
-                local: local.contains(sha.as_str()),
+                local: !remote_refs || local.contains(sha.as_str()),
                 sha,
                 parent,
                 author,
@@ -527,19 +560,18 @@ impl Snapshot {
                 remotes.join().expect("git reader panicked"),
             )
         });
-        let (info, mut files) = status_changes(&raw?)?;
+        let Status { info, mut files, index } =
+            status_changes(&raw?, |path| DiskVersion::read(&root.join(path)).ok())?;
         let (refs, remotes) = (refs?, remotes?);
         let remotes: Vec<&str> = remotes.lines().collect();
-        let has_remote = !remotes.is_empty();
         let tracked = |side: Side| files.iter().any(|c| c.side == side && c.code != '?');
         let (has_staged, has_working) = (tracked(Side::Index), tracked(Side::Worktree));
-        let staged = files.iter().any(Change::staged);
         let head = info.oid.clone();
         let history_key = HistoryKey {
             head: head.clone(),
-            refs: refs_fingerprint(&refs, has_remote),
+            refs: refs_fingerprint(&refs),
         };
-        let (staged_stats, working_stats, index, branch, based, log, untracked) =
+        let (staged_stats, working_stats, branch, based, log, untracked) =
             std::thread::scope(|s| {
                 let root = &root;
                 let staged_stats = s.spawn(move || match has_staged {
@@ -550,7 +582,6 @@ impl Snapshot {
                     true => numstat(&run(root, &["diff", "--numstat", "-z"])?),
                     false => Ok(HashMap::new()),
                 });
-                let index = s.spawn(move || staged.then(|| index_signature(root)).transpose());
                 let branch = s.spawn(|| match &info.head {
                     Some(name) => Ok(name.clone()),
                     None => text(root, &["rev-parse", "--short", "HEAD"]),
@@ -575,19 +606,20 @@ impl Snapshot {
                 });
                 let log = s.spawn(|| -> Result<_> {
                     // A repository without commits has no history.
-                    if head.is_none() {
+                    let Some(head) = head.as_deref() else {
                         return Ok((Arc::new(Vec::new()), 0, true));
-                    }
+                    };
                     let kept = previous
                         .filter(|p| p.history_key == history_key && (p.history_loaded || !history));
                     if let Some(p) = kept {
                         return Ok((p.history.clone(), p.unpushed, p.history_loaded));
                     }
-                    let local = unpushed(root, has_remote)?;
+                    let total = text(root, &["rev-list", "--count", head, "--not", "--remotes"])?.parse()?;
                     if !history {
-                        return Ok((Arc::new(Vec::new()), local.len(), false));
+                        return Ok((Arc::new(Vec::new()), total, false));
                     }
-                    Ok((Arc::new(read_history(root, &local)?), local.len(), true))
+                    let remote_refs = refs.iter().any(|r| r.name.starts_with("refs/remotes/"));
+                    Ok((Arc::new(read_history(root, head, total, remote_refs)?), total, true))
                 });
                 let untracked: HashMap<String, Counted> = files
                     .iter()
@@ -600,7 +632,6 @@ impl Snapshot {
                 (
                     staged_stats.join().expect("git reader panicked"),
                     working_stats.join().expect("git reader panicked"),
-                    index.join().expect("git reader panicked"),
                     branch.join().expect("git reader panicked"),
                     based.join().expect("git reader panicked"),
                     log.join().expect("git reader panicked"),
@@ -609,7 +640,7 @@ impl Snapshot {
             });
         let (staged_stats, working_stats, branch) = (staged_stats?, working_stats?, branch?);
         let (base, committed) = based?;
-        let (index, (history, unpushed, history_loaded)) = (index?, log?);
+        let (history, unpushed, history_loaded) = log?;
         for change in &mut files {
             change.stat = match (&change.side, change.code) {
                 (Side::Worktree, '?') => untracked.get(&change.path).and_then(|c| c.stat),
@@ -643,7 +674,7 @@ impl Snapshot {
             ahead: info.ahead,
             behind: info.behind,
             remote,
-            has_remote,
+            can_discard_all: can_discard_all(&files),
             files,
             base,
             committed,
@@ -653,8 +684,9 @@ impl Snapshot {
             branches,
             remote_branches,
             stashed: refs.iter().any(|r| r.name == "refs/stash"),
-            index,
+            index: IndexProof::Read(Arc::new(index)),
             head,
+            detached: info.head.is_none(),
             history_key,
             untracked: Arc::new(untracked),
         })
@@ -663,29 +695,57 @@ impl Snapshot {
     pub fn has_commits(&self) -> bool {
         self.head.is_some()
     }
-    /// The last commit is already on a remote, so amending it rewrites published history.
-    pub fn head_published(&self) -> bool {
-        self.has_remote && self.head.is_some() && self.unpushed == 0
-    }
-    /// What the user saw: the prepared changes (empty when nothing is staged) and HEAD.
-    pub fn commit_guard(&self) -> Result<(Vec<u8>, Option<String>)> {
+    /// Both a real snapshot and a confirmed projection bind the exact staged blobs.
+    pub fn commit_guard(&self) -> Result<CommitGuard> {
         ensure!(
             !self.files.iter().any(|c| c.code == 'U'),
             "Resolva os conflitos antes de commitar."
         );
-        Ok((self.index.clone().unwrap_or_default(), self.head.clone()))
+        Ok(CommitGuard {
+            head: self.head.clone(),
+            branch: (!self.detached).then(|| self.branch.clone()),
+            index: self.index.clone(),
+            projected_paths: matches!(self.index, IndexProof::Preparing(_))
+                .then(|| staged_paths(&self.files).map(str::to_owned).collect()),
+            allow_published: false,
+        })
     }
     /// The status expected once `moved` changes switch sides, shown until Git confirms it.
     /// A change joining a path already listed on that side merges into the listed one.
-    pub fn predict(&self, moved: impl Fn(&Change) -> bool) -> Snapshot {
-        let (mut index, mut worktree): (Vec<Change>, Vec<Change>) = (Vec::new(), Vec::new());
-        let mut arriving = Vec::new();
+    pub fn predict(&self, moved: impl Fn(&Change) -> bool) -> (Snapshot, Preparation) {
+        let (mut index, mut worktree) = (Vec::new(), Vec::new());
+        let mut staying = HashSet::new();
+        let mut touched = HashMap::new();
         for change in &self.files {
             if !moved(change) {
-                match change.side {
-                    Side::Index => index.push(change.clone()),
-                    _ => worktree.push(change.clone()),
+                staying.insert((change.staged(), change.path.as_str()));
+            } else {
+                let intent = if change.staged() {
+                    Move::Unstage
+                } else {
+                    Move::Stage(change.discard.as_ref().map(|(_, disk)| disk.clone()))
+                };
+                touched.insert(change.path.clone(), intent);
+                if change.code == 'R' && let Some(from) = &change.previous {
+                    touched.insert(from.clone(), if change.staged() {
+                        Move::Unstage
+                    } else {
+                        Move::Stage(Some(DiskVersion::Missing))
+                    });
                 }
+            }
+        }
+        for change in &self.files {
+            if staying.contains(&(change.staged(), change.path.as_str())) {
+                if change.staged() {
+                    index.push(change.clone());
+                } else {
+                    worktree.push(change.clone());
+                }
+                continue;
+            }
+            // Git lists each path once per side; only an existing opposite row can collide.
+            if staying.contains(&(!change.staged(), change.path.as_str())) {
                 continue;
             }
             let mut change = change.clone();
@@ -695,25 +755,22 @@ impl Snapshot {
                 (_, 'A') => (Side::Worktree, '?'),
                 (_, code) => (Side::Worktree, code),
             };
-            arriving.push(change);
-        }
-        for change in arriving {
-            let side = if change.side == Side::Index { &mut index } else { &mut worktree };
-            if !side.iter().any(|c| c.path == change.path) {
-                side.push(change);
-            }
+            change.discard = None;
+            if change.staged() { index.push(change) } else { worktree.push(change) }
         }
         index.sort_by(|a, b| a.path.cmp(&b.path));
         worktree.sort_by(|a, b| (a.code == '?', &a.path).cmp(&(b.code == '?', &b.path)));
         index.append(&mut worktree);
-        Snapshot {
+        let receipt = Arc::new(OnceLock::new());
+        let preparation = Preparation { previous: self.index.clone(), touched, receipt: receipt.clone() };
+        let snapshot = Snapshot {
             root: self.root.clone(),
             branch: self.branch.clone(),
             upstream: self.upstream.clone(),
             ahead: self.ahead,
             behind: self.behind,
             remote: self.remote.clone(),
-            has_remote: self.has_remote,
+            can_discard_all: can_discard_all(&index),
             files: index,
             base: self.base.clone(),
             committed: self.committed.clone(),
@@ -723,11 +780,13 @@ impl Snapshot {
             branches: self.branches.clone(),
             remote_branches: self.remote_branches.clone(),
             stashed: self.stashed,
-            index: self.index.clone(),
+            index: IndexProof::Preparing(receipt),
             head: self.head.clone(),
+            detached: self.detached,
             history_key: self.history_key.clone(),
             untracked: self.untracked.clone(),
-        }
+        };
+        (snapshot, preparation)
     }
     /// Lines added and removed across the uncommitted changes.
     pub fn totals(&self) -> Stat {
@@ -740,18 +799,97 @@ impl Snapshot {
             })
     }
 }
-fn index_signature(dir: &Path) -> Result<Vec<u8>> {
-    run(
-        dir,
-        &[
-            "diff",
-            "--cached",
-            "--raw",
-            "--no-abbrev",
-            "--no-renames",
-            "-z",
-        ],
+fn can_discard_all(files: &[Change]) -> bool {
+    let working = &files[files.partition_point(Change::staged)..];
+    !working.is_empty() && working.iter().all(Change::can_discard)
+}
+
+fn staged_paths(files: &[Change]) -> impl Iterator<Item = &str> {
+    files.iter().filter(|c| c.staged()).flat_map(|c| {
+        c.previous.as_deref().filter(|_| c.code == 'R').into_iter()
+            .chain(std::iter::once(c.path.as_str()))
+    })
+}
+
+/// A deletion has no blob; every other entry contains Git's index mode and full OID.
+type IndexEntries = HashMap<String, String>;
+
+#[derive(Clone)]
+enum IndexProof {
+    Read(Arc<IndexEntries>),
+    Preparing(Arc<OnceLock<IndexEntries>>),
+}
+
+impl IndexProof {
+    fn entries(&self) -> Option<&IndexEntries> {
+        match self {
+            Self::Read(entries) => Some(entries),
+            Self::Preparing(receipt) => receipt.get(),
+        }
+    }
+}
+
+enum Move {
+    Stage(Option<DiskVersion>),
+    Unstage,
+}
+
+pub struct Preparation {
+    previous: IndexProof,
+    touched: HashMap<String, Move>,
+    receipt: Arc<OnceLock<IndexEntries>>,
+}
+
+impl Preparation {
+    /// Seal only the index actually produced by the queued move. A concurrent edit
+    /// doesn't undo a successful add/reset, but it requires review before committing.
+    pub fn record(self, dir: &Path) -> Result<()> {
+        let Some(previous) = self.previous.entries() else { return Ok(()) };
+        let disk_matches = || self.touched.iter().all(|(path, movement)| match movement {
+            Move::Unstage => true,
+            Move::Stage(Some(expected)) => DiskVersion::read(&dir.join(path)).ok().as_ref() == Some(expected),
+            Move::Stage(None) => false,
+        });
+        if !disk_matches() {
+            return Ok(());
+        }
+        let Status { index, files, .. } = read_index(dir)?;
+        // Compare in both directions: an independent staged path may be added,
+        // removed, or replaced in-place without changing the visible filenames.
+        let preserved = previous.iter().all(|(p, v)| self.touched.contains_key(p) || index.get(p) == Some(v))
+            && index.keys().all(|p| self.touched.contains_key(p) || previous.contains_key(p));
+        let reset = self.touched.iter().all(|(p, m)| !matches!(m, Move::Unstage) || !index.contains_key(p));
+        // Git itself compares index to worktree, including filters, line endings and
+        // file modes. The two disk identity checks bind that comparison to the file
+        // the user selected. An unreadable/optimistic row cannot certify a blob.
+        let prepared = !files.iter().any(|c| c.side == Side::Worktree
+            && matches!(self.touched.get(&c.path), Some(Move::Stage(_))));
+        if preserved && reset && prepared && disk_matches() {
+            let _ = self.receipt.set(index);
+        }
+        Ok(())
+    }
+}
+
+fn read_index(dir: &Path) -> Result<Status> {
+    status_changes(
+        &run(dir, &["status", "--porcelain=v2", "--branch", "-z", "--untracked-files=no"])?,
+        |_| None,
     )
+}
+
+pub struct CommitGuard {
+    head: Option<String>,
+    branch: Option<String>,
+    index: IndexProof,
+    projected_paths: Option<HashSet<String>>,
+    allow_published: bool,
+}
+
+pub enum CommitResult {
+    Created,
+    /// No mutation took place. Only this exact HEAD and index may be confirmed.
+    ConfirmPublished { sha: String, guard: CommitGuard },
 }
 
 const PATCH_BYTES: usize = 4 * 1024 * 1024;
@@ -867,7 +1005,10 @@ pub fn stage(dir: &Path, c: &Change) -> Result<()> {
             bail!("Alterações já commitadas não podem ser preparadas.")
         }
     };
-    args.extend(c.paths());
+    if c.code == 'R' {
+        args.extend(c.previous.as_deref());
+    }
+    args.push(&c.path);
     run(dir, &args)?;
     Ok(())
 }
@@ -888,16 +1029,30 @@ pub fn discard(dir: &Path, c: &Change) -> Result<()> {
 }
 /// Drop the working-tree changes the user saw, as `discard` does for one.
 pub fn discard_all(dir: &Path, changes: &[Change]) -> Result<()> {
-    let working: Vec<&Change> = changes.iter().filter(|c| c.side == Side::Worktree).collect();
     ensure!(
-        !working.is_empty() || changes.is_empty(),
+        changes.iter().all(|c| c.side == Side::Worktree),
         "Só alterações não preparadas podem ser descartadas."
     );
+    if changes.is_empty() {
+        return Ok(());
+    }
     ensure!(
-        !working.iter().any(|c| c.code == 'U'),
+        !changes.iter().any(|c| c.code == 'U'),
         "Resolva o conflito antes de descartar a alteração."
     );
-    let tracked: Vec<&str> = working
+    let expected: HashMap<_, _> = changes.iter().map(|c| (c.path.as_str(), c)).collect();
+    let Status { files, .. } = status_changes(
+        &run(dir, &["status", "--porcelain=v2", "-z", "--untracked-files=all"])?,
+        |p| expected.contains_key(p).then(|| DiskVersion::read(&dir.join(p)).ok()).flatten(),
+    )?;
+    let matched = files.iter().filter(|c| c.side == Side::Worktree).filter(|c| {
+        expected.get(c.path.as_str()).is_some_and(|old| {
+            *old == *c && c.discard.is_some() && old.discard == c.discard
+        })
+    }).count();
+    ensure!(matched == changes.len(),
+        "As alterações mudaram. Revise os arquivos antes de descartá-los.");
+    let tracked: Vec<&str> = changes
         .iter()
         .filter(|c| c.code != '?')
         .map(|c| c.path.as_str())
@@ -906,7 +1061,7 @@ pub fn discard_all(dir: &Path, changes: &[Change]) -> Result<()> {
     for batch in tracked.chunks(100) {
         run(dir, &[&["checkout", "--"][..], batch].concat())?;
     }
-    let new: Vec<PathBuf> = working
+    let new: Vec<PathBuf> = changes
         .iter()
         .filter(|c| c.code == '?')
         .map(|c| dir.join(&c.path))
@@ -935,15 +1090,35 @@ pub fn fetch(dir: &Path) -> Result<()> {
 /// Commit the prepared changes, or every change when nothing is prepared, provided the
 /// index and HEAD still match what the user reviewed. `amend` folds them into the last
 /// commit instead; an empty message then keeps that commit's message.
-pub fn commit(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str, amend: bool) -> Result<()> {
+pub fn commit(dir: &Path, guard: CommitGuard, message: &str, amend: bool) -> Result<CommitResult> {
     let message = message.trim();
     ensure!(amend || !message.is_empty(), "Escreva uma mensagem para criar o commit.");
-    ensure!(
-        index_signature(dir)? == guard.0
-            && text(dir, &["rev-parse", "--verify", "HEAD"]).ok() == guard.1,
-        "O índice ou o HEAD mudou. Revise as alterações antes de commitar."
-    );
-    if guard.0.is_empty() {
+    let Status { info, files, index } = read_index(dir)?;
+    let expected = guard.index.entries().context(
+        "Não foi possível confirmar o conteúdo preparado. Revise as alterações antes de commitar."
+    )?;
+    let matches = expected == &index
+        && guard.projected_paths.as_ref().is_none_or(|expected| {
+            index.len() == expected.len() && index.keys().all(|path| expected.contains(path))
+        });
+    ensure!(matches && info.oid == guard.head && info.head == guard.branch && !files.iter().any(|c| c.code == 'U'),
+        "O índice ou o HEAD mudou. Revise as alterações antes de commitar.");
+    if amend && !guard.allow_published {
+        let sha = info.oid.context("Não há commit para emendar.")?;
+        if text(dir, &["rev-list", "-1", &sha, "--not", "--remotes"])?.is_empty() {
+            return Ok(CommitResult::ConfirmPublished {
+                guard: CommitGuard {
+                    head: Some(sha.clone()),
+                    branch: info.head,
+                    index: IndexProof::Read(Arc::new(index)),
+                    projected_paths: None,
+                    allow_published: true,
+                },
+                sha,
+            });
+        }
+    }
+    if index.is_empty() {
         run(dir, &["add", "-A"])?;
     }
     let mut args = vec!["commit"];
@@ -956,7 +1131,7 @@ pub fn commit(dir: &Path, guard: (Vec<u8>, Option<String>), message: &str, amend
         args.extend(["-m", message]);
     }
     run(dir, &args)?;
-    Ok(())
+    Ok(CommitResult::Created)
 }
 /// Check out a local branch, or create a local branch tracking a remote one (`origin/x`).
 pub fn switch_branch(dir: &Path, name: &str, remote: bool) -> Result<()> {
@@ -989,7 +1164,7 @@ pub fn unstash(dir: &Path) -> Result<()> {
 mod tests {
     use super::*;
     use gpui_kit::component::diff::DiffFileStatus;
-    use std::fs;
+    use std::{fs, io::Write};
     use tempfile::tempdir;
 
     #[test]
@@ -1005,6 +1180,7 @@ mod tests {
             side: Side::Worktree,
             previous: None,
             stat: None,
+            discard: None,
         };
         for quote in ["true", "false"] {
             run(root, &["config", "core.quotePath", quote])?;
@@ -1140,10 +1316,19 @@ mod tests {
         assert!(patch(&root, &root_file, None)?.is_some());
 
         // Pushing moves origin/main, so the kept list is read again.
+        let amend_before_push = snapshot.commit_guard()?;
         git(&["push", "-q"])?;
         let pushed = Snapshot::load(&root, Some(&snapshot), true)?;
         assert_eq!(pushed.unpushed, 0);
         assert!(pushed.history.iter().all(|c| !c.local));
+        let CommitResult::ConfirmPublished { sha, guard } = commit(&root, amend_before_push, "amend", true)? else {
+            panic!("a queued amend must notice the push");
+        };
+        assert_eq!(sha, second.sha);
+        assert_eq!(text(&root, &["log", "-1", "--format=%s"])?, second.subject);
+        git(&["commit", "--allow-empty", "-qm", "novo HEAD"])?;
+        assert!(commit(&root, guard, "amend", true).is_err());
+        assert_eq!(text(&root, &["log", "-1", "--format=%s"])?, "novo HEAD");
         Ok(())
     }
 
@@ -1200,8 +1385,10 @@ mod tests {
         // Amending folds a change into the pushed last commit and keeps its message.
         fs::write(root.join("a.txt"), "corrigido\n")?;
         let before = Snapshot::load(&root, None, false)?;
-        assert!(before.head_published());
-        commit(&root, before.commit_guard()?, "", true)?;
+        let CommitResult::ConfirmPublished { guard, .. } = commit(&root, before.commit_guard()?, "", true)? else {
+            panic!("published HEAD requires consent");
+        };
+        assert!(matches!(commit(&root, guard, "", true)?, CommitResult::Created));
         assert_eq!(text(&root, &["log", "-1", "--format=%s"])?, "primeiro");
         assert_eq!(text(&root, &["show", "HEAD:a.txt"])?, "corrigido");
         assert_eq!(text(&root, &["rev-list", "--count", "HEAD"])?, "1");
@@ -1243,6 +1430,157 @@ mod tests {
         let stale = Snapshot::load(root, None, false)?;
         git(&["add", "b.txt"])?;
         assert!(commit(root, stale.commit_guard()?, "atrasado", false).is_err());
+
+        // The same visible path with a different staged blob is not the reviewed index.
+        let staged = Snapshot::load(root, None, false)?;
+        fs::write(root.join("b.txt"), "diferente\n")?;
+        git(&["add", "b.txt"])?;
+        assert!(commit(root, staged.commit_guard()?, "outra versão", false).is_err());
+        assert_eq!(text(root, &["show", "HEAD:b.txt"])?, "b");
+        Ok(())
+    }
+
+    #[test]
+    fn failed_preparation_never_turns_a_selected_commit_into_a_smart_commit() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        init(root)?;
+        fs::write(root.join("wanted"), "selected")?;
+        fs::write(root.join("other"), "not selected")?;
+        let snapshot = Snapshot::load(root, None, false)?;
+        let selected = snapshot.files.iter().find(|c| c.path == "wanted").unwrap();
+        let (projected, _) = snapshot.predict(|c| c == selected);
+        fs::remove_file(root.join("wanted"))?;
+        assert!(stage(root, selected).is_err());
+        assert!(commit(root, projected.commit_guard()?, "selecionado", false).is_err());
+        assert_eq!(text(root, &["ls-files"])?, "");
+        assert!(text(root, &["rev-parse", "--verify", "HEAD"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn queued_commit_pins_untouched_and_newly_prepared_blobs() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        init(root)?;
+        run(root, &["config", "user.name", "Test"])?;
+        run(root, &["config", "user.email", "test@example.invalid"])?;
+        run(root, &["config", "commit.gpgsign", "false"])?;
+        fs::write(root.join("a"), "already prepared")?;
+        fs::write(root.join("b"), "requested addition")?;
+        run(root, &["add", "a"])?;
+        let snap = Snapshot::load(root, None, false)?;
+        let select = || snap.predict(|c| c.path == "b");
+        let (good, good_receipt) = select();
+        let (stale_a, receipt_a) = select();
+        let (stale_b, receipt_b) = select();
+        run(root, &["add", "b"])?;
+        let a = text(root, &["rev-parse", ":a"])?;
+        let b = text(root, &["rev-parse", ":b"])?;
+        let replace = |path, oid: &str| run(root, &["update-index", "--cacheinfo", "100644", oid, path]);
+        good_receipt.record(root)?;
+
+        // Another writer stages different bytes under the SAME untouched filename.
+        replace("a", &b)?;
+        receipt_a.record(root)?;
+        assert!(commit(root, stale_a.commit_guard()?, "stale A", false).is_err());
+        replace("a", &a)?;
+        // And under the filename we asked Git to stage. Its worktree still contains b.
+        replace("b", &a)?;
+        receipt_b.record(root)?;
+        assert!(commit(root, stale_b.commit_guard()?, "stale B", false).is_err());
+        assert!(commit(root, good.commit_guard()?, "changed after staging", false).is_err());
+        assert!(text(root, &["rev-parse", "--verify", "HEAD"]).is_err());
+
+        replace("b", &b)?;
+        fs::write(root.join("b"), "later unprepared edit")?;
+        assert!(matches!(commit(root, good.commit_guard()?, "exact", false)?, CommitResult::Created));
+        assert_eq!(text(root, &["show", "HEAD:a"])?, "already prepared");
+        assert_eq!(text(root, &["show", "HEAD:b"])?, "requested addition");
+        assert_eq!(fs::read(root.join("b"))?, b"later unprepared edit");
+        Ok(())
+    }
+
+    #[test]
+    fn discard_rejects_the_whole_batch_if_a_target_changed() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        init(root)?;
+        for name in ["first", "second"] {
+            fs::write(root.join(name), "base")?;
+        }
+        stage_all(root)?;
+        run(root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "base"])?;
+        fs::write(root.join("first"), "keep my edit")?;
+        fs::write(root.join("second"), "original edit")?;
+        let snapshot = Snapshot::load(root, None, false)?;
+        fs::rename(root.join("second"), dir.path().join("moved"))?;
+        fs::write(root.join("second"), "original edit")?;
+        assert!(discard_all(root, &snapshot.files).is_err());
+        assert_eq!(fs::read(root.join("first"))?, b"keep my edit");
+        assert_eq!(fs::read(root.join("second"))?, b"original edit");
+
+        let untracked = Snapshot::load(root, None, false)?.files.into_iter()
+            .find(|c| c.path == "moved").unwrap();
+        run(root, &["add", "moved"])?;
+        run(root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "now tracked"])?;
+        assert!(discard(root, &untracked).is_err());
+        assert_eq!(fs::read(root.join("moved"))?, b"original edit");
+        Ok(())
+    }
+
+    #[test]
+    fn unstaging_a_copy_keeps_the_source_edit_prepared() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        init(root)?;
+        run(root, &["config", "status.renames", "copies"])?;
+        fs::write(root.join("source"), "original version\n")?;
+        stage_all(root)?;
+        run(root, &["-c", "user.name=Test", "-c", "user.email=test@example.invalid",
+            "-c", "commit.gpgsign=false", "commit", "-qm", "base"])?;
+        fs::copy(root.join("source"), root.join("copy"))?;
+        fs::write(root.join("source"), "independent edit\n")?;
+        stage_all(root)?;
+        let snapshot = Snapshot::load(root, None, false)?;
+        let copy = snapshot.files.iter().find(|c| c.path == "copy" && c.code == 'C').unwrap();
+        stage(root, copy)?;
+        assert_eq!(text(root, &["diff", "--cached", "--name-only"])?, "source");
+        assert_eq!(text(root, &["show", ":source"])?, "independent edit");
+        Ok(())
+    }
+
+    #[test]
+    fn unpushed_total_is_not_limited_by_the_history_window_or_remote_configuration() -> Result<()> {
+        let dir = tempdir()?;
+        let root = dir.path();
+        init(root)?;
+        // A single import keeps this boundary case cheap even on Windows.
+        let mut import = git(root).args(["fast-import", "--quiet"])
+            .stdin(Stdio::piped()).spawn()?;
+        {
+            let mut input = import.stdin.take().unwrap();
+            for i in 1..=302 {
+                writeln!(input, "commit refs/heads/main\ncommitter Test <test@example.invalid> {i} +0000\ndata 1\nx\n")?;
+            }
+            writeln!(input, "done")?;
+        }
+        assert!(import.wait()?.success());
+        let isolated = Snapshot::load(root, None, true)?;
+        assert_eq!(isolated.unpushed, 302);
+        assert_eq!(isolated.history.len(), 300);
+        assert!(isolated.history.iter().all(|c| c.local));
+
+        run(root, &["remote", "add", "origin", "."])?;
+        run(root, &["update-ref", "refs/remotes/origin/main", "HEAD~301"])?;
+        let closed = Snapshot::load(root, Some(&isolated), false)?;
+        assert_eq!(closed.unpushed, 301);
+        let opened = Snapshot::load(root, Some(&closed), true)?;
+        assert_eq!(opened.unpushed, 301);
+        assert_eq!(opened.history.len(), 300);
+        assert!(opened.history.iter().all(|c| c.local));
         Ok(())
     }
 
@@ -1254,7 +1592,7 @@ mod tests {
         fs::write(root.join("novo.txt"), "x\n")?;
         fs::write(root.join("outro.txt"), "y\n")?;
         let snapshot = Snapshot::load(root, None, false)?;
-        let staged = snapshot.predict(|c| c.path == "novo.txt");
+        let (staged, preparation) = snapshot.predict(|c| c.path == "novo.txt");
         let view = |s: &Snapshot| {
             s.files.iter().map(|c| (c.path.clone(), c.code, c.side.clone())).collect::<Vec<_>>()
         };
@@ -1266,9 +1604,15 @@ mod tests {
             ]
         );
         run(root, &["add", "novo.txt"])?;
+        preparation.record(root)?;
         assert_eq!(view(&Snapshot::load(root, None, false)?), view(&staged));
-        let unstaged = staged.predict(Change::staged);
+        let (unstaged, _) = staged.predict(Change::staged);
         assert_eq!(view(&unstaged), view(&snapshot));
+        let unconfirmed = unstaged.files.iter().find(|c| c.path == "novo.txt").unwrap();
+        assert!(!unconfirmed.can_discard() && !unstaged.can_discard_all);
+        unstage_all(root)?;
+        let confirmed = Snapshot::load(root, None, false)?;
+        assert!(confirmed.can_discard_all && confirmed.files.iter().all(Change::can_discard));
         Ok(())
     }
 }

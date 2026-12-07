@@ -928,6 +928,14 @@ fn missing_api_counts_yield_only_an_identified_window_not_a_billing_total() {
 }
 
 #[test]
+fn compaction_clears_usage_even_before_capacity_is_known() {
+    let (mut d, mut io, events) = driver();
+    d.frame(json!({"type":"assistant","message":{"model":"main","usage":{"input_tokens":800}}}), &mut io);
+    d.frame(json!({"type":"system","subtype":"compact_boundary","compact_metadata":{"pre_tokens":800}}), &mut io);
+    assert_eq!(context_events(&events), [(Some(800), None), (None, None)]);
+}
+
+#[test]
 fn server_tool_loop_reports_last_model_iteration_not_message_aggregate() {
     let (mut d, mut io, events) = driver();
     d.frame(json!({"type":"stream_event","event":{"type":"message_start","message":{"model":"main"}}}), &mut io);

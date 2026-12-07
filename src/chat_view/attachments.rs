@@ -1,13 +1,11 @@
 use super::ChatView;
 use crate::{
     chat::{Kind, Prompt, PromptPart},
-    chat_image::{self, ChatImage},
+    chat_image::{self, ChatImage, MAX_PROMPT_IMAGE_BYTES},
 };
 use gpui::{App, ClipboardEntry, ClipboardItem, Context, Div, EntityInputHandler, Image, Window};
 use gpui_kit::component::input::{InlineToken, InlineTokenSpan, RopeExt};
 use std::{rc::Rc, sync::Arc};
-
-const MAX_PROMPT_IMAGE_BYTES: usize = 5 * 1024 * 1024;
 
 enum Slot {
     Preparing,

@@ -19,6 +19,31 @@ struct Revision {
 fn file_key(id: &str, path: &str) -> String { format!("codex:file:{}:{id}:{path}", id.len()) }
 fn thought_key(id: &str, part: &str, index: u64) -> String { format!("{id}:{part}:{index}") }
 
+// MCP content can repeat in structuredContent. Redact before formatting any
+// tool fields so neither the transcript nor a temporary JSON string contains the attachment.
+pub(super) fn omit_media(value: &mut Value) {
+    match value {
+        Value::Array(items) => items.iter_mut().for_each(omit_media),
+        Value::Object(fields) => {
+            let media = matches!(fields.get("type").and_then(Value::as_str), Some("image" | "audio"));
+            let resource = fields.contains_key("uri");
+            for (key, value) in fields {
+                if (media && key == "data" || resource && key == "blob") && value.is_string() {
+                    *value = Value::String("[anexo binário]".into());
+                } else if matches!(key.as_str(), "url" | "imageUrl" | "uri")
+                    && let Some(data) = value.as_str().and_then(|s| s.strip_prefix("data:"))
+                {
+                    let mime = data.split([',', ';']).next().filter(|s| !s.is_empty() && s.len() <= 127).unwrap_or("anexo");
+                    *value = Value::String(format!("[anexo: {mime}]"));
+                } else {
+                    omit_media(value);
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
 // For add/delete, Codex's `diff` field is the literal new/old file content.
 // Update already carries a unified diff. Never infer line type from source
 // characters (a deleted line may itself start with '+' or '@@').

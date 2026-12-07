@@ -4,7 +4,7 @@ mod claude;
 mod codex;
 mod diff;
 mod launch;
-mod process;
+pub(crate) mod process;
 mod prompt;
 mod usage;
 
@@ -17,17 +17,12 @@ use serde_json::Value;
 use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
-    os::windows::process::CommandExt,
     path::{Path, PathBuf},
     process::{Child, Command, Stdio},
-    sync::{
-        Arc,
-        atomic::{AtomicU32, Ordering},
-    },
+    sync::Arc,
     thread,
     time::{Duration, Instant},
 };
-use windows::Win32::System::Threading::CREATE_NO_WINDOW;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Agent {
@@ -133,7 +128,7 @@ pub(crate) enum Event {
     /// Latest context occupancy, not cumulative usage across model calls.
     ContextUsage { used: Option<u64>, total: Option<u64> },
     Ready,
-    /// Claude acknowledges the user frame separately from autonomous turns.
+    /// The adapter accepted the pending user prompt; autonomous turns only emit Busy.
     SendAccepted,
     SendRejected,
     InterruptRejected,
@@ -313,21 +308,13 @@ fn spawn_agent(
             program.to_string_lossy()
         )
     })?;
-    let mut child = Command::new(&executable)
+    job.spawn_chat(Command::new(&executable)
         .args(args)
         .current_dir(cwd)
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW.0)
-        .spawn()
-        .with_context(|| format!("Iniciar {}", executable.display()))?;
-    if let Err(error) = job.assign(&child) {
-        let _ = child.kill();
-        let _ = child.wait();
-        return Err(error);
-    }
-    Ok(child)
+        .stderr(Stdio::piped()))
+        .with_context(|| format!("Iniciar {}", executable.display()))
 }
 
 pub(crate) struct ChatSession {
@@ -336,9 +323,8 @@ pub(crate) struct ChatSession {
     /// Requested launch policy; this is not a grant for a subsequent permission request.
     pub full_access: bool,
     pub events: Receiver<Event>,
-    pid: Arc<AtomicU32>,
     actions: flume::Sender<Action>,
-    job: Arc<process::Job>,
+    pub(crate) job: Arc<process::Job>,
 }
 impl ChatSession {
     pub(crate) fn open(agent: Agent, program: &OsStr, cwd: &Path, full_access: bool) -> Result<Self> {
@@ -346,8 +332,6 @@ impl ChatSession {
             "O OpenCode2 não oferece acesso total no chat ACP. Use o Terminal ou abra o Chat no modo padrão.",
         )?;
         let job = Arc::new(process::Job::new()?);
-        let pid = Arc::new(AtomicU32::new(0));
-        let worker_pid = pid.clone();
         let program = program.to_owned();
         let session_cwd = cwd.to_owned();
         let cwd = session_cwd.clone();
@@ -368,7 +352,6 @@ impl ChatSession {
             if events_tx.is_closed() {
                 process_tree.stop(); let _ = child.wait(); return;
             }
-            worker_pid.store(child.id(), Ordering::Relaxed);
             let stdin = child.stdin.take().expect("piped stdin");
             let stdout = child.stdout.take().expect("piped stdout");
             let stderr = child.stderr.take().expect("piped stderr");
@@ -403,22 +386,16 @@ impl ChatSession {
             };
             process_tree.stop();
             let _ = child.wait();
-            worker_pid.store(0, Ordering::Relaxed);
             if !io.closed { io.emit(Event::Closed(reason)); }
         })?;
         Ok(Self {
             agent,
             cwd: session_cwd,
             full_access,
-            pid,
             events,
             actions,
             job,
         })
-    }
-    pub(crate) fn pid(&self) -> Option<u32> {
-        let pid = self.pid.load(Ordering::Relaxed);
-        (pid != 0).then_some(pid)
     }
     pub(crate) fn act(&self, action: Action) -> Result<()> {
         self.actions.send(action).map_err(|_| anyhow!("A sessão já foi encerrada."))
@@ -433,10 +410,18 @@ impl Drop for ChatSession {
 
 #[cfg(test)]
 mod transport_tests {
-    use super::{Action, Agent, ChatSession, Event, Input, MAX_FRAME, next_input, read_pipe};
+    use super::{Action, Agent, ChatSession, Event, Input, MAX_FRAME, next_input, process::Job, read_pipe, spawn_agent};
+    use crate::usage::{Sampler, TerminalRoot};
     use flume::bounded;
     use serde_json::json;
-    use std::io::{Read, repeat};
+    use std::{
+        fs, io::{Read, repeat}, os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
+        sync::Arc, thread, time::{Duration, Instant},
+    };
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
 
     #[test]
     fn cancel_and_permission_reply_precede_an_existing_output_backlog() {
@@ -459,7 +444,56 @@ mod transport_tests {
             matches!(session.events.recv_blocking().unwrap(), Event::Closed(reason)
             if reason.contains("missing-agent.exe") && reason.contains("Agentes e ferramentas"))
         );
-        assert_eq!(session.pid(), None);
+        assert!(session.job.member_pids(&mut Vec::new()).unwrap().is_empty());
+    }
+
+    #[test]
+    fn cancelling_before_start_never_runs_the_launcher() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("session.cmd");
+        fs::write(&script, "@echo started>started.txt\r\n").unwrap();
+        let job = Job::new().unwrap();
+        job.stop();
+        assert!(spawn_agent([], script.as_os_str(), folder.path(), &job).is_err());
+        assert!(!folder.path().join("started.txt").exists());
+    }
+
+    #[test]
+    fn a_reopened_monitor_tracks_the_worker_of_a_finished_launcher_until_close() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("session.cmd");
+        fs::write(&script, concat!(
+            "@start \"\" /b \"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" ",
+            "-NoProfile -NonInteractive -Command \"[IO.File]::WriteAllText('ready.pid', [string]$PID); Start-Sleep -Seconds 30\"\r\n",
+        )).unwrap();
+        let job = Arc::new(Job::new().unwrap());
+        let launcher = spawn_agent([], script.as_os_str(), folder.path(), &job).unwrap();
+        assert_eq!(unsafe { WaitForSingleObject(HANDLE(launcher.as_raw_handle()), 5000) }, WAIT_OBJECT_0);
+        drop(launcher);
+        let until = Instant::now() + Duration::from_secs(10);
+        let pid = loop {
+            if let Some(pid) = fs::read_to_string(folder.path().join("ready.pid")).ok()
+                .and_then(|text| text.parse::<u32>().ok()) { break pid; }
+            assert!(Instant::now() < until, "worker did not start");
+            thread::sleep(Duration::from_millis(10));
+        };
+        assert!(job.member_pids(&mut Vec::new()).unwrap().contains(&(pid as usize)));
+        assert!(job.has_active_members().unwrap());
+        for _ in 0..2 {
+            let root = TerminalRoot { id: 1, folder: folder.path().into(), tool: "PowerShell" };
+            let snapshot = Sampler::default().sample(vec![(root, job.clone(), false)]).unwrap();
+            assert!(snapshot.sessions[0].1.bytes > 0);
+            assert_eq!(snapshot.sessions[0].1.cpu, None);
+        }
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();
+        let worker = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        job.stop();
+        assert_eq!(unsafe { WaitForSingleObject(HANDLE(worker.as_raw_handle()), 5000) }, WAIT_OBJECT_0);
+        let until = Instant::now() + Duration::from_secs(5);
+        while job.has_active_members().unwrap() {
+            assert!(Instant::now() < until, "terminated job still reports an active member");
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]

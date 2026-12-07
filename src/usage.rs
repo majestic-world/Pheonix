@@ -1,22 +1,22 @@
-//! Resource usage of this Phoenix instance. One kernel snapshot supplies both the
-//! process tree and its counters; no process handles or external commands are needed.
+//! Session jobs supply ownership even if a CLI's launcher has already exited.
+//! Counters and job membership are sampled only while the resource panel is open.
+use crate::chat::process::Job;
 use anyhow::{Context, Result, ensure};
 use ntapi::ntexapi::{NtQuerySystemInformation, SYSTEM_PROCESS_INFORMATION, SystemProcessInformation};
 use std::{
     collections::HashMap,
     mem::{align_of, offset_of, size_of, size_of_val},
     path::PathBuf,
+    sync::Arc,
     time::Instant,
 };
 use windows::Win32::{
     Foundation::{NTSTATUS, STATUS_INFO_LENGTH_MISMATCH},
-    System::Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount},
+    System::{SystemInformation::GetSystemTimePreciseAsFileTime, Threading::{ALL_PROCESSOR_GROUPS, GetActiveProcessorCount}},
 };
 
-#[derive(Clone)]
 pub(crate) struct TerminalRoot {
     pub id: u64,
-    pub pid: u32,
     pub folder: PathBuf,
     pub tool: &'static str,
 }
@@ -45,11 +45,25 @@ struct Process {
 pub(crate) struct Sampler {
     buffer: Vec<u64>,
     processes: Vec<Process>,
+    job_buffer: Vec<usize>,
+    members: HashMap<u32, usize>,
     history: History,
 }
 
 impl Sampler {
-    pub(crate) fn sample(&mut self, roots: Vec<TerminalRoot>) -> Result<Snapshot> {
+    pub(crate) fn sample(&mut self, jobs: Vec<(TerminalRoot, Arc<Job>, bool)>) -> Result<Snapshot> {
+        // Never apply a sampled job PID to a newer process in the counter snapshot.
+        let stamp = unsafe { GetSystemTimePreciseAsFileTime() };
+        let membership_time = (i64::from(stamp.dwHighDateTime) << 32) | i64::from(stamp.dwLowDateTime);
+        let mut roots = Vec::with_capacity(jobs.len());
+        self.members.clear();
+        for (root, job, running) in jobs {
+            let pids = job.member_pids(&mut self.job_buffer)?;
+            if !running && pids.is_empty() { continue; }
+            let index = roots.len();
+            self.members.extend(pids.iter().map(|&pid| (pid as u32, index)));
+            roots.push(root);
+        }
         read_processes(&mut self.buffer, &mut self.processes)?;
         let now = Instant::now();
         let pid = std::process::id();
@@ -61,7 +75,7 @@ impl Sampler {
         // is the capacity of the whole machine, including systems with >64 CPUs.
         let cpus = unsafe { GetActiveProcessorCount(ALL_PROCESSOR_GROUPS) };
         ensure!(cpus != 0, "Windows reported no active processors");
-        Ok(self.history.snapshot(&self.processes, roots, pid, now, cpus))
+        Ok(self.history.snapshot(&self.processes, roots, &self.members, membership_time, pid, now, cpus))
     }
 }
 
@@ -154,9 +168,6 @@ struct Previous {
 struct History {
     last: Option<Instant>,
     owned: HashMap<u32, Previous>,
-    // Pin the first observation of each shell registration. A PID already absent
-    // on that first snapshot must not attach to an unrelated future process.
-    root_births: HashMap<u64, (u32, Option<i64>)>,
 }
 
 impl History {
@@ -164,6 +175,8 @@ impl History {
         &mut self,
         rows: &[Process],
         roots: Vec<TerminalRoot>,
+        members: &HashMap<u32, usize>,
+        membership_time: i64,
         app: u32,
         now: Instant,
         cpus: u32,
@@ -175,17 +188,6 @@ impl History {
             .filter(|&ticks| ticks > 0.0);
         let by_pid: HashMap<_, _> = rows.iter().enumerate().map(|(i, p)| (p.pid, i)).collect();
         let sessions: HashMap<_, _> = roots.iter().enumerate().map(|(i, r)| (r.id, i)).collect();
-        self.root_births.retain(|id, (pid, _)| {
-            sessions.get(id).is_some_and(|&i| roots[i].pid == *pid)
-        });
-        let mut terminals = HashMap::with_capacity(roots.len());
-        for (i, root) in roots.iter().enumerate() {
-            let born = by_pid.get(&root.pid).map(|&index| rows[index].born);
-            let (_, first) = self.root_births.entry(root.id).or_insert((root.pid, born));
-            if born.is_some() && *first == born {
-                terminals.insert(root.pid, i);
-            }
-        }
 
         let mut result = Snapshot {
             app: Usage::default(),
@@ -199,7 +201,7 @@ impl History {
         let mut owned = HashMap::with_capacity(self.owned.len());
         for start in 0..rows.len() {
             let mut cursor = start;
-            let mut group = loop {
+            let group = loop {
                 if let Some(group) = groups[cursor] {
                     break group;
                 }
@@ -208,6 +210,9 @@ impl History {
                 let p = rows[cursor];
                 if p.pid == app {
                     break Group::App;
+                }
+                if p.born <= membership_time && let Some(&session) = members.get(&p.pid) {
+                    break Group::Session(session);
                 }
                 if let Some(&parent) = by_pid.get(&p.parent)
                     && p.parent != 0
@@ -228,12 +233,6 @@ impl History {
             };
             for index in trail.drain(..).rev() {
                 let p = rows[index];
-                if !matches!(group, Group::Outside)
-                    && p.pid != app
-                    && let Some(&session) = terminals.get(&p.pid)
-                {
-                    group = Group::Session(session);
-                }
                 groups[index] = Some(group);
                 let (usage, session) = match group {
                     Group::Outside => continue,
@@ -268,10 +267,9 @@ mod tests {
     use super::*;
     use std::time::Duration;
 
-    fn root(id: u64, pid: u32) -> TerminalRoot {
+    fn root(id: u64) -> TerminalRoot {
         TerminalRoot {
             id,
-            pid,
             folder: PathBuf::from("project"),
             tool: "shell",
         }
@@ -287,15 +285,16 @@ mod tests {
         let now = Instant::now();
         let mut rows = [
             process(5, 4, 5, 400, 160), // Nested terminal's worker.
-            process(9, 8, 9, 20, 900),  // Unrelated terminal registration.
+            process(9, 8, 9, 20, 900),  // Unrelated process.
             process(1, 0, 1, 90, 10),   // Phoenix.
             process(2, 1, 2, 30, 20),   // Phoenix helper.
             process(4, 3, 4, 50, 80),   // Nested terminal.
             process(3, 1, 3, 70, 40),   // Outer terminal.
             process(6, 3, 6, 10, 320),  // Outer terminal's worker.
         ];
-        let roots = || vec![root(44, 4), root(33, 3), root(99, 9), root(77, 7)];
-        let first = history.snapshot(&rows, roots(), 1, now, 4);
+        let roots = || vec![root(44), root(33), root(77)];
+        let members = HashMap::from([(4, 0), (3, 1), (6, 1)]);
+        let first = history.snapshot(&rows, roots(), &members, 100, 1, now, 4);
         assert_eq!(first.app.bytes, 30);
         assert_eq!(first.app.cpu, None);
         assert!(first.sessions.iter().all(|(_, u)| u.cpu.is_none()));
@@ -305,14 +304,14 @@ mod tests {
         rows[3].ticks += 2_000_000;
         rows[4].ticks += 1_000_000;
         rows[6].ticks += 8_000_000;
-        let second = history.snapshot(&rows, roots(), 1, now + Duration::from_secs(1), 4);
+        let second = history.snapshot(&rows, roots(), &members, 100, 1, now + Duration::from_secs(1), 4);
         assert_eq!(second.app.cpu, Some(15.0));
         let sessions: Vec<_> = second.sessions.iter()
             .map(|(r, u)| (r.id, u.bytes, u.cpu))
             .collect();
         assert_eq!(
             sessions,
-            [(44, 240, Some(10.0)), (33, 360, Some(20.0)), (99, 0, None), (77, 0, None)]
+            [(44, 240, Some(10.0)), (33, 360, Some(20.0)), (77, 0, None)]
         );
     }
 
@@ -324,16 +323,16 @@ mod tests {
         let child = process(3, 2, 3, 90, 300);
         history.snapshot(
             &[app, process(2, 1, 2, 50, 200), child],
-            vec![root(22, 2)], 1, now, 1,
+            vec![root(22)], &HashMap::from([(2, 0), (3, 0)]), 3, 1, now, 1,
         );
         let later = now + Duration::from_secs(1);
-        let missing = history.snapshot(&[app, child], vec![root(22, 2)], 1, later, 1);
+        let missing = history.snapshot(&[app, child], vec![root(22)], &HashMap::from([(3, 0)]), 3, 1, later, 1);
         assert_eq!(missing.sessions[0].1.bytes, 300);
         let replaced = history.snapshot(&[
             app, process(2, 1, 20, 1_000_000, 250), child,
             process(4, 2, 4, 100, 400), // Unknown orphan, older than the new parent.
             process(5, 3, 21, 10, 500), // New child of the known orphan.
-        ], vec![root(22, 2)], 1, later + Duration::from_secs(1), 1);
+        ], vec![root(22)], &HashMap::from([(3, 0), (5, 0)]), 21, 1, later + Duration::from_secs(1), 1);
         assert_eq!((replaced.app.bytes, replaced.app.cpu), (350, Some(0.0)));
         assert_eq!(
             (replaced.sessions[0].1.bytes, replaced.sessions[0].1.cpu),
@@ -341,27 +340,37 @@ mod tests {
         );
         let reused = history.snapshot(
             &[app, process(3, 88, 40, 20_000_000, 999)],
-            vec![root(22, 2)], 1, later + Duration::from_secs(2), 1,
+            vec![root(22)], &HashMap::from([(3, 0)]), 39, 1, later + Duration::from_secs(2), 1,
         );
         assert_eq!(reused.app.bytes, 100);
         assert_eq!((reused.sessions[0].1.bytes, reused.sessions[0].1.cpu), (0, None));
     }
 
     #[test]
-    fn new_processes_do_not_inherit_a_cpu_baseline_or_a_missing_shell_registration() {
+    fn new_processes_do_not_inherit_a_cpu_baseline_or_recycled_job_membership() {
         let mut history = History::default();
         let now = Instant::now();
         let app = process(1, 0, 1, 30, 10);
         history.snapshot(
             &[app, process(3, 1, 3, 200, 64)],
-            vec![root(40, 4)], 1, now, 2,
+            vec![root(40)], &HashMap::new(), 3, 1, now, 2,
         );
         let snapshot = history.snapshot(
             &[app, process(3, 1, 20, 5_000_000, 16), process(4, 1, 21, 90, 32)],
-            vec![root(30, 3), root(40, 4)], 1, now + Duration::from_secs(1), 2,
+            vec![root(30), root(40)], &HashMap::from([(3, 0), (4, 1)]), 20, 1, now + Duration::from_secs(1), 2,
         );
         assert_eq!((snapshot.app.bytes, snapshot.app.cpu), (42, Some(0.0)));
         assert_eq!((snapshot.sessions[0].1.bytes, snapshot.sessions[0].1.cpu), (16, None));
         assert_eq!((snapshot.sessions[1].1.bytes, snapshot.sessions[1].1.cpu), (0, None));
+    }
+
+    #[test]
+    fn a_fresh_monitor_charges_a_job_member_whose_intermediate_launcher_has_exited() {
+        let rows = [process(1, 0, 1, 0, 10), process(2, 1, 2, 0, 20),
+            process(5, 4, 5, 0, 50), process(7, 4, 7, 0, 90)];
+        let snapshot = History::default().snapshot(&rows, vec![root(22)],
+            &HashMap::from([(2, 0), (5, 0)]), 8, 1, Instant::now(), 2);
+        assert_eq!(snapshot.app.bytes, 10);
+        assert_eq!((snapshot.sessions[0].1.bytes, snapshot.sessions[0].1.cpu), (70, None));
     }
 }

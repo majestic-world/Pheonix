@@ -23,27 +23,45 @@ enum HistoryRow {
     Note(&'static str),
 }
 
-impl Review {
-    fn history_rows(&self) -> Vec<HistoryRow> {
-        let Some(repo) = &self.repo else {
-            return Vec::new();
-        };
-        let mut rows = Vec::new();
-        for (i, commit) in repo.history.iter().enumerate() {
-            rows.push(HistoryRow::Commit(i));
-            if self.open_commit.as_deref() != Some(commit.sha.as_str()) {
-                continue;
+struct HistoryRows {
+    commits: usize,
+    open: Option<(usize, usize, Option<&'static str>)>,
+}
+
+impl HistoryRows {
+    fn len(&self) -> usize {
+        self.commits + self.open.map_or(0, |(_, children, _)| children)
+    }
+
+    fn get(&self, index: usize) -> Option<HistoryRow> {
+        if index >= self.len() { return None; }
+        if let Some((parent, children, note)) = self.open && index > parent {
+            if index <= parent + children {
+                return Some(match note {
+                    Some(note) => HistoryRow::Note(note),
+                    None => HistoryRow::File(parent, index - parent - 1),
+                });
             }
-            match self.commit_files.get(&commit.sha) {
-                None => rows.push(HistoryRow::Note("Carregando arquivos…")),
-                Some(Err(_)) => rows.push(HistoryRow::Note("Não foi possível ler os arquivos deste commit.")),
-                Some(Ok(files)) if files.is_empty() => {
-                    rows.push(HistoryRow::Note("Nenhum arquivo alterado."))
-                }
-                Some(Ok(files)) => rows.extend((0..files.len()).map(|j| HistoryRow::File(i, j))),
-            }
+            return Some(HistoryRow::Commit(index - children));
         }
-        rows
+        Some(HistoryRow::Commit(index))
+    }
+}
+
+impl Review {
+    fn history_rows(&self) -> HistoryRows {
+        let history = self.repo.as_ref().map_or(&[][..], |repo| repo.history.as_slice());
+        let open = self.open_commit.as_ref().and_then(|sha| {
+            let index = history.iter().position(|commit| &commit.sha == sha)?;
+            let (children, note) = match self.commit_files.get(sha) {
+                None => (1, Some("Carregando arquivos…")),
+                Some(Err(_)) => (1, Some("Não foi possível ler os arquivos deste commit.")),
+                Some(Ok(files)) if files.is_empty() => (1, Some("Nenhum arquivo alterado.")),
+                Some(Ok(files)) => (files.len(), None),
+            };
+            Some((index, children, note))
+        });
+        HistoryRows { commits: history.len(), open }
     }
 
     /// Open or close a commit; its files are read once, since a commit never changes.
@@ -83,10 +101,10 @@ impl Review {
         let rows = self.history_rows();
         range
             .filter_map(|n| match rows.get(n)? {
-                HistoryRow::Commit(i) => Some(self.commit_row(*i, &repo.history, cx)),
+                HistoryRow::Commit(i) => Some(self.commit_row(i, &repo.history, cx)),
                 HistoryRow::File(i, j) => {
-                    let commit = repo.history.get(*i)?;
-                    let change = self.commit_files.get(&commit.sha)?.as_ref().ok()?.get(*j)?;
+                    let commit = repo.history.get(i)?;
+                    let change = self.commit_files.get(&commit.sha)?.as_ref().ok()?.get(j)?;
                     Some(self.change_row(FILE_IDS + n, Section::History, change, cx))
                 }
                 HistoryRow::Note(text) => Some(
@@ -97,7 +115,7 @@ impl Review {
                         .items_center()
                         .text_size(px(12.))
                         .text_color(rgb(palette().faint))
-                        .child(*text)
+                        .child(text)
                         .into_any_element(),
                 ),
             })
@@ -321,5 +339,36 @@ impl Review {
                 .flex_1(),
             ),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::{ChangeRows, Row};
+    use super::{HistoryRow, HistoryRows, Section};
+
+    #[test]
+    fn scrolling_past_a_large_commit_keeps_the_next_commit_selectable() {
+        let rows = HistoryRows { commits: 3, open: Some((1, 20_000, None)) };
+        assert_eq!(rows.len(), 20_003);
+        assert!(matches!(rows.get(1), Some(HistoryRow::Commit(1))));
+        assert!(matches!(rows.get(2), Some(HistoryRow::File(1, 0))));
+        assert!(matches!(rows.get(20_001), Some(HistoryRow::File(1, 19_999))));
+        assert!(matches!(rows.get(20_002), Some(HistoryRow::Commit(2))));
+        assert!(rows.get(20_003).is_none());
+    }
+
+    #[test]
+    fn collapsed_and_empty_sections_do_not_offset_working_changes() {
+        let rows = ChangeRows([
+            (Section::Staged, 0..8_000, false),
+            (Section::Changes, 8_000..18_000, true),
+            (Section::Branch, 0..0, true),
+        ]);
+        assert_eq!(rows.len(), 10_002);
+        assert!(matches!(rows.get(0), Some(Row::Header(Section::Staged, 8_000))));
+        assert!(matches!(rows.get(1), Some(Row::Header(Section::Changes, 10_000))));
+        assert!(matches!(rows.get(10_001), Some(Row::Change(Section::Changes, 17_999))));
+        assert!(rows.get(10_002).is_none());
     }
 }

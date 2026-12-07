@@ -139,8 +139,9 @@ fn workspace_tab(
             !view.read(cx).running(),
         ),
         Content::Terminal { tool, session } => {
-            let exited = !session.running();
-            let state = if exited { "Encerrada" } else { "Em execução" };
+            let exit = session.exit.lock().unwrap();
+            let exited = exit.is_some();
+            let state = exit.as_deref().unwrap_or("Em execução");
             (
                 SharedString::from(*tool),
                 format!("Sessão {id}: {tool}"),
@@ -427,14 +428,48 @@ impl Phoenix {
                 .child(icon("icons/chevron-up.svg", palette().muted, 11.)))
     }
 
+    /// Subfolders of a checkout share an index. Once Git identifies the checkout,
+    /// reattach its existing executor before exposing actions in this project.
+    pub(crate) fn adopt_parked_review(&mut self, folder: &std::path::Path, root: &std::path::Path, cx: &mut Context<Self>) {
+        if self.directory != folder { return; }
+        let previous = self.parked_reviews.iter().find_map(|(path, review)| {
+            review.read(cx).repo.as_ref().filter(|repo| repo.root == root).map(|_| path.clone())
+        });
+        if let Some(previous) = previous && let Some(review) = self.parked_reviews.remove(&previous) {
+            review.update(cx, |r, cx| {
+                r.folder = folder.to_owned();
+                r.set_visible(true, cx);
+            });
+            self.review = Some(review);
+            cx.notify();
+        }
+    }
+
+    pub(crate) fn release_parked_review(&mut self, folder: &std::path::Path, cx: &App) {
+        if self.parked_reviews.get(folder).is_some_and(|r| !r.read(cx).has_pending_writes())
+            && let Some(review) = self.parked_reviews.remove(folder)
+        {
+            let message = &review.read(cx).info;
+            if !message.is_empty() {
+                self.git_results.insert(folder.to_owned(), message.clone());
+            }
+        }
+    }
+
     pub(crate) fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let width = f32::from(w.viewport_size().width);
         let nav = self.show_nav.unwrap_or(width >= 780.);
         let inspect = self.show_inspector.unwrap_or(width >= 1000.);
         let compact = width < 780.;
         if self.context_folder.as_ref() != Some(&self.directory) {
-            self.context_folder = Some(self.directory.clone());
-            self.review = None;
+            let previous = self.context_folder.replace(self.directory.clone());
+            if let (Some(previous), Some(review)) = (previous, self.review.take()) {
+                review.update(cx, |r, cx| r.set_visible(false, cx));
+                if review.read(cx).has_pending_writes() {
+                    self.parked_reviews.insert(previous, review);
+                }
+            }
+            self.review = self.parked_reviews.remove(&self.directory);
             self.explorer = None;
         }
         let show_files = inspect && self.prefs.inspector_mode != InspectorMode::Git;
@@ -444,7 +479,12 @@ impl Phoenix {
         let git_observed = inspect || (diff.is_some() && !self.launcher_open);
         if git_observed && self.review.is_none() {
             let owner = cx.weak_entity();
-            self.review = Some(cx.new(|cx| Review::new(self.directory.clone(), owner, w, cx)));
+            let result = self.git_results.remove(&self.directory);
+            self.review = Some(cx.new(|cx| {
+                let mut review = Review::new(self.directory.clone(), owner, w, cx);
+                if let Some(result) = result { review.info = result; }
+                review
+            }));
         }
         if let Some(review) = &self.review {
             review.update(cx, |r, cx| r.set_visible(git_observed, cx));
@@ -601,6 +641,9 @@ impl Phoenix {
             .when(!self.notice.is_empty(), |d| {
                 d.child(
                     div()
+                        .id("workspace-notice")
+                        .role(Role::Status)
+                        .aria_label(self.notice.clone())
                         .px(px(14.))
                         .py(px(6.))
                         .bg(rgb(palette().warning_fill))

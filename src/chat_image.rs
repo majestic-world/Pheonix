@@ -14,6 +14,12 @@ use std::{io::Cursor, rc::Rc, sync::Arc};
 const PREVIEW_EDGE: u32 = 224;
 const MAX_PIXELS: u64 = 32 * 1024 * 1024;
 const MAX_CLIPBOARD_BYTES: usize = 128 * 1024 * 1024;
+pub(crate) const MAX_PROMPT_IMAGE_BYTES: usize = 5 * 1024 * 1024;
+
+fn check_payload(size: usize) -> Result<()> {
+    ensure!(size <= MAX_PROMPT_IMAGE_BYTES, "A imagem ultrapassa o limite de 5 MiB da mensagem.");
+    Ok(())
+}
 
 #[derive(Clone)]
 pub(crate) struct ChatImage {
@@ -47,6 +53,10 @@ impl ChatImage {
             image.bytes.len() <= MAX_CLIPBOARD_BYTES,
             "A imagem excede o limite de 128 MiB."
         );
+        if matches!(codec, Codec::Png | Codec::Jpeg) {
+            // These formats are delivered unchanged. No need to decode an unusable image.
+            check_payload(image.bytes.len())?;
+        }
         let mut decoder = ImageReader::with_format(Cursor::new(&image.bytes), codec)
             .into_decoder()
             .context("Imagem inválida")?;
@@ -71,7 +81,11 @@ impl ChatImage {
             Codec::Png => ("image/png", image.bytes),
             Codec::Jpeg => ("image/jpeg", image.bytes),
             _ if small => ("image/png", preview.clone()),
-            _ => ("image/png", png(&pixels)?),
+            _ => {
+                let encoded = png(&pixels)?;
+                check_payload(encoded.len())?;
+                ("image/png", encoded)
+            }
         };
         Ok(Self {
             thumbnail: Arc::new(Image::from_bytes(ImageFormat::Png, preview)),
@@ -172,5 +186,36 @@ mod tests {
         assert_eq!(preview.dimensions(), (224, 112));
         assert_eq!(preview.to_rgb8().get_pixel(100, 50), &Rgb([245, 130, 42]));
         assert!(ChatImage::prepare(Image::from_bytes(ImageFormat::Png, vec![0; 24])).is_err());
+    }
+
+    #[test]
+    fn image_budget_applies_to_the_delivered_encoding_not_the_clipboard_format() {
+        let bitmap = RgbImage::from_pixel(1800, 1024, Rgb([3, 9, 27]));
+        let mut buffer = Cursor::new(Vec::new());
+        bitmap.write_to(&mut buffer, Codec::Bmp).unwrap();
+        assert!(buffer.get_ref().len() > super::MAX_PROMPT_IMAGE_BYTES);
+        let normalized = ChatImage::prepare(Image::from_bytes(ImageFormat::Bmp, buffer.into_inner())).unwrap();
+        assert!(normalized.bytes.len() < super::MAX_PROMPT_IMAGE_BYTES);
+
+        let mut oversized = normalized.bytes.to_vec();
+        oversized.resize(super::MAX_PROMPT_IMAGE_BYTES + 1, 0);
+        assert!(ChatImage::prepare(Image::from_bytes(ImageFormat::Png, oversized))
+            .err().unwrap().to_string().contains("5 MiB"));
+    }
+
+    #[test]
+    fn clipboard_bitmap_that_still_exceeds_the_budget_as_png_is_rejected() {
+        let mut noise = 1u32;
+        let bitmap = RgbImage::from_fn(1800, 1024, |_, _| {
+            noise ^= noise << 13;
+            noise ^= noise >> 17;
+            noise ^= noise << 5;
+            let [r, g, b, _] = noise.to_le_bytes();
+            Rgb([r, g, b])
+        });
+        let mut buffer = Cursor::new(Vec::new());
+        bitmap.write_to(&mut buffer, Codec::Bmp).unwrap();
+        let error = ChatImage::prepare(Image::from_bytes(ImageFormat::Bmp, buffer.into_inner())).err().unwrap();
+        assert!(error.to_string().contains("5 MiB"));
     }
 }

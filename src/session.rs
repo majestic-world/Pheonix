@@ -1,4 +1,9 @@
-use crate::chat::Agent;
+mod conpty;
+mod environment;
+
+pub(crate) use environment::initialize_environment;
+
+use crate::chat::{Agent, process::Job};
 use crate::paste::ImagePaste;
 use gpui::Image;
 use std::cell::RefCell;
@@ -10,10 +15,9 @@ use std::thread;
 use alacritty_terminal::Term;
 use alacritty_terminal::event::{Event, EventListener};
 use alacritty_terminal::grid::Dimensions;
-use alacritty_terminal::term::Config;
+use alacritty_terminal::term::{Config, TermMode};
 use alacritty_terminal::vte::ansi::Processor;
-use anyhow::{Context, Result};
-use portable_pty::{ChildKiller, CommandBuilder, MasterPty, PtySize, native_pty_system};
+use anyhow::Result;
 use tempfile::TempPath;
 
 #[derive(Clone, Copy)]
@@ -27,16 +31,6 @@ impl Dimensions for Size {
     }
     fn total_lines(&self) -> usize {
         self.1
-    }
-}
-impl Size {
-    fn pty(self) -> PtySize {
-        PtySize {
-            cols: self.0 as u16,
-            rows: self.1 as u16,
-            pixel_width: 0,
-            pixel_height: 0,
-        }
     }
 }
 
@@ -56,14 +50,13 @@ impl EventListener for Replies {
 }
 
 pub struct Session {
-    pub(crate) pid: Option<u32>,
+    pub(crate) job: Arc<Job>,
     pub grid: Arc<Mutex<Term<Replies>>>,
     pub exit: Arc<Mutex<Option<String>>>,
     pub updates: async_channel::Receiver<()>,
     input: mpsc::Sender<Input>,
     images: RefCell<Vec<TempPath>>,
-    master: Box<dyn MasterPty + Send>,
-    killer: Box<dyn ChildKiller + Send + Sync>,
+    master: conpty::Console,
 }
 impl Session {
     pub fn running(&self) -> bool {
@@ -72,24 +65,14 @@ impl Session {
     pub fn open(program: &std::ffi::OsStr, directory: &Path, size: Size, full_agent: Option<Agent>) -> Result<Self> {
         anyhow::ensure!(
             directory.is_dir(),
-            "Directory unavailable: {}",
+            "Pasta indisponível: {}",
             directory.display()
         );
-        let exe = which::which(program)
-            .with_context(|| format!("Cannot locate {}", program.to_string_lossy()))?;
-        let pair = native_pty_system().openpty(size.pty())?;
-        let mut read = pair.master.try_clone_reader()?;
-        let mut write = pair.master.take_writer()?;
-        let mut cmd = CommandBuilder::new(exe);
-        if let Some(agent) = full_agent {
-            cmd.args(agent.full_terminal_args());
-        }
-        cmd.cwd(directory);
-        cmd.env("TERM", "xterm-256color");
-        let mut child = pair.slave.spawn_command(cmd)?;
-        let pid = child.process_id();
-        drop(pair.slave);
-        let killer = child.clone_killer();
+        let (exe, vars) = environment::prepare(program)?;
+        let job = Arc::new(Job::new()?);
+        let (master, mut read, mut write) = conpty::Console::open(size)?;
+        let args = full_agent.map_or(&[][..], Agent::full_terminal_args);
+        let child = master.spawn(&exe, args, directory, &job, vars)?;
         let (input, rx) = mpsc::channel();
         let grid = Arc::new(Mutex::new(Term::new(
             Config::default(),
@@ -128,41 +111,89 @@ impl Session {
         let status = exit.clone();
         thread::spawn(move || {
             *status.lock().unwrap() = Some(match child.wait() {
-                Ok(s) => format!("Exited: {}", s.exit_code()),
-                Err(e) => e.to_string(),
+                Ok(code) => format!("Código de saída: {code}"),
+                Err(e) => format!("Falha ao aguardar o processo: {e}"),
             });
             let _ = wake.try_send(());
         });
         Ok(Self {
-            pid,
+            job,
             grid,
             exit,
             updates,
             input,
             images: RefCell::default(),
-            master: pair.master,
-            killer,
+            master,
         })
     }
     pub fn send(&self, bytes: Vec<u8>) {
         let _ = self.input.send(Input::Bytes(bytes));
     }
     pub fn paste_image(&self, image: Image) -> Result<async_channel::Receiver<String>> {
-        let (paste, path, errors) = ImagePaste::prepare(image)?;
+        let bracketed = self.grid.lock().unwrap().mode().contains(TermMode::BRACKETED_PASTE);
+        let (paste, path, errors) = ImagePaste::prepare(image, bracketed)?;
         self.input.send(Input::Image(paste)).map_err(|_| anyhow::anyhow!("Terminal encerrado"))?;
         self.images.borrow_mut().push(path);
         Ok(errors)
     }
     pub fn resize(&self, size: Size) -> Result<()> {
-        self.master.resize(size.pty())?;
+        self.master.resize(size)?;
         self.grid.lock().unwrap().resize(size);
         Ok(())
     }
 }
 impl Drop for Session {
     fn drop(&mut self) {
-        if self.exit.lock().unwrap().is_none() {
-            let _ = self.killer.kill();
+        self.job.stop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{fs, time::{Duration, Instant}};
+    use windows::Win32::{
+        Foundation::{HANDLE, WAIT_OBJECT_0},
+        System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
+    };
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
+        let end = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Some(value) = check() { return value; }
+            assert!(Instant::now() < end, "terminal did not report its result");
+            thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_unicode_batch_launcher_preserves_the_directory_arguments_io_and_exit_code() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("ação & teste %TEMP%!.cmd");
+        fs::write(&script, "@echo off\r\nset /p answer=\r\n>answer.txt echo %~1;%~2;%answer%;%TERM%\r\nexit /b 7\r\n").unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), Some(Agent::Omp)).unwrap();
+        session.resize(Size(100, 30)).unwrap();
+        session.send(b"terminal input\r".to_vec());
+        let exit = until(|| session.exit.lock().unwrap().clone());
+        assert_eq!(exit, "Código de saída: 7");
+        assert_eq!(fs::read_to_string(folder.path().join("answer.txt")).unwrap().trim_end(),
+            "--approval-mode;yolo;terminal input;xterm-256color");
+    }
+
+    #[test]
+    fn ordinary_powershell_descendants_stay_in_the_terminal_job_until_the_tab_closes() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("session.cmd");
+        fs::write(&script, concat!("@echo off\r\n",
+            "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NoLogo -Command ",
+            "\"[IO.File]::WriteAllText('worker.pid', [string]$PID); [Console]::ReadLine()\"\r\n")).unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), None).unwrap();
+        let pid = until(|| fs::read_to_string(folder.path().join("worker.pid")).ok()?.parse::<u32>().ok());
+        assert!(session.job.member_pids(&mut Vec::new()).unwrap().contains(&(pid as usize)));
+        let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();
+        let worker = unsafe { OwnedHandle::from_raw_handle(handle.0) };
+        drop(session);
+        assert_eq!(unsafe { WaitForSingleObject(HANDLE(worker.as_raw_handle()), 5000) }, WAIT_OBJECT_0);
     }
 }

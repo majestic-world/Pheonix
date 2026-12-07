@@ -1,5 +1,6 @@
 use crate::{
     Phoenix, Session,
+    chat::process::Job,
     chat_view::ChatView,
     document::{Document, DocumentChanged},
     modal::confirm,
@@ -7,7 +8,7 @@ use crate::{
     repository::{Change, Side, Snapshot},
 };
 use gpui::{prelude::*, *};
-use std::path::{Path, PathBuf};
+use std::{cell::OnceCell, collections::HashMap, path::{Path, PathBuf}, sync::Arc};
 
 pub(crate) struct Tab {
     pub id: u64,
@@ -54,6 +55,69 @@ pub(crate) struct ProjectTabs {
     pub active: u64,
 }
 
+/// Capture the exact revisions cleared for removal. Any edit during disk I/O is
+/// recoverable, even if a racing save has already cleared the editor's dirty flag.
+#[derive(Debug)]
+pub(crate) struct RemovalPlan {
+    path: PathBuf,
+    revisions: HashMap<u64, (PathBuf, u64)>,
+}
+
+#[derive(Debug, PartialEq)]
+enum AfterRemoval { Keep, Close, Recover }
+
+impl RemovalPlan {
+    fn prepare<'a>(
+        path: &Path,
+        documents: impl Iterator<Item = (u64, &'a Path, u64, bool)>,
+    ) -> Result<Self, String> {
+        let canonical = OnceCell::new();
+        let mut revisions = HashMap::new();
+        for (id, file, revision, dirty) in documents {
+            // Project roots may use different spellings of the same Windows path.
+            let inside = file.starts_with(path) || canonical.get_or_init(|| path.canonicalize().ok())
+                .as_ref().is_some_and(|root| file.canonicalize().is_ok_and(|p| p.starts_with(root)));
+            if inside {
+                if dirty {
+                    return Err(format!("Salve ou feche o arquivo com alterações não salvas antes de continuar: {}", file.display()));
+                }
+                revisions.insert(id, (file.to_owned(), revision));
+            }
+        }
+        Ok(Self { path: path.to_owned(), revisions })
+    }
+
+    fn after(&self, id: u64, file: &Path, revision: u64, dirty: bool) -> AfterRemoval {
+        let before = self.revisions.get(&id).filter(|(p, _)| p == file);
+        if before.is_none() && !file.starts_with(&self.path) {
+            AfterRemoval::Keep
+        } else if dirty || revision != before.map_or(0, |(_, r)| *r) {
+            AfterRemoval::Recover
+        } else {
+            AfterRemoval::Close
+        }
+    }
+}
+
+/// If the selected tab closes, select its next surviving neighbor, or the last tab.
+fn retain_selected<T>(
+    items: &mut Vec<T>, active: &mut u64, id: impl Fn(&T) -> u64, mut keep: impl FnMut(&T) -> bool,
+) {
+    let mut selected = None;
+    let mut survivors = 0;
+    items.retain(|item| {
+        let keep = keep(item);
+        if !keep && id(item) == *active {
+            selected = Some(survivors);
+        }
+        survivors += usize::from(keep);
+        keep
+    });
+    if let Some(index) = selected {
+        *active = items.get(index).or_else(|| items.last()).map_or(0, id);
+    }
+}
+
 impl Tab {
     pub fn terminal(id: u64, tool: &'static str, session: Session) -> Self {
         Self {
@@ -67,10 +131,27 @@ impl Tab {
             _ => None,
         }
     }
-    fn live(&self, cx: &App) -> Option<(&'static str, Option<u32>)> {
+    fn session_job<'a>(&'a self, cx: &'a App) -> Option<(&'static str, &'a Arc<Job>, bool)> {
         match &self.content {
-            Content::Terminal { tool, session } if session.running() => Some((tool, session.pid)),
-            Content::Chat { tool, view, .. } if view.read(cx).running() => Some((tool, view.read(cx).pid())),
+            Content::Terminal { tool, session } => Some((tool, &session.job, session.running())),
+            Content::Chat { tool, view, .. } => {
+                let chat = view.read(cx);
+                Some((tool, chat.job(), chat.running()))
+            }
+            _ => None,
+        }
+    }
+
+    /// Only on a destructive action: the launcher can exit before the last worker in
+    /// its job. An unavailable membership count is not permission to stop that tree.
+    fn session_to_stop(&self, cx: &App) -> Option<&'static str> {
+        let (tool, job, running) = self.session_job(cx)?;
+        (running || job.has_active_members().unwrap_or(true)).then_some(tool)
+    }
+
+    pub(crate) fn unsaved_path(&self, cx: &App) -> Option<&Path> {
+        match &self.content {
+            Content::File { path, view, .. } if view.read(cx).dirty() => Some(path),
             _ => None,
         }
     }
@@ -83,17 +164,25 @@ impl Phoenix {
     pub(crate) fn session(&self) -> Option<&Session> {
         self.current_tab()?.as_terminal().map(|(_, s)| s)
     }
-    pub(crate) fn live_sessions<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Path, u64, &'static str, Option<u32>)> + 'a {
-        std::iter::once((&self.directory, &self.tabs))
-            .chain(
-                self.parked
-                    .iter()
-                    .map(|(folder, group)| (folder, &group.items)),
-            )
-            .flat_map(move |(dir, tabs)| {
-                tabs.iter()
-                    .filter_map(move |t| t.live(cx).map(|(n, pid)| (dir.as_path(), t.id, n, pid)))
-            })
+    pub(crate) fn tab_groups(&self) -> impl Iterator<Item = (&Path, &[Tab])> {
+        std::iter::once((self.directory.as_path(), self.tabs.as_slice()))
+            .chain(self.parked.iter().map(|(dir, group)| (dir.as_path(), group.items.as_slice())))
+    }
+    pub(crate) fn session_jobs<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Path, u64, &'static str, &'a Arc<Job>, bool)> + 'a {
+        self.tab_groups().flat_map(move |(dir, tabs)| {
+            tabs.iter().filter_map(move |t| t.session_job(cx).map(|(n, job, live)| (dir, t.id, n, job, live)))
+        })
+    }
+    /// Cheap launcher status for rendering. Destructive paths use `sessions_to_stop`.
+    pub(crate) fn live_sessions<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Path, u64, &'static str, &'a Arc<Job>)> + 'a {
+        self.session_jobs(cx).filter_map(|(dir, id, n, job, live)| live.then_some((dir, id, n, job)))
+    }
+    pub(crate) fn sessions_to_stop<'a>(
+        &'a self, cx: &'a App, includes: impl Fn(&Path) -> bool + 'a,
+    ) -> impl Iterator<Item = (&'a Path, &'static str)> + 'a {
+        self.tab_groups().filter(move |(dir, _)| includes(dir)).flat_map(move |(dir, tabs)| {
+            tabs.iter().filter_map(move |tab| tab.session_to_stop(cx).map(|name| (dir, name)))
+        })
     }
     pub(crate) fn active_chat(&self) -> Option<&Entity<ChatView>> {
         match &self.current_tab()?.content {
@@ -247,7 +336,7 @@ impl Phoenix {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
         };
-        if let Some((tool, _)) = tab.live(cx) {
+        if let Some(tool) = tab.session_to_stop(cx) {
             confirm(
                 "Fechar a sessão em execução?",
                 &format!("{tool} #{id} será encerrado em {}.", self.directory.display()),
@@ -297,7 +386,7 @@ impl Phoenix {
         let keep = (!matches!(which, Closing::All)).then_some(id);
         let mut losses = Vec::new();
         for tab in self.tabs.iter().filter(|t| ids.contains(&t.id)) {
-            if let Some((tool, _)) = tab.live(cx) {
+            if let Some(tool) = tab.session_to_stop(cx) {
                 losses.push(format!("{tool} #{} será encerrado", tab.id));
                 continue;
             }
@@ -337,14 +426,8 @@ impl Phoenix {
     }
     /// Unsaved documents in every project, for the exit confirmation.
     pub(crate) fn unsaved_documents(&self, cx: &App) -> Vec<PathBuf> {
-        self.tabs
-            .iter()
-            .chain(self.parked.values().flat_map(|group| &group.items))
-            .filter_map(|tab| match &tab.content {
-                Content::File { path, view, .. } if view.read(cx).dirty() => Some(path.clone()),
-                _ => None,
-            })
-            .collect()
+        self.tab_groups().flat_map(|(_, tabs)| tabs.iter().filter_map(|t| t.unsaved_path(cx)))
+            .map(Path::to_owned).collect()
     }
     /// Follow a rename in the explorer: open documents at or below `from` move to `to`.
     pub(crate) fn documents_moved(&mut self, from: &Path, to: &Path, cx: &mut Context<Self>) {
@@ -373,16 +456,37 @@ impl Phoenix {
         }
         cx.notify();
     }
-    /// Close the tabs of documents at or below a path the explorer moved to the Recycle Bin.
-    pub(crate) fn documents_removed(&mut self, removed: &Path, w: &mut Window, cx: &mut Context<Self>) {
-        let inside = |tab: &Tab| matches!(&tab.content, Content::File { path, .. } if path.starts_with(removed));
+    pub(crate) fn plan_removal(&self, path: &Path, cx: &App) -> Result<RemovalPlan, String> {
+        let documents = self.tab_groups().flat_map(|(_, tabs)| tabs.iter()).filter_map(|tab| {
+            let Content::File { path, view, .. } = &tab.content else { return None; };
+            let document = view.read(cx);
+            Some((tab.id, path.as_path(), document.edit_revision(), document.dirty()))
+        });
+        RemovalPlan::prepare(path, documents)
+    }
+
+    pub(crate) fn documents_removed(&mut self, plan: &RemovalPlan, w: &mut Window, cx: &mut Context<Self>) {
+        let mut keep = |tab: &Tab| {
+            let Content::File { path, view, .. } = &tab.content else { return true; };
+            let document = view.read(cx);
+            match plan.after(tab.id, path, document.edit_revision(), document.dirty()) {
+                AfterRemoval::Keep => true,
+                AfterRemoval::Close => false,
+                AfterRemoval::Recover => {
+                    view.update(cx, |doc, cx| doc.disk_removed(cx));
+                    true
+                }
+            }
+        };
         for group in self.parked.values_mut() {
-            group.items.retain(|tab| !inside(tab));
+            retain_selected(&mut group.items, &mut group.active, |t| t.id, &mut keep);
         }
-        let closing: Vec<u64> = self.tabs.iter().filter(|t| inside(t)).map(|t| t.id).collect();
-        for id in closing {
-            self.remove_tab(id, w, cx);
+        let previous = self.active;
+        retain_selected(&mut self.tabs, &mut self.active, |t| t.id, keep);
+        if previous != self.active {
+            self.activate_tab(self.active, w, cx);
         }
+        cx.notify();
     }
     fn remove_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
         let Some(i) = self.tabs.iter().position(|t| t.id == id) else {
@@ -399,5 +503,37 @@ impl Phoenix {
         } else {
             cx.notify();
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AfterRemoval, RemovalPlan, retain_selected};
+    use std::path::Path;
+
+    #[test]
+    fn deleting_a_folder_blocks_parked_drafts_and_recovers_concurrent_edits() {
+        let target = Path::new("project/deleted");
+        let one = target.join("one.rs");
+        let two = target.join("nested/two.rs");
+        let other = Path::new("project/elsewhere.rs");
+        let tabs = [(1, one.as_path(), 4, false), (2, two.as_path(), 0, true)];
+        assert!(RemovalPlan::prepare(target, tabs.into_iter()).unwrap_err().contains("two.rs"));
+        let plan = RemovalPlan::prepare(target, [(1, one.as_path(), 4, false)].into_iter()).unwrap();
+        assert_eq!(plan.after(1, &one, 4, false), AfterRemoval::Close);
+        assert_eq!(plan.after(1, &one, 5, false), AfterRemoval::Recover);
+        assert_eq!(plan.after(2, &two, 1, true), AfterRemoval::Recover);
+        assert_eq!(plan.after(1, other, 5, true), AfterRemoval::Keep);
+    }
+
+    #[test]
+    fn parked_selection_follows_surviving_neighbors_until_the_group_is_empty() {
+        let (mut tabs, mut active) = (vec![1, 2, 3, 4], 2);
+        retain_selected(&mut tabs, &mut active, |t| *t, |t| *t == 1 || *t == 4);
+        assert_eq!(active, 4);
+        retain_selected(&mut tabs, &mut active, |t| *t, |t| *t == 1);
+        assert_eq!(active, 1);
+        retain_selected(&mut tabs, &mut active, |t| *t, |_| false);
+        assert_eq!(active, 0);
     }
 }

@@ -70,8 +70,13 @@ fn control_char(base: u16) -> u16 {
     }
 }
 
-/// Encode a key press for the program in the terminal; `None` for keys with no key code.
-pub fn encode(k: &Keystroke) -> Option<Vec<u8>> {
+/// Text is delivered by the OS input handler, with its layout, Caps Lock and composition.
+/// Only encode physical keys and shortcuts that weren't translated to printable text.
+pub fn encode(k: &Keystroke, prefer_character_input: bool) -> Option<Vec<u8>> {
+    if k.key_char.is_some() && ((!k.modifiers.control && !k.modifiers.alt)
+        || (k.modifiers.control && k.modifiers.alt && prefer_character_input)) {
+        return None;
+    }
     let (vk, base, enhanced) = virtual_key(&k.key)?;
     let m = &k.modifiers;
     let mut state = 0;
@@ -106,7 +111,18 @@ mod tests {
     use super::*;
 
     fn keys(text: &'static str) -> String {
-        String::from_utf8(encode(&Keystroke::parse(text).unwrap()).unwrap()).unwrap()
+        String::from_utf8(encode(&Keystroke::parse(text).unwrap(), false).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn translated_text_is_not_sent_again_as_a_physical_key() {
+        for (physical, typed, prefer_text) in [
+            ("a", "A", false), ("shift-a", "a", false), ("ctrl-alt-q", "@", true),
+        ] {
+            let mut key = Keystroke::parse(physical).unwrap();
+            key.key_char = Some(typed.into());
+            assert!(encode(&key, prefer_text).is_none());
+        }
     }
 
     #[test]
@@ -119,6 +135,6 @@ mod tests {
         assert_eq!(keys("ctrl-left"), "\x1b[37;75;0;1;264;1_\x1b[37;75;0;0;264;1_");
         assert_eq!(keys("ctrl-space"), "\x1b[32;57;0;1;8;1_\x1b[32;57;0;0;8;1_");
         assert_eq!(keys("f5"), "\x1b[116;63;0;1;0;1_\x1b[116;63;0;0;0;1_");
-        assert!(encode(&Keystroke::parse("ctrl-shift-t").unwrap()).is_some());
+        assert!(encode(&Keystroke::parse("ctrl-shift-t").unwrap(), false).is_some());
     }
 }

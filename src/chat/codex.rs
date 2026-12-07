@@ -1,6 +1,7 @@
 use super::{Action, Choice, Event, Kind, Setting, Wire, usage};
 use serde_json::{Value, json};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::path::Path;
 
 mod output;
@@ -256,8 +257,14 @@ impl Driver {
     }
 
     fn observe_turn(&mut self, turn: &Value, io: &mut Wire) {
-        if self.turn.is_none() && let Some(id) = turn["id"].as_str() {
+        if self.turn.is_none() && let Some(id) = turn["id"].as_str()
+            && !id.trim().is_empty() && Some(id) != self.last_turn.as_deref()
+        {
             self.turn = Some(id.into());
+            if std::mem::take(&mut self.starting) {
+                io.emit(Event::SendAccepted);
+            }
+            io.emit(Event::Busy(true));
             self.progress.start_turn(io);
             if self.cancel {
                 self.interrupt(io);
@@ -350,9 +357,13 @@ impl super::Protocol for Driver {
                     p["sandboxPolicy"] = json!({"type":"workspaceWrite","writableRoots":[],"networkAccess":false,"excludeTmpdirEnvVar":true,"excludeSlashTmp":true});
                 }
                 self.rpc("turn/start", p, io);
-                self.starting = true;
-                io.emit(Event::SendAccepted);
-                io.emit(Event::Busy(true));
+                if io.failure.is_some() || io.closed {
+                    self.pending.remove(&self.seq);
+                    io.emit(Event::SendRejected);
+                    io.emit(Event::Busy(false));
+                } else {
+                    self.starting = true;
+                }
             }
             Action::Send(_) => {
                 text(
@@ -363,7 +374,7 @@ impl super::Protocol for Driver {
                     false,
                 );
                 io.emit(Event::SendRejected);
-                io.emit(Event::Busy(self.starting || self.turn.is_some()));
+                io.emit(Event::Busy(self.turn.is_some()));
             }
             Action::Cancel => {
                 if !self.cancel && (self.starting || self.turn.is_some()) {
@@ -416,17 +427,18 @@ impl super::Protocol for Driver {
             }
         }
     }
-    fn frame(&mut self, v: Value, io: &mut Wire) {
-        if let Some(method) = v["method"].as_str() {
-            let p = &v["params"];
+    fn frame(&mut self, mut v: Value, io: &mut Wire) {
+        if v["method"].is_string() {
+            let mut p = v["params"].take();
+            let method = s(&v, "method");
             if !v["id"].is_null() {
-                self.request(method, &v["id"], p, io);
+                self.request(method, &v["id"], &p, io);
             } else if method == "thread/started" {
-                self.progress.child_started(&p["thread"], &self.thread, io);
+                self.progress.child_started(&p["thread"], &self.thread, self.turn.as_deref().or(self.last_turn.as_deref()), io);
             } else if method == "thread/status/changed" {
-                self.progress.child_status(s(p, "threadId"), &p["status"], io);
+                self.progress.child_status(s(&p, "threadId"), &p["status"], self.turn.as_deref(), io);
             } else if p["threadId"].as_str().is_none_or(|id| id == self.thread) {
-                self.notice(method, p, io);
+                self.notice(method, &mut p, io);
             }
             return;
         }
@@ -453,9 +465,10 @@ impl super::Protocol for Driver {
             } else {
                 text(io, Kind::Error, format!("rpc-{id}"), message, false);
             }
-            if method == "turn/start" {
+            if method == "turn/start" && self.starting {
                 self.starting = false;
                 self.cancel = false;
+                io.emit(Event::SendRejected);
                 io.emit(Event::Busy(false));
             } else if method == "turn/interrupt" {
                 self.cancel = false;
@@ -538,9 +551,9 @@ impl super::Protocol for Driver {
                 io.emit(Event::Options(self.settings()));
             }
             "turn/start" if self.starting => {
-                self.starting = false;
                 self.observe_turn(&r["turn"], io);
                 if self.turn.is_none() {
+                    self.starting = false;
                     self.cancel = false;
                     text(
                         io,
@@ -549,6 +562,7 @@ impl super::Protocol for Driver {
                         "O Codex não retornou o identificador do turno.".into(),
                         false,
                     );
+                    io.emit(Event::SendRejected);
                     io.emit(Event::Busy(false));
                 }
             }
@@ -558,17 +572,17 @@ impl super::Protocol for Driver {
 }
 
 impl Driver {
-    fn notice(&mut self, method: &str, p: &Value, io: &mut Wire) {
+    fn notice(&mut self, method: &str, p: &mut Value, io: &mut Wire) {
         let is_current = !self.thread.is_empty()
             && p["threadId"].as_str() == Some(self.thread.as_str())
             && self.turn.as_deref().is_some_and(|turn| p["turnId"] == turn);
         if matches!(method, "item/started" | "item/completed") && p["item"]["type"] == "subAgentActivity" {
             // Children can finish asynchronously after the parent turn stops. Do
             // not feed their activity into answer detection or reopen the turn.
-            if p["threadId"] == self.thread.as_str() && p["turnId"].is_string() {
+            if p["threadId"] == self.thread.as_str() && let Some(turn) = p["turnId"].as_str() {
                 let just_finished = self.turn.is_none()
                     && self.last_turn.as_deref().is_some_and(|turn| p["turnId"] == turn);
-                self.progress.activity(&p["item"], &self.thread, progress::item_time(p), is_current || just_finished, io);
+                self.progress.activity(&p["item"], &self.thread, turn, progress::item_time(p), is_current || just_finished, io);
             }
             return;
         }
@@ -643,10 +657,9 @@ impl Driver {
                 false,
             ),
             "turn/started" if p["threadId"] == self.thread.as_str()
-                && p["turn"]["id"].as_str().is_some_and(|id| Some(id) != self.last_turn.as_deref())
+                && !self.thread.is_empty()
                 && p["turn"]["status"].as_str().is_none_or(|status| status == "inProgress") => {
                 self.observe_turn(&p["turn"], io);
-                io.emit(Event::Busy(true));
             }
             "turn/completed" => {
                 if let Some(e) = p["turn"]["error"]["message"].as_str() {
@@ -679,7 +692,7 @@ impl Driver {
                     s(&p["error"], "message").into(),
                     false,
                 );
-                if p["willRetry"] == false && self.turn.as_deref() == p["turnId"].as_str() {
+                if p["willRetry"] == false && self.turn.as_deref().is_some_and(|id| p["turnId"] == id) {
                     self.finish(io);
                 }
             }
@@ -729,7 +742,7 @@ impl Driver {
                 let item = &p["item"];
                 if self.turn.is_some() {
                     if is_current && item["type"] == "collabAgentToolCall" {
-                        self.progress.collab(item, &self.thread, progress::item_time(p), io);
+                        self.progress.collab(item, &self.thread, s(p, "turnId"), progress::item_time(p), io);
                     }
                     self.observe_item(item, method == "item/started");
                 }
@@ -752,7 +765,9 @@ impl Driver {
                     self.output.reasoning_item(item, method == "item/completed", io);
                     return;
                 }
-                render_item(item, io);
+                if let Some(item) = p.get_mut("item") {
+                    render_item(item, io);
+                }
             }
             _ => {}
         }
@@ -774,7 +789,10 @@ impl Driver {
     }
 }
 
-fn render_item(item: &Value, io: &mut Wire) {
+fn render_item(item: &mut Value, io: &mut Wire) {
+    if matches!(s(item, "type"), "mcpToolCall" | "dynamicToolCall") {
+        output::omit_media(item);
+    }
     let id = s(item, "id");
     let ty = s(item, "type");
     match ty {
@@ -841,8 +859,7 @@ fn render_item(item: &Value, io: &mut Wire) {
                 "agentsStates",
             ] {
                 if !item[key].is_null() {
-                    label.push('\n');
-                    label.push_str(&item[key].to_string());
+                    let _ = write!(label, "\n{}", item[key]);
                 }
             }
             text(io, Kind::Tool, id.into(), label, false);

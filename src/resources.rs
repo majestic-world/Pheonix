@@ -40,8 +40,8 @@ impl ResourceManager {
     pub(super) fn refresh(&mut self, cx: &mut Context<Self>) {
         if self.loading { return; }
         let Some(owner) = self.owner.upgrade() else { return };
-        let roots = owner.read(cx).live_sessions(cx).filter_map(|(folder, id, tool, pid)| {
-            Some(TerminalRoot { id, pid: pid?, folder: folder.to_owned(), tool })
+        let roots = owner.read(cx).session_jobs(cx).map(|(folder, id, tool, job, live)| {
+            (TerminalRoot { id, folder: folder.to_owned(), tool }, job.clone(), live)
         }).collect();
         self.loading = true;
         let mut sampler = std::mem::take(&mut self.sampler);

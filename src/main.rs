@@ -64,10 +64,7 @@ struct Phoenix {
     composing: String,
     origin: Point<Pixels>,
     advance: f32,
-    /// The file or folder path under the pointer while Ctrl is held.
-    link: Option<surface::Link>,
-    /// The tab and cell `link` was last looked up for.
-    link_cell: Option<(u64, alacritty_terminal::index::Point)>,
+    terminal_links: surface::TerminalLinks,
     prefs: workspace::Preferences,
     tabs: Vec<tabs::Tab>,
     parked: BTreeMap<PathBuf, tabs::ProjectTabs>,
@@ -82,6 +79,8 @@ struct Phoenix {
     shells: Option<Vec<shell::Installed>>,
     notice: String,
     review: Option<Entity<review::Review>>,
+    parked_reviews: HashMap<PathBuf, Entity<review::Review>>,
+    git_results: HashMap<PathBuf, String>,
     explorer: Option<Entity<explorer::Explorer>>,
     context_folder: Option<PathBuf>,
     show_nav: Option<bool>,
@@ -106,7 +105,7 @@ impl Phoenix {
                 .ancestors()
                 .any(|a| same_file::is_same_file(a, p).unwrap_or(true))
         }) {
-            self.notice = "Worktree removal in progress".into();
+            self.notice = "Aguarde a remoção da worktree.".into();
             cx.notify();
             return;
         }
@@ -170,10 +169,14 @@ impl Phoenix {
                 self.tabs.push(tabs::Tab::terminal(id, name, session));
                 w.focus(&self.focus, cx);
                 cx.spawn(async move |this, cx| {
+                    let mut announced_exit = false;
                     while updates.recv().await.is_ok() {
                         if this
                             .update(cx, |v, cx| {
-                                if v.active == id || exit.lock().unwrap().is_some() {
+                                let visible = v.active == id && !v.settings && !v.launcher_open;
+                                let just_exited = !announced_exit && exit.lock().unwrap().is_some();
+                                announced_exit |= just_exited;
+                                if visible || just_exited {
                                     cx.notify();
                                 }
                             })
@@ -197,10 +200,6 @@ impl Phoenix {
         }
         let k = &event.keystroke;
         let m = &k.modifiers;
-        // Plain and AltGr characters arrive as text input; Ctrl or Alt combinations are keys.
-        if event.prefer_character_input && k.key_char.is_some() && m.control == m.alt {
-            return;
-        }
         if m.control
             && !m.alt
             && !m.shift
@@ -254,16 +253,11 @@ impl Phoenix {
         }
         let bytes = match text {
             Some(text) => {
-                let text = text.replace("\r\n", "\n");
-                let mode = *s.grid.lock().unwrap().mode();
-                if mode.contains(TermMode::BRACKETED_PASTE) {
-                    format!("\x1b[200~{}\x1b[201~", text.replace('\x1b', "")).into_bytes()
-                } else {
-                    text.replace('\n', "\r").into_bytes()
-                }
+                let bracketed = s.grid.lock().unwrap().mode().contains(TermMode::BRACKETED_PASTE);
+                paste::terminal_bytes(&text, bracketed)
             }
             // Unhandled clipboard formats leave the shortcut to the foreground program.
-            None => match keys::encode(k) {
+            None => match keys::encode(k, event.prefer_character_input) {
                 Some(bytes) => bytes,
                 None => return,
             },
@@ -274,6 +268,7 @@ impl Phoenix {
 }
 impl Render for Phoenix {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.hover_link(window.mouse_position(), window.modifiers().control, cx);
         self.render_workspace(window, cx)
             .track_focus(&self.workspace_focus)
             .on_key_down(cx.listener(|v, e: &KeyDownEvent, w, cx| {
@@ -306,6 +301,18 @@ impl Render for Phoenix {
     }
 }
 fn main() {
+    let _profile_lock = match workspace::Preferences::lock_profile() {
+        Ok(lock) => lock,
+        Err(error) => {
+            rfd::MessageDialog::new()
+                .set_title("Phoenix IDE")
+                .set_level(rfd::MessageLevel::Error)
+                .set_description(format!("Não foi possível abrir este perfil de forma exclusiva. Feche outras instâncias do Phoenix que usam o mesmo perfil e tente novamente.\n\n{error:#}"))
+                .show();
+            return;
+        }
+    };
+    session::initialize_environment();
     gpui_platform::application()
         .with_assets(gpui_kit::assets::AllAssets)
         .run(|cx| {
@@ -313,7 +320,7 @@ fn main() {
             cx.set_global(modal::Modal::default());
             let loaded = workspace::Preferences::load();
             let notice = loaded.as_ref().err()
-                .map(|error| format!("Preferences unavailable: {error}"))
+                .map(|error| format!("Preferências indisponíveis: {error}"))
                 .unwrap_or_default();
             let prefs = loaded.unwrap_or_default();
             prefs.apply_appearance(cx);
@@ -371,6 +378,8 @@ fn main() {
                             .unwrap_or_else(|| std::env::current_dir().unwrap_or_default()),
                         prefs,
                         review: None,
+                        parked_reviews: HashMap::new(),
+                        git_results: HashMap::new(),
                         explorer: None,
                         context_folder: None,
                         show_nav: None,
@@ -393,8 +402,7 @@ fn main() {
                         composing: String::new(),
                         origin: Point::default(),
                         advance: 8.,
-                        link: None,
-                        link_cell: None,
+                        terminal_links: surface::TerminalLinks::default(),
                     };
                     phoenix.load_all_trees(cx);
                     phoenix
