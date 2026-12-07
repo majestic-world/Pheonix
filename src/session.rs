@@ -186,12 +186,35 @@ impl Drop for Session {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use alacritty_terminal::{event::VoidListener, index::{Column, Line, Point}};
     use std::{fs, time::{Duration, Instant}};
     use windows::Win32::{
         Foundation::{HANDLE, WAIT_OBJECT_0},
         System::Threading::{OpenProcess, PROCESS_SYNCHRONIZE, WaitForSingleObject},
     };
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+    #[test]
+    fn emoji_rows_keep_their_border_column_and_copy_the_whole_cluster() {
+        let at = |row, col| Point::new(Line(row), Column(col));
+        let mut term = Term::new(Config::default(), &Size(8, 4), VoidListener);
+        let mut parser: Processor = Processor::new();
+        // Separate PTY reads even in the middle of UTF-8; SGR between the gear
+        // and VS16 must not split them into unrelated cells.
+        for byte in "│⚙\x1b[32m\u{fe0f}\x1b[0m  │\r\n│👩‍💻  │\r\n╰────╯".bytes() {
+            parser.advance(&mut term, &[byte]);
+        }
+        for (row, edge) in [(0, '│'), (1, '│'), (2, '╯')] {
+            assert_eq!(term.grid()[at(row, 5)].c, edge);
+        }
+        assert_eq!(term.bounds_to_string(at(0, 2), at(0, 2)), "⚙️");
+        assert_eq!(term.bounds_to_string(at(1, 2), at(1, 2)), "👩‍💻");
+
+        // When a narrow character at the margin becomes wide, the entire
+        // cluster wraps. The next glyph follows its spacer, not the old base.
+        parser.advance(&mut term, "\x1b[3;8H⚙️│".as_bytes());
+        assert_eq!(term.bounds_to_string(at(3, 0), at(3, 2)), "⚙️│");
+    }
 
     fn until<T>(mut check: impl FnMut() -> Option<T>) -> T {
         let end = Instant::now() + Duration::from_secs(10);
