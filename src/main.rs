@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod art;
+mod browser;
 mod attention;
 mod changes;
 mod chat;
@@ -62,6 +63,7 @@ enum InspectorMode {
 }
 
 struct Phoenix {
+    browser: Option<std::rc::Rc<browser::Browser>>,
     focus: FocusHandle,
     focused_terminal: Option<u64>,
     directory: PathBuf,
@@ -419,6 +421,7 @@ fn main() {
                     })
                     .detach();
                     let mut phoenix = Phoenix {
+                        browser: None,
                         focus,
                         focused_terminal: None,
                         terminal_focus_on_return: false,

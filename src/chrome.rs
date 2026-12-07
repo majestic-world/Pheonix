@@ -488,7 +488,7 @@ impl Phoenix {
     pub(crate) fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let width = f32::from(w.viewport_size().width);
         let nav = self.show_nav.unwrap_or(width >= 780.);
-        let inspect = self.show_inspector.unwrap_or(width >= 1000.);
+        let inspect = self.browser.is_none() && self.show_inspector.unwrap_or(width >= 1000.);
         let compact = width < 780.;
         if self.context_folder.as_ref() != Some(&self.directory) {
             let previous = self.context_folder.replace(self.directory.clone());
@@ -607,6 +607,16 @@ impl Phoenix {
                     )
                     .child(self.run_button(cx))
                     .child(toolbar_divider())
+                    .child(tool_button("browser", "Navegador do projeto", "icons/globe.svg", self.browser.is_some())
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if v.browser.take().is_none() {
+                                match crate::browser::Browser::open(w, cx) {
+                                    Ok(browser) => v.browser = Some(browser),
+                                    Err(error) => v.notice = format!("Não foi possível abrir o WebView2: {error}"),
+                                }
+                            }
+                            cx.notify();
+                        })))
                     .child(
                         tool_button(
                             "session-chooser",
@@ -725,6 +735,11 @@ impl Phoenix {
             );
         }
         layout = layout.child(center);
+        if let Some(browser) = &self.browser {
+            let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some();
+            layout = layout.child(div().id("project-browser").role(Role::Group).aria_label("Navegador")
+                .w(px((width * 0.35).max(180.))).h_full().flex_none().child(browser.surface(obscured)));
+        }
         if inspect {
             let mut segments = div()
                 .flex_1()
