@@ -190,6 +190,7 @@ fn workspace_tab(
     };
     let tip: SharedString = tip.into();
     let unsaved = matches!(&tab.content, Content::File { view, .. } if view.read(cx).dirty());
+    let tab_radius = px(4.);
     div()
         .id(("tab", id))
         .h(px(32.))
@@ -198,7 +199,7 @@ fn workspace_tab(
         .flex()
         .items_center()
         .pr(px(4.))
-        .rounded(px(8.))
+        .rounded(tab_radius)
         .when(selected, |d| d.bg(rgb(palette().selected)))
         .when(!selected, |d| d.hover(|d| d.bg(rgb(palette().raised))))
         .child(
@@ -216,7 +217,7 @@ fn workspace_tab(
                 .pl(px(10.))
                 .pr(px(6.))
                 .gap(px(7.))
-                .rounded_l(px(8.))
+                .rounded_l(tab_radius)
                 .cursor_pointer()
                 .text_color(rgb(if selected { palette().text } else { palette().muted }))
                 .focus_visible(|d| d.bg(rgb(palette().focus)))
