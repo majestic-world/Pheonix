@@ -213,6 +213,17 @@ impl Phoenix {
             session.report_focus(true);
         }
     }
+    /// Give the terminal keyboard focus as the window comes back, when it held focus on leaving
+    /// or nothing else claims it. Overlays and other focused controls keep theirs.
+    pub(crate) fn restore_terminal_focus(&mut self, window: &mut Window, cx: &mut App) {
+        let unclaimed = self.terminal_focus_on_return
+            || window.focused(cx).is_none_or(|focused| focused == self.workspace_focus);
+        let visible = self.session().is_some() && !self.settings && !self.launcher_open
+            && self.creator.is_none() && self.resources.is_none() && !crate::modal::is_open(cx);
+        if unclaimed && visible {
+            window.focus(&self.focus, cx);
+        }
+    }
     pub(crate) fn tab_groups(&self) -> impl Iterator<Item = (&Path, &[Tab])> {
         std::iter::once((self.directory.as_path(), self.tabs.as_slice()))
             .chain(self.parked.iter().map(|(dir, group)| (dir.as_path(), group.items.as_slice())))

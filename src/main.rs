@@ -97,6 +97,8 @@ struct Phoenix {
     /// Last worktree listing per project, or why Git could not list it.
     project_trees: HashMap<PathBuf, worktrees::ProjectListing>,
     launcher_open: bool,
+    /// Whether the terminal held keyboard focus when the window was last deactivated.
+    terminal_focus_on_return: bool,
     removing: Option<PathBuf>,
 }
 impl Phoenix {
@@ -392,15 +394,19 @@ fn main() {
                     });
                     // Worktrees created or removed outside the IDE show up on return.
                     cx.observe_window_activation(window, |v: &mut Phoenix, w, cx| {
-                        v.sync_terminal_focus(w);
                         if w.is_window_active() {
+                            v.restore_terminal_focus(w, cx);
                             v.load_all_trees(cx);
+                        } else {
+                            v.terminal_focus_on_return = v.focus.is_focused(w);
                         }
+                        v.sync_terminal_focus(w);
                     })
                     .detach();
                     let mut phoenix = Phoenix {
                         focus,
                         focused_terminal: None,
+                        terminal_focus_on_return: false,
                         workspace_focus,
                         removing: None,
                         directory: prefs
