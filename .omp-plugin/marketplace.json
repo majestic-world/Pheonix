@@ -1,0 +1,18 @@
+{
+  "name": "phoenix",
+  "owner": { "name": "majestic-world" },
+  "plugins": [
+    {
+      "name": "phoenix-endpoint",
+      "source": "./omp-extensions/phoenix-endpoint",
+      "version": "1.0.0",
+      "description": "Gerencia provedores e modelos pelo comando /endpoint."
+    },
+    {
+      "name": "phoenix-turn-time",
+      "source": "./omp-extensions/phoenix-turn-time",
+      "version": "1.0.0",
+      "description": "Mostra a duração e o uso de tokens ao final de cada turno."
+    }
+  ]
+}
