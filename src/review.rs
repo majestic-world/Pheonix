@@ -1506,7 +1506,6 @@ impl Review {
         let idle = tracked && repo.ahead == 0 && repo.behind == 0;
         let pulls = tracked && repo.ahead == 0 && repo.behind > 0;
         let enabled = !idle && !self.busy;
-        let text = if self.busy { "Sincronizando…" } else { label };
         let main = div()
             .id("push")
             .role(Role::Button)
@@ -1538,12 +1537,12 @@ impl Review {
                     .size(px(14.))
                     .text_color(rgb(if enabled { palette().muted } else { palette().faint })),
             )
-            .child(text)
-            .when(enabled && !pulls && tracked && repo.ahead > 0, |d| {
+            .child(label)
+            .when(tracked && repo.ahead > 0, |d| {
                 d.child(
                     div()
                         .text_size(px(12.))
-                        .text_color(rgb(palette().unpushed))
+                        .text_color(rgb(if enabled { palette().unpushed } else { palette().faint }))
                         .child(format!("↑{}", repo.ahead)),
                 )
             });
