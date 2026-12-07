@@ -1309,7 +1309,6 @@ impl Review {
                 )
             }
         };
-        let root: SharedString = repo.root.display().to_string().into();
         div()
             .flex_none()
             .flex()
@@ -1333,10 +1332,6 @@ impl Review {
                         div().flex_1().min_w_0().child(
                             copyable("git-branch", repo.branch.clone(), self.copied)
                                 .aria_label(format!("Copiar o nome da branch {}", repo.branch))
-                                .tooltip(move |w, cx| {
-                                    Tooltip::new(format!("{root}\nClique para copiar o nome da branch"))
-                                        .build(w, cx)
-                                })
                                 .on_click(cx.listener(|v, _, _, cx| {
                                     let Some(branch) = v.repo.as_ref().map(|r| r.branch.clone()) else {
                                         return;
