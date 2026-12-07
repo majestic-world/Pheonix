@@ -632,7 +632,7 @@ impl Phoenix {
                         div()
                             .text_size(px(12.))
                             .text_color(rgb(palette().faint))
-                            .child(format!("Projeto: {}", folder_name(&c.project))),
+                            .child(format!("Projeto: {}", self.prefs.project_name(&c.project))),
                     ),
             )
             .child(close);

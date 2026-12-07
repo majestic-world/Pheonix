@@ -18,6 +18,8 @@ use std::{
     sync::LazyLock,
 };
 
+mod groups;
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -44,6 +46,15 @@ pub struct Preferences {
     /// Colors the user picked for projects, as `0xRRGGBB`; others use the theme's accent.
     #[serde(skip_serializing_if = "BTreeMap::is_empty")]
     pub project_colors: BTreeMap<PathBuf, u32>,
+    /// Names the user gave projects in the rail; their folders keep their own.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_names: BTreeMap<PathBuf, String>,
+    /// Rail groups of projects, in the order they show; names are unique in any case.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub workspaces: Vec<String>,
+    /// The workspace each grouped project is in; the rest show at the rail's root.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub project_workspaces: BTreeMap<PathBuf, String>,
 }
 
 impl Default for Preferences {
@@ -62,6 +73,9 @@ impl Default for Preferences {
             worktree_root: None,
             powershell: None,
             project_colors: BTreeMap::new(),
+            project_names: BTreeMap::new(),
+            workspaces: Vec::new(),
+            project_workspaces: BTreeMap::new(),
         }
     }
 }
@@ -153,6 +167,36 @@ impl Preferences {
                 latest.clone_from(mine);
             }
         }
+        /// Items keep this window's order unless another window changed the list too.
+        fn list<T: PartialEq + Clone>(mine: &[T], base: &[T], latest: &mut Vec<T>) {
+            if latest == base {
+                *latest = mine.to_vec();
+                return;
+            }
+            latest.retain(|item| mine.contains(item) || !base.contains(item));
+            for item in mine {
+                if !base.contains(item) && !latest.contains(item) {
+                    latest.push(item.clone());
+                }
+            }
+        }
+        fn entries<K: Ord + Clone, V: PartialEq + Clone>(
+            mine: &BTreeMap<K, V>,
+            base: &BTreeMap<K, V>,
+            latest: &mut BTreeMap<K, V>,
+        ) {
+            for key in mine.keys().chain(base.keys()) {
+                match mine.get(key) {
+                    value if value == base.get(key) => {}
+                    Some(value) => {
+                        latest.insert(key.clone(), value.clone());
+                    }
+                    None => {
+                        latest.remove(key);
+                    }
+                }
+            }
+        }
         // Destructured so that a new field fails to compile until it merges here.
         let Self {
             folders,
@@ -168,13 +212,11 @@ impl Preferences {
             worktree_root,
             powershell,
             project_colors,
+            project_names,
+            workspaces,
+            project_workspaces,
         } = self;
-        latest.folders.retain(|f| folders.contains(f) || !base.folders.contains(f));
-        for folder in folders {
-            if !base.folders.contains(folder) && !latest.folders.contains(folder) {
-                latest.folders.push(folder.clone());
-            }
-        }
+        list(folders, &base.folders, &mut latest.folders);
         field(current, &base.current, &mut latest.current);
         field(agent_chat, &base.agent_chat, &mut latest.agent_chat);
         field(inspector_mode, &base.inspector_mode, &mut latest.inspector_mode);
@@ -193,17 +235,10 @@ impl Preferences {
         }
         field(worktree_root, &base.worktree_root, &mut latest.worktree_root);
         field(powershell, &base.powershell, &mut latest.powershell);
-        for root in project_colors.keys().chain(base.project_colors.keys()) {
-            match project_colors.get(root) {
-                mine if mine == base.project_colors.get(root) => {}
-                Some(color) => {
-                    latest.project_colors.insert(root.clone(), *color);
-                }
-                None => {
-                    latest.project_colors.remove(root);
-                }
-            }
-        }
+        entries(project_colors, &base.project_colors, &mut latest.project_colors);
+        entries(project_names, &base.project_names, &mut latest.project_names);
+        list(workspaces, &base.workspaces, &mut latest.workspaces);
+        entries(project_workspaces, &base.project_workspaces, &mut latest.project_workspaces);
     }
 }
 
@@ -640,7 +675,7 @@ impl Phoenix {
             return self.forget_project(&root, &folders, w, cx);
         }
         confirm(
-            &format!("Remover {} da lista?", folder_name(&root)),
+            &format!("Remover {} da lista?", self.prefs.project_name(&root)),
             &format!(
                 "Os arquivos do projeto não serão apagados. Isto será perdido:\n{}",
                 losses.join("\n")
@@ -660,6 +695,8 @@ impl Phoenix {
         self.project_trees.remove(root);
         self.collapsed_projects.remove(root);
         self.prefs.project_colors.remove(root);
+        self.prefs.project_names.remove(root);
+        self.prefs.project_workspaces.remove(root);
         self.project_pickers.remove(root);
         self.parked.retain(|dir, _| !inside(dir));
         if inside(&self.directory) {
@@ -775,8 +812,8 @@ impl Phoenix {
         }
         Some((detail.join("\n\n"), !active.is_empty()))
     }
-    /// Ask for a folder and add it to the rail as a project.
-    fn add_project(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+    /// Ask for a folder and add it to the rail as a project, in `workspace` if given.
+    fn add_project(&mut self, workspace: Option<String>, w: &mut Window, cx: &mut Context<Self>) {
         let picker = AsyncFileDialog::new()
             .set_parent(w)
             .set_title("Adicionar projeto local");
@@ -786,6 +823,10 @@ impl Phoenix {
                 let _ = this.update_in(cx, |v, w, cx| {
                     if !v.prefs.folders.contains(&path) {
                         v.prefs.folders.push(path.clone());
+                    }
+                    if let Some(name) = workspace.filter(|name| v.prefs.workspaces.contains(name)) {
+                        v.prefs.move_project(&path, Some(&name));
+                        v.collapsed_workspaces.remove(&name);
                     }
                     v.load_trees(path.clone(), cx);
                     v.choose(path, w, cx);
@@ -809,17 +850,21 @@ impl Phoenix {
         let collapse = tool("collapse-all", "Recolher todos", "icons/chevrons-down-up.svg").on_click(
             cx.listener(|v, _, _, cx| {
                 v.collapsed_projects.extend(v.prefs.folders.iter().cloned());
+                v.collapsed_workspaces.extend(v.prefs.workspaces.iter().cloned());
                 cx.notify();
             }),
         );
         let expand = tool("expand-all", "Expandir todos", "icons/chevrons-up-down.svg").on_click(
             cx.listener(|v, _, _, cx| {
                 v.collapsed_projects.clear();
+                v.collapsed_workspaces.clear();
                 cx.notify();
             }),
         );
+        let group = tool("add-workspace", "Novo workspace", "icons/layers-plus.svg")
+            .on_click(cx.listener(|v, _, w, cx| v.ask_new_workspace(None, w, cx)));
         let add = tool("add", "Adicionar projeto", "icons/plus.svg")
-            .on_click(cx.listener(|v, _, w, cx| v.add_project(w, cx)));
+            .on_click(cx.listener(|v, _, w, cx| v.add_project(None, w, cx)));
         let mut projects = div().flex().flex_col().gap(px(14.)).child(
             div()
                 .flex()
@@ -828,7 +873,9 @@ impl Phoenix {
                 .pl(px(10.))
                 .pr(px(4.))
                 .child(section_title("Projetos"))
-                .child(div().flex().items_center().gap(px(2.)).child(collapse).child(expand).child(add)),
+                .child(
+                    div().flex().items_center().gap(px(2.)).child(collapse).child(expand).child(group).child(add),
+                ),
         );
         if self.prefs.folders.is_empty() {
             projects = projects.child(
@@ -840,7 +887,7 @@ impl Phoenix {
                     .rounded(px(7.))
                     .text_size(px(13.))
                     .text_color(rgb(palette().muted))
-                    .on_click(cx.listener(|v, _, w, cx| v.add_project(w, cx)))
+                    .on_click(cx.listener(|v, _, w, cx| v.add_project(None, w, cx)))
                     .child(
                         div()
                             .size(px(22.))
@@ -865,8 +912,13 @@ impl Phoenix {
         for (dir, ..) in self.live_sessions(cx) {
             *running.entry(dir).or_default() += 1;
         }
+        for (k, name) in self.prefs.workspaces.iter().enumerate() {
+            projects = projects.child(self.workspace_group(k, name, &running, cx));
+        }
         for (i, root) in self.prefs.folders.iter().enumerate() {
-            projects = projects.child(self.project_group(i, root, &running, cx));
+            if self.prefs.workspace_of(root).is_none() {
+                projects = projects.child(self.project_group(i, root, &running, cx));
+            }
         }
         // Open folders outside every project's worktrees still get a row.
         let listed: Vec<&Path> = self
@@ -897,6 +949,11 @@ impl Phoenix {
         projects
     }
 
+    /// A project's worktrees as last listed; `None` for a folder without Git.
+    fn known_trees(&self, root: &Path) -> Option<&[crate::worktrees::Tree]> {
+        self.project_trees.get(root).map(|listing| listing.trees.as_slice()).filter(|trees| !trees.is_empty())
+    }
+
     /// A project header (collapses its rows; `+` creates a worktree) and its worktrees,
     /// each opening its own folder. A folder without Git is its single row.
     fn project_group(
@@ -906,13 +963,14 @@ impl Phoenix {
         running: &HashMap<&Path, usize>,
         cx: &Context<Self>,
     ) -> Div {
-        let name = folder_name(root);
+        let name = self.prefs.project_name(root);
+        let renamed = self.prefs.project_names.contains_key(root);
         let open = !self.collapsed_projects.contains(root);
-        let trees = self.project_trees.get(root).map(|listing| &listing.trees).filter(|trees| !trees.is_empty());
+        let trees = self.known_trees(root);
         let tint = self.project_color(root);
         // The project holds the open folder, and how many sessions run in its folders.
         let (mut active, mut live) = (false, 0);
-        for (path, _) in project_places(root, trees.map(Vec::as_slice)) {
+        for (path, _) in project_places(root, trees) {
             active |= path == self.directory;
             live += running.get(path).copied().unwrap_or(0);
         }
@@ -983,6 +1041,11 @@ impl Phoenix {
                     .text_color(rgb(if active { palette().text } else { palette().muted }))
                     .child(name.clone()),
             )
+            // A renamed project no longer shows its folder; the tooltip does.
+            .when(renamed, |r| {
+                let folder: SharedString = format!("Pasta: {}", root.display()).into();
+                r.tooltip(move |w, cx| Tooltip::new(folder.clone()).build(w, cx))
+            })
             // Collapsed rows hide their sessions, so the header carries the total.
             .when(!open && live > 0, |r| r.child(live_count(live)))
             .when(trees.is_some(), |r| {
@@ -1021,6 +1084,9 @@ impl Phoenix {
         let header = header.context_menu({
             let (this, root, git) = (cx.weak_entity(), root.to_path_buf(), trees.is_some());
             let custom = self.prefs.project_colors.contains_key(root.as_path());
+            let current = self.prefs.workspace_of(&root).map(str::to_owned);
+            let targets: Vec<String> =
+                self.prefs.workspaces.iter().filter(|w| Some(*w) != current.as_ref()).cloned().collect();
             move |menu: PopupMenu, _, _| {
                 let item = |label: &'static str,
                             glyph: &'static str,
@@ -1044,6 +1110,20 @@ impl Phoenix {
                     menu
                 };
                 menu.item(item(
+                    "Renomear…",
+                    "icons/pencil.svg",
+                    Entry::Normal,
+                    Box::new(|v, root, w, cx| v.ask_project_name(root.to_path_buf(), w, cx)),
+                ))
+                .when(renamed, |menu| {
+                    menu.item(item(
+                        "Restaurar nome da pasta",
+                        "icons/rotate-ccw.svg",
+                        Entry::Normal,
+                        Box::new(|v, root, _, cx| v.restore_project_name(root, cx)),
+                    ))
+                })
+                .item(item(
                     "Mostrar no Explorador",
                     "icons/folder-open.svg",
                     Entry::Normal,
@@ -1086,6 +1166,33 @@ impl Phoenix {
                     ))
                 })
                 .separator()
+                .label("Mover para")
+                .map(|mut menu| {
+                    for target in &targets {
+                        let (this, root, target) = (this.clone(), root.clone(), target.clone());
+                        menu = menu.item(menu_entry(target.clone(), "icons/layers.svg", Entry::Normal).on_click(
+                            move |_, _, cx| {
+                                let _ = this.update(cx, |v, cx| v.move_project(&root, Some(&target), cx));
+                            },
+                        ));
+                    }
+                    menu
+                })
+                .when(current.is_some(), |menu| {
+                    menu.item(item(
+                        "Raiz da lista",
+                        "icons/folder-output.svg",
+                        Entry::Normal,
+                        Box::new(|v, root, _, cx| v.move_project(root, None, cx)),
+                    ))
+                })
+                .item(item(
+                    "Novo workspace…",
+                    "icons/layers-plus.svg",
+                    Entry::Normal,
+                    Box::new(|v, root, w, cx| v.ask_new_workspace(Some(root.to_path_buf()), w, cx)),
+                ))
+                .separator()
                 .item(item(
                     "Remover da lista",
                     "icons/folder-minus.svg",
@@ -1099,7 +1206,7 @@ impl Phoenix {
             return group;
         }
         let mut rows = div().flex().flex_col().gap(px(1.));
-        for (j, (path, tree)) in project_places(root, trees.map(Vec::as_slice)).enumerate() {
+        for (j, (path, tree)) in project_places(root, trees).enumerate() {
             let place = match tree {
                 None => Place::Root,
                 Some(t) if t.primary => Place::Primary,

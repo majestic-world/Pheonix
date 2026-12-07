@@ -98,6 +98,8 @@ struct Phoenix {
     show_inspector: Option<bool>,
     /// Projects whose worktrees are hidden in the rail; the rest show them.
     collapsed_projects: HashSet<PathBuf>,
+    /// Workspaces whose projects are hidden in the rail, by name.
+    collapsed_workspaces: HashSet<String>,
     /// The open "Criar worktree" dialog.
     creator: Option<worktrees::Creator>,
     /// Last worktree listing per project, or why Git could not list it.
@@ -415,6 +417,7 @@ fn main() {
                         show_nav: None,
                         show_inspector: None,
                         collapsed_projects: HashSet::new(),
+                        collapsed_workspaces: HashSet::new(),
                         creator: None,
                         project_trees: HashMap::new(),
                         launcher_open: false,
