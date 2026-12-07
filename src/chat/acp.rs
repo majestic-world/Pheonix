@@ -334,7 +334,7 @@ impl Driver {
     fn finish_turn(&mut self, unresolved: WorkState, io: &mut Wire) {
         self.cancel_permissions(io);
         if self.prompt == PromptState::AwaitingActivity {
-            io.emit(Event::SendRejected);
+            io.emit(if unresolved == WorkState::Cancelled { Event::SendCancelled } else { Event::SendRejected });
         }
         self.prompt = PromptState::Idle;
         self.cancelling = false;
@@ -433,12 +433,18 @@ impl Driver {
                 };
                 if let Some(error) = failure {
                     self.note(Kind::Error, error, io);
+                    if !self.cancelling && self.prompt == PromptState::Accepted {
+                        io.emit(Event::TurnFailed);
+                    }
                 } else {
                     if matches!(result["stopReason"].as_str(), Some("end_turn" | "max_tokens" | "max_turn_requests")) {
                         self.confirm_prompt(io);
                     }
                     match result["stopReason"].as_str() {
                         Some("end_turn") => {
+                            if !self.cancelling {
+                                io.emit(Event::TurnFinished);
+                            }
                             if !self.cancelling && let Some(key) = self.answer_key.take() {
                                 io.emit(Event::FinalAnswer(key));
                             }
@@ -452,6 +458,11 @@ impl Driver {
                             "O agente ACP encerrou a resposta sem informar o motivo.",
                             io,
                         ),
+                    }
+                    if !self.cancelling && self.prompt == PromptState::Accepted
+                        && !matches!(result["stopReason"].as_str(), Some("end_turn" | "cancelled"))
+                    {
+                        io.emit(Event::TurnFailed);
                     }
                 }
                 self.finish_turn(unresolved, io);

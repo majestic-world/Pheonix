@@ -354,7 +354,7 @@ impl Protocol for Driver {
                 if self.options.observe_fast(&frame) {
                     self.options.publish(io);
                 }
-                if let Some(key) = self.output.result(&mut frame, io)
+                if let Some(key) = self.output.result(&mut frame, self.busy && !self.cancelling, io)
                     && self.busy && !self.cancelling
                 {
                     io.emit(Event::FinalAnswer(key));

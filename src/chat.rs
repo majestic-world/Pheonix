@@ -130,8 +130,12 @@ pub(crate) enum Event {
     /// The adapter accepted the pending user prompt; autonomous turns only emit Busy.
     SendAccepted,
     SendRejected,
+    SendCancelled,
     InterruptRejected,
     Busy(bool),
+    /// Authoritative top-level turn outcome; idle/EOF alone is not success.
+    TurnFinished,
+    TurnFailed,
     /// Key of the top-level assistant answer to a successfully completed turn.
     FinalAnswer(String),
     Text {

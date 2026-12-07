@@ -141,7 +141,7 @@ fn image_capability_controls_entire_ordered_request() {
             ]));
             assert!(peer.drain().is_empty());
             peer.answer(&request, json!({"stopReason":"end_turn"}));
-            assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true), Event::Busy(false)]));
+            assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true), Event::TurnFinished, Event::Busy(false)]));
         } else {
             assert!(peer.wire.test_frames().is_empty());
             assert!(matches!(peer.drain().as_slice(), [Event::Text { kind: Kind::Error, .. }, Event::SendRejected, Event::Busy(false)]));
@@ -408,13 +408,13 @@ fn completion_selects_only_the_last_uninterrupted_answer_of_the_matching_request
     // The stop gesture can arrive before the UI consumes the already queued final answer.
     peer.action(Action::Cancel);
     assert!(peer.wire.test_frames().is_empty());
-    assert!(matches!(peer.drain().as_slice(), [Event::FinalAnswer(k), Event::Busy(false)] if k == key));
+    assert!(matches!(peer.drain().as_slice(), [Event::TurnFinished, Event::FinalAnswer(k), Event::Busy(false)] if k == key));
 
     let third = peer.prompt();
     peer.update("s", say("partial"));
     peer.action(Action::Cancel);
     peer.answer(&third, json!({"stopReason":"end_turn"}));
-    assert!(!peer.drain().iter().any(|e| matches!(e, Event::FinalAnswer(_))));
+    assert!(!peer.drain().iter().any(|e| matches!(e, Event::FinalAnswer(_) | Event::TurnFinished | Event::TurnFailed)));
 }
 
 #[test]
@@ -736,7 +736,7 @@ fn named_thoughts_reusing_a_message_id_do_not_reopen_an_earlier_phase() {
     peer.answer(&prompt, json!({"stopReason":"end_turn"}));
     let events = peer.drain();
     let [Event::SendAccepted, Event::Busy(true), Event::Text { key: first, .. }, Event::Text { key: continuation, .. }, Event::EndThought(end_first),
-        Event::Text { kind: Kind::Assistant, .. }, Event::Text { key: second, .. }, Event::EndThought(end_second),
+        Event::Text { kind: Kind::Assistant, .. }, Event::Text { key: second, .. }, Event::TurnFinished, Event::EndThought(end_second),
         Event::Busy(false)] = events.as_slice() else { panic!("unexpected phases: {events:?}"); };
     assert_eq!(first, continuation);
     assert_eq!(first, end_first);
@@ -838,7 +838,7 @@ fn unrelated_activity_cannot_commit_a_refused_draft() {
     peer.frame(json!({"id":retry["id"],"error":{"code":-32603,"message":"after the reply"}}));
     let events = peer.drain();
     assert!(matches!(events.as_slice(), [Event::SendAccepted, Event::Busy(true), Event::Text {kind:Kind::Assistant,..},
-        Event::Text {kind:Kind::Error,..}, Event::Busy(false)]));
+        Event::Text {kind:Kind::Error,..}, Event::TurnFailed, Event::Busy(false)]));
 }
 
 #[test]
@@ -854,7 +854,7 @@ fn cancelling_before_ack_waits_for_the_rpc_without_consuming_the_draft() {
     assert_eq!(peer.call()["result"]["outcome"]["outcome"], "cancelled");
     assert!(peer.drain().is_empty());
     peer.answer(&call, json!({"stopReason":"cancelled"}));
-    assert!(matches!(peer.drain().as_slice(), [Event::Text {kind:Kind::Info,..}, Event::SendRejected, Event::Busy(false)]));
+    assert!(matches!(peer.drain().as_slice(), [Event::Text {kind:Kind::Info,..}, Event::SendCancelled, Event::Busy(false)]));
     peer.prompt();
     peer.frame(json!({"id":24,"method":"session/request_permission","params":{"sessionId":"s",
         "toolCall":{"toolCallId":"new","title":"Inspect"},"options":[{"optionId":"yes","name":"Yes","kind":"allow_once"}]}}));

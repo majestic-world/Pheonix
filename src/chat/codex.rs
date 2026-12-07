@@ -676,6 +676,13 @@ impl Driver {
                     .as_deref()
                     .is_some_and(|turn| turn == s(&p["turn"], "id"))
                 {
+                    if !self.cancel && p["turn"]["status"] != "interrupted" {
+                        if !p["turn"]["error"].is_null() || p["turn"]["status"] == "failed" {
+                            io.emit(Event::TurnFailed);
+                        } else if p["turn"]["status"] == "completed" {
+                            io.emit(Event::TurnFinished);
+                        }
+                    }
                     if !self.cancel && p["turn"]["status"] == "completed" && p["turn"]["error"].is_null()
                         && let Some(Answer::Final(key) | Answer::Unphased(key)) = self.answer.take()
                     {
@@ -693,6 +700,7 @@ impl Driver {
                     false,
                 );
                 if p["willRetry"] == false && self.turn.as_deref().is_some_and(|id| p["turnId"] == id) {
+                    if !self.cancel { io.emit(Event::TurnFailed); }
                     self.finish(io);
                 }
             }

@@ -769,6 +769,7 @@ fn successful_results_select_top_level_text_or_supply_a_distinct_final_answer() 
             _ => None,
         }).collect();
         assert_eq!(markers, [expected_key]);
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::TurnFinished)).count(), 1);
         assert!(matches!(events.last(), Some(Event::Busy(false))));
         assert!(events.iter().any(|e| matches!(e, Event::Text {kind:Kind::Assistant,key,text,..}
             if key == expected_key && text == body.unwrap_or("top"))));
@@ -792,10 +793,16 @@ fn nested_only_cancelled_aborted_and_failed_results_never_promote_partial_text()
         if cancel {
             d.action(Action::Cancel, &mut io);
         }
+        let interrupted = cancel || result["terminal_reason"] == "aborted_streaming";
+        let failed = result["is_error"] == true || result["stop_reason"] == "max_tokens";
         let mut frame = result;
         frame["type"] = json!("result");
         d.frame(frame, &mut io);
-        assert!(!std::iter::from_fn(|| events.try_recv().ok()).any(|e| matches!(e, Event::FinalAnswer(_))));
+        let batch: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+        assert!(!batch.iter().any(|e| matches!(e, Event::FinalAnswer(_))));
+        assert_eq!(batch.iter().filter(|e| matches!(e, Event::TurnFinished)).count(),
+            usize::from(!interrupted && !failed));
+        assert_eq!(batch.iter().filter(|e| matches!(e, Event::TurnFailed)).count(), usize::from(failed));
     }
 }
 

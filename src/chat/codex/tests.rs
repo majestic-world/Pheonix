@@ -404,6 +404,10 @@ fn only_the_final_agent_item_in_a_successfully_completed_turn_is_copyable() {
             _ => None,
         }).collect();
         assert_eq!(answers.as_slice(), expected.as_slice());
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::TurnFinished)).count(),
+            usize::from(!cancel && status == "completed"));
+        assert_eq!(events.iter().filter(|e| matches!(e, Event::TurnFailed)).count(),
+            usize::from(!cancel && status == "failed"));
         assert!(matches!(events.last(), Some(Event::Busy(false))));
     }
 }
@@ -836,6 +840,7 @@ fn child_activity_can_finish_after_its_parent_without_reopening_or_overwriting_a
     let Event::Worker(w) = events.try_recv().unwrap() else { panic!("child missing") };
     assert_eq!((w.id.as_str(), w.name.as_deref(), w.state), ("worker", Some("Ada"), WorkState::Running));
     d.frame(json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"first","items":[],"status":"completed"}}}), &mut io);
+    assert!(matches!(events.try_recv().unwrap(), Event::TurnFinished));
     assert!(matches!(events.try_recv().unwrap(), Event::Busy(false)));
     d.frame(status("worker", "idle"), &mut io);
     d.frame(activity("interrupted"), &mut io);

@@ -14,6 +14,7 @@ mod tracker;
 mod transcript;
 
 use crate::{
+    attention::{self, Attention},
     chat::{Action, ChatSession, Choice, Event, Kind, process::Job},
     chrome::agent_logo,
     theme::palette,
@@ -141,7 +142,8 @@ impl ChatView {
                     .timer(Duration::from_millis(16))
                     .await;
             }
-            let _ = this.update(cx, |v, cx| {
+            let _ = this.update_in(cx, |v, w, cx| {
+                v.disconnected(w);
                 v.close("A conexão com o agente foi encerrada.".into(), cx)
             });
         });
@@ -181,6 +183,12 @@ impl ChatView {
     }
     pub(crate) fn job(&self) -> &Arc<Job> {
         &self.session.job
+    }
+
+    fn disconnected(&self, w: &Window) {
+        if self.live && !self.cancelling && (self.awaiting_send || self.busy || !self.ready) {
+            attention::notify(w, self.tool, Attention::Failed);
+        }
     }
 
     fn close(&mut self, reason: String, cx: &mut Context<Self>) {
@@ -227,6 +235,7 @@ impl ChatView {
         cx: &mut Context<Self>,
     ) {
         let mut events = events.peekable();
+        let had_questions = !self.questions.is_empty();
         while let Some(event) = events.next() {
             match event {
                 Event::Plan(plan) => {
@@ -300,6 +309,8 @@ impl ChatView {
                 Event::EndThought(key) => self.timeline.end_thought(&key),
                 // Only the adapter knows if cancellation preceded completion on the wire.
                 Event::FinalAnswer(key) => self.timeline.mark_final_answer(&key),
+                Event::TurnFinished => attention::notify(w, self.tool, Attention::Finished),
+                Event::TurnFailed => attention::notify(w, self.tool, Attention::Failed),
                 Event::ImageSupport(supported) => self.image_support = Some(supported),
                 Event::Commands(commands) => self.completion.set_commands(commands),
                 Event::ContextUsage { used, total } => self.context_meter.update(used, total),
@@ -310,7 +321,10 @@ impl ChatView {
                         self.commit_prompt(&text, w, cx);
                     }
                 }
-                Event::SendRejected => {
+                Event::SendRejected | Event::SendCancelled => {
+                    if matches!(event, Event::SendRejected) && self.awaiting_send && !self.cancelling {
+                        attention::notify(w, self.tool, Attention::Failed);
+                    }
                     self.awaiting_send = false;
                     if !self.busy { self.cancelling = false; }
                 }
@@ -369,10 +383,16 @@ impl ChatView {
                 }
                 Event::DismissAsk(id) => self.questions.retain(|q| q.id != id),
                 Event::Closed(reason) => {
+                    self.disconnected(w);
                     self.close(reason, cx);
                     return;
                 }
             }
+        }
+        // Notify once when a batch leaves the user newly blocked, not when it
+        // refreshes an existing question or withdraws one before display.
+        if !had_questions && !self.questions.is_empty() && !self.cancelling {
+            attention::notify(w, self.tool, Attention::Input);
         }
     }
 

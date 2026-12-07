@@ -9,6 +9,7 @@ use gpui::Image;
 use std::cell::RefCell;
 use std::io::{Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
 
@@ -40,11 +41,16 @@ enum Input {
 }
 
 #[derive(Clone)]
-pub struct Replies(mpsc::Sender<Input>);
+pub struct Replies {
+    input: mpsc::Sender<Input>,
+    bell: Arc<AtomicBool>,
+}
 impl EventListener for Replies {
     fn send_event(&self, event: Event) {
-        if let Event::PtyWrite(data) = event {
-            let _ = self.0.send(Input::Bytes(data.into_bytes()));
+        match event {
+            Event::PtyWrite(data) => { let _ = self.input.send(Input::Bytes(data.into_bytes())); }
+            Event::Bell => self.bell.store(true, Ordering::Relaxed),
+            _ => {}
         }
     }
 }
@@ -54,6 +60,7 @@ pub struct Session {
     pub grid: Arc<Mutex<Term<Replies>>>,
     pub exit: Arc<Mutex<Option<String>>>,
     pub updates: async_channel::Receiver<()>,
+    pub bell: Arc<AtomicBool>,
     input: mpsc::Sender<Input>,
     images: RefCell<Vec<TempPath>>,
     master: conpty::Console,
@@ -74,10 +81,11 @@ impl Session {
         let args = full_agent.map_or(&[][..], Agent::full_terminal_args);
         let child = master.spawn(&exe, args, directory, &job, vars)?;
         let (input, rx) = mpsc::channel();
+        let bell = Arc::new(AtomicBool::new(false));
         let grid = Arc::new(Mutex::new(Term::new(
             Config::default(),
             &size,
-            Replies(input.clone()),
+            Replies { input: input.clone(), bell: bell.clone() },
         )));
         let exit = Arc::new(Mutex::new(None));
         let (wake, updates) = async_channel::bounded(1);
@@ -121,6 +129,7 @@ impl Session {
             grid,
             exit,
             updates,
+            bell,
             input,
             images: RefCell::default(),
             master,
@@ -165,6 +174,20 @@ mod tests {
             assert!(Instant::now() < end, "terminal did not report its result");
             thread::sleep(Duration::from_millis(10));
         }
+    }
+
+    #[test]
+    fn a_terminal_bell_requests_attention_but_an_osc_terminator_and_prompt_text_do_not() {
+        let (input, _rx) = mpsc::channel();
+        let bell = Arc::new(AtomicBool::new(false));
+        let mut term = Term::new(Config::default(), &Size(80, 25), Replies { input, bell: bell.clone() });
+        let mut parser: Processor = Processor::new();
+        parser.advance(&mut term, b"Allow? Done!\x1b]0;window title\x07");
+        assert!(!bell.load(Ordering::Relaxed));
+        parser.advance(&mut term, b"\x07\x07");
+        assert!(bell.swap(false, Ordering::Relaxed));
+        parser.advance(&mut term, b"ordinary output");
+        assert!(!bell.load(Ordering::Relaxed));
     }
 
     #[test]

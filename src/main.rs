@@ -1,5 +1,6 @@
 #![windows_subsystem = "windows"]
 mod art;
+mod attention;
 mod changes;
 mod chat;
 mod chat_image;
@@ -177,16 +178,23 @@ impl Phoenix {
                 self.active = id;
                 let updates = session.updates.clone();
                 let exit = session.exit.clone();
+                let bell = session.bell.clone();
                 self.tabs.push(tabs::Tab::terminal(id, name, session));
                 w.focus(&self.focus, cx);
-                cx.spawn(async move |this, cx| {
+                cx.spawn_in(w, async move |this, cx| {
                     let mut announced_exit = false;
                     while updates.recv().await.is_ok() {
                         if this
-                            .update(cx, |v, cx| {
+                            .update_in(cx, |v, window, cx| {
                                 let visible = v.active == id && !v.settings && !v.launcher_open;
                                 let just_exited = !announced_exit && exit.lock().unwrap().is_some();
                                 announced_exit |= just_exited;
+                                let rang = bell.swap(false, std::sync::atomic::Ordering::Relaxed);
+                                if (just_exited || rang) && v.tab_groups().any(|(_, tabs)| tabs.iter().any(|tab| tab.id == id)) {
+                                    // Closing a tab stops its process; that is not an unattended exit.
+                                    let event = if just_exited { attention::Attention::Exited } else { attention::Attention::Bell };
+                                    attention::notify(window, name, event);
+                                }
                                 if visible || just_exited {
                                     cx.notify();
                                 }

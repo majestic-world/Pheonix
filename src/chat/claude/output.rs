@@ -278,7 +278,7 @@ impl Output {
         }
     }
 
-    pub(super) fn result(&mut self, frame: &mut Value, io: &mut Wire) -> Option<String> {
+    pub(super) fn result(&mut self, frame: &mut Value, active: bool, io: &mut Wire) -> Option<String> {
         let terminal = string(frame, "terminal_reason");
         let aborted = terminal.starts_with("aborted") || matches!(terminal, "interrupted" | "cancelled");
         if aborted {
@@ -294,6 +294,9 @@ impl Output {
             && !error
             && terminal != "failed"
             && matches!(frame["stop_reason"].as_str(), None | Some("end_turn" | "stop_sequence"));
+        if active && !aborted {
+            io.emit(if complete { Event::TurnFinished } else { Event::TurnFailed });
+        }
         if !error && let Some((key, body)) = self.answer.take() {
             match frame["result"].as_str() {
                 Some(result) if result == body => return complete.then_some(key),
