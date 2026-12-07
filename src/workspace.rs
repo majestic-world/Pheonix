@@ -370,46 +370,12 @@ fn small_button(id: String, label: String, glyph: &'static str) -> Stateful<Div>
         .child(svg().path(glyph).size(px(14.)).text_color(rgb(palette().muted)))
 }
 
-/// The project's initial on a small tile; the accent marks the project that holds the
-/// open folder.
-fn monogram(name: &str, active: bool) -> Div {
-    let initial: String = name
-        .chars()
-        .find(|c| c.is_alphanumeric())
-        .into_iter()
-        .flat_map(char::to_uppercase)
-        .collect();
-    div()
-        .size(px(22.))
-        .flex_none()
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded(px(6.))
-        .bg(if active { wash(palette().accent, 0.18) } else { wash(palette().text, 0.1) })
-        .text_size(px(11.))
-        .font_weight(FontWeight::SEMIBOLD)
-        .text_color(rgb(if active { palette().accent } else { palette().text }))
-        .child(initial)
-}
-
-/// A worktree row hanging from its project's guide line, which runs down from the
-/// monogram; the open folder's segment takes the accent.
-fn guided(row: Stateful<Div>, selected: bool) -> Div {
-    div()
-        .relative()
-        .pl(px(8.))
-        .py(px(1.))
-        .child(
-            div()
-                .absolute()
-                .top_0()
-                .bottom_0()
-                .left_0()
-                .w(px(1.))
-                .bg(if selected { rgb(palette().accent) } else { wash(palette().text, 0.14) }),
-        )
-        .child(row)
+/// A color per project from the theme's status inks, in list order, so neighboring groups
+/// never share one and each is recognizable at a glance.
+fn project_tint(index: usize) -> u32 {
+    let p = palette();
+    let inks = [p.git_renamed, p.git_added, p.git_conflict, p.git_modified, p.git_deleted];
+    inks[index % inks.len()]
 }
 
 fn described(path: &str, sessions: usize) -> String {
@@ -658,7 +624,7 @@ impl Phoenix {
             )
             .tooltip(|w, cx| Tooltip::new("Adicionar projeto").build(w, cx))
             .on_click(cx.listener(|v, _, w, cx| v.add_project(w, cx)));
-        let mut projects = div().flex().flex_col().gap(px(10.)).child(
+        let mut projects = div().flex().flex_col().gap(px(14.)).child(
             div()
                 .flex()
                 .items_center()
@@ -727,6 +693,7 @@ impl Phoenix {
                 folder_name(path),
                 None,
                 Place::Folder,
+                project_tint(self.prefs.folders.len() + j),
                 &running,
                 cx,
             ));
@@ -746,6 +713,7 @@ impl Phoenix {
         let name = folder_name(root);
         let open = !self.collapsed_projects.contains(root);
         let trees = self.project_trees.get(root).map(|listing| &listing.trees).filter(|trees| !trees.is_empty());
+        let tint = project_tint(i);
         // The project holds the open folder, and how many sessions run in its folders.
         let (mut active, mut live) = (false, 0);
         for (path, _) in project_places(root, trees.map(Vec::as_slice)) {
@@ -758,12 +726,12 @@ impl Phoenix {
             .group(id.clone())
             .aria_expanded(open)
             .w_full()
-            .h(px(32.))
+            .h(px(26.))
             .flex_shrink_0()
-            .gap(px(9.))
+            .gap(px(8.))
             .px(px(8.))
             .rounded(px(7.))
-            .text_size(px(13.))
+            .text_size(px(12.))
             .hover(|s| s.bg(wash(palette().text, 0.06)))
             .on_click(cx.listener(move |v, _, _, cx| {
                 if !v.collapsed_projects.remove(&toggle) {
@@ -771,14 +739,15 @@ impl Phoenix {
                 }
                 cx.notify();
             }))
-            .child(monogram(&name, active))
+            // A colored swatch names the group; the project holding the open folder reads brighter.
+            .child(div().flex_none().size(px(8.)).rounded(px(2.5)).bg(rgb(tint)))
             .child(
                 div()
                     .flex_1()
                     .min_w_0()
                     .truncate()
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(rgb(palette().text))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(rgb(if active { palette().text } else { palette().muted }))
                     .child(name.clone()),
             )
             // Collapsed rows hide their sessions, so the header carries the total.
@@ -868,12 +837,11 @@ impl Phoenix {
                 ))
             }
         });
-        let group = div().flex().flex_col().gap(px(2.)).child(header);
+        let group = div().flex().flex_col().gap(px(1.)).child(header);
         if !open {
             return group;
         }
-        // The guide line sits under the monogram's center: 8px padding + half of 22px.
-        let mut rows = div().flex().flex_col().ml(px(18.5));
+        let mut rows = div().flex().flex_col().gap(px(1.));
         for (j, (path, tree)) in project_places(root, trees.map(Vec::as_slice)).enumerate() {
             let place = match tree {
                 None => Place::Root,
@@ -888,6 +856,7 @@ impl Phoenix {
                 title.clone(),
                 tree.map(|t| t.branch.clone().unwrap_or_else(|| "HEAD destacado".into())),
                 place,
+                tint,
                 running,
                 cx,
             );
@@ -908,7 +877,7 @@ impl Phoenix {
                     })),
                 );
             }
-            rows = rows.child(guided(row, path == self.directory));
+            rows = rows.child(row);
         }
         group.child(rows)
     }
@@ -924,6 +893,7 @@ impl Phoenix {
         name: String,
         branch: Option<String>,
         place: Place,
+        tint: u32,
         running: &HashMap<&Path, usize>,
         cx: &Context<Self>,
     ) -> Stateful<Div> {
@@ -935,9 +905,9 @@ impl Phoenix {
         }
         .into();
         let glyph = match place {
-            Place::Folder => "icons/folder.svg",
-            Place::Root | Place::Primary => "icons/house.svg",
-            Place::Linked => "icons/git-branch.svg",
+            Place::Folder | Place::Root => "icons/folder-closed.svg",
+            Place::Primary => "icons/folder-git-2.svg",
+            Place::Linked => "icons/git-fork.svg",
         };
         let (title, label) = match branch {
             Some(branch) => {
@@ -952,6 +922,7 @@ impl Phoenix {
         let target = path.to_path_buf();
         button(id.clone(), label, palette().raised)
             .group(id)
+            .relative()
             .w_full()
             .h(px(28.))
             .flex_shrink_0()
@@ -959,9 +930,20 @@ impl Phoenix {
             .px(px(8.))
             .rounded(px(7.))
             .text_size(px(13.))
-            .text_color(rgb(if selected { palette().text } else { palette().muted }))
+            .text_color(rgb(palette().text))
             .hover(|s| s.bg(wash(palette().text, 0.06)))
-            .when(selected, |r| r.bg(wash(palette().text, 0.1)))
+            .when(selected, |r| {
+                r.bg(wash(tint, 0.14)).child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(7.))
+                        .bottom(px(7.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(rgb(tint)),
+                )
+            })
             .aria_description(described(&full, sessions))
             .aria_selected(selected)
             .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
@@ -971,7 +953,7 @@ impl Phoenix {
                     .path(glyph)
                     .size(px(13.))
                     .flex_none()
-                    .text_color(rgb(if selected { palette().accent } else { palette().muted })),
+                    .text_color(rgb(if selected { tint } else { palette().muted })),
             )
             .child(div().flex_1().min_w_0().truncate().child(title))
             .when(sessions > 0, |r| r.child(live_count(sessions)))
