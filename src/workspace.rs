@@ -611,18 +611,29 @@ impl Phoenix {
     }
 
     fn projects(&self, cx: &Context<Self>) -> Div {
-        let add = button("add", "Adicionar projeto", palette().raised)
-            .size(px(24.))
-            .flex_none()
-            .justify_center()
-            .rounded(px(6.))
-            .child(
-                svg()
-                    .path("icons/plus.svg")
-                    .size(px(14.))
-                    .text_color(rgb(palette().muted)),
-            )
-            .tooltip(|w, cx| Tooltip::new("Adicionar projeto").build(w, cx))
+        let tool = |id: &'static str, label: &'static str, glyph: &'static str| {
+            button(id, label, palette().raised)
+                .size(px(24.))
+                .flex_none()
+                .justify_center()
+                .rounded(px(6.))
+                .hover(|s| s.bg(wash(palette().text, 0.06)))
+                .child(svg().path(glyph).size(px(14.)).text_color(rgb(palette().muted)))
+                .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+        };
+        let collapse = tool("collapse-all", "Recolher todos", "icons/chevrons-down-up.svg").on_click(
+            cx.listener(|v, _, _, cx| {
+                v.collapsed_projects.extend(v.prefs.folders.iter().cloned());
+                cx.notify();
+            }),
+        );
+        let expand = tool("expand-all", "Expandir todos", "icons/chevrons-up-down.svg").on_click(
+            cx.listener(|v, _, _, cx| {
+                v.collapsed_projects.clear();
+                cx.notify();
+            }),
+        );
+        let add = tool("add", "Adicionar projeto", "icons/plus.svg")
             .on_click(cx.listener(|v, _, w, cx| v.add_project(w, cx)));
         let mut projects = div().flex().flex_col().gap(px(14.)).child(
             div()
@@ -632,7 +643,7 @@ impl Phoenix {
                 .pl(px(10.))
                 .pr(px(4.))
                 .child(section_title("Projetos"))
-                .child(add),
+                .child(div().flex().items_center().gap(px(2.)).child(collapse).child(expand).child(add)),
         );
         if self.prefs.folders.is_empty() {
             projects = projects.child(
