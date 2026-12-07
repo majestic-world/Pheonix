@@ -200,7 +200,6 @@ pub struct Review {
     fresh: bool,
     /// The name field shown while creating a branch.
     new_branch: Option<Entity<InputState>>,
-    merge: Option<merge::MergeForm>,
     /// The branch name was just copied; its check is showing.
     copied: bool,
 }
@@ -275,7 +274,6 @@ impl Review {
             commit_files: HashMap::new(),
             fresh: false,
             new_branch: None,
-            merge: None,
             copied: false,
         }
     }
@@ -289,7 +287,6 @@ impl Review {
             self.unseen_result = false;
             self.refresh(cx);
         } else {
-            self.merge = None;
             self.reload_parked_trees(cx);
             self.unseen_result |= self.queue.failed;
             if !self.busy && self.queue.jobs.is_empty() {
@@ -425,7 +422,6 @@ impl Review {
                 }
                 match result {
                     Ok((repo, watcher)) => {
-                        v.sync_merge(&repo);
                         if std::mem::take(&mut v.read_failed) {
                             v.info.clear();
                         }
@@ -462,7 +458,6 @@ impl Review {
                         v.repo = Some(repo);
                     }
                     Err((e, missing)) => {
-                        v.merge = None;
                         v.repo = None;
                         v.read_failed = true;
                         v.predicted = false;
@@ -896,9 +891,6 @@ impl Review {
     }
 
     fn enqueue(&mut self, job: Write, cx: &mut Context<Self>) {
-        if matches!(&job, Write::Checkout(_)) {
-            self.merge = None;
-        }
         self.queue.jobs.push_back(job);
         if !self.busy {
             self.next(cx);
@@ -1695,6 +1687,7 @@ impl Review {
                     .item(item("Nova branch…", "icons/git-branch-plus.svg", Entry::Normal, |v, w, cx| {
                         v.start_new_branch(w, cx)
                     }))
+                    .item(item("Merge local…", "icons/git-merge.svg", Entry::Normal, Review::open_merge))
                     .separator()
                     .item(item("Guardar alterações", "icons/archive.svg", enabled(changed), |v, _, cx| {
                         v.stash(cx)
@@ -1777,7 +1770,6 @@ impl Render for Review {
         };
         let focused = self.message.read(cx).focus_handle(cx).is_focused(w);
         panel = panel.child(self.summary(&repo, cx));
-        panel = panel.child(self.merge_box(&repo, cx));
         panel = panel.child(self.commit_box(&repo, focused, cx));
         if !self.info.is_empty() {
             panel = panel.child(

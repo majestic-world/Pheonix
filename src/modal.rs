@@ -1,17 +1,24 @@
-//! In-app confirmation dialog: one pending question at a time, drawn over the workspace.
-//! Enter confirms and Escape cancels; the dialog holds keyboard focus so nothing behind it
-//! (terminal input, shortcuts) receives keys until it closes.
+//! In-app modal dialogs share a scrim and restore focus to the workspace on close.
 use crate::theme::*;
 use gpui::{prelude::*, *};
 
 
 struct Pending {
+    focus: FocusHandle,
+    previous: Option<FocusHandle>,
+    content: Content,
+}
+
+enum Content {
+    Confirm(Question),
+    Form { title: SharedString, view: AnyView },
+}
+
+struct Question {
     title: SharedString,
     detail: SharedString,
     action: SharedString,
     destructive: bool,
-    focus: FocusHandle,
-    previous: Option<FocusHandle>,
     accept: Box<dyn FnOnce(&mut Window, &mut App)>,
 }
 
@@ -31,19 +38,25 @@ pub fn confirm<T: 'static>(
     accepted: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) {
     let this = cx.weak_entity();
-    let focus = cx.focus_handle();
-    let previous = window.focused(cx);
-    cx.global_mut::<Modal>().0 = Some(Pending {
+    open(Content::Confirm(Question {
         title: title.to_owned().into(),
         detail: detail.to_owned().into(),
         action: action.to_owned().into(),
         destructive,
-        focus: focus.clone(),
-        previous,
         accept: Box::new(move |w, cx| {
             let _ = this.update(cx, |v, cx| accepted(v, w, cx));
         }),
-    });
+    }), window, cx);
+}
+
+pub(crate) fn form(title: &'static str, view: AnyView, window: &mut Window, cx: &mut App) {
+    open(Content::Form { title: title.into(), view }, window, cx);
+}
+
+fn open(content: Content, window: &mut Window, cx: &mut App) {
+    let focus = cx.focus_handle();
+    let previous = window.focused(cx);
+    cx.global_mut::<Modal>().0 = Some(Pending { focus: focus.clone(), previous, content });
     window.focus(&focus, cx);
     window.refresh();
 }
@@ -64,8 +77,8 @@ fn close(accept: bool, window: &mut Window, cx: &mut App) {
         window.focus(previous, cx);
     }
     window.refresh();
-    if accept {
-        (pending.accept)(window, cx);
+    if accept && let Content::Confirm(question) = pending.content {
+        (question.accept)(window, cx);
     }
 }
 
@@ -85,9 +98,7 @@ fn button(id: &'static str, label: SharedString) -> Stateful<Div> {
         .child(label)
 }
 
-/// The scrim and dialog, when a question is pending.
-pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
-    let pending = cx.global::<Modal>().0.as_ref()?;
+fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
     let (badge, glyph, tint) = if pending.destructive {
         (palette().danger_badge, "icons/triangle-alert.svg", palette().danger_ink)
     } else {
@@ -113,12 +124,12 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
         .text_color(rgb(palette().text))
         .hover(|s| s.bg(rgb(palette().selected_hover)))
         .on_click(|_, w, cx| close(false, w, cx));
-    let dialog = div()
+    div()
         .id("modal")
         .role(Role::AlertDialog)
         .aria_label(pending.title.clone())
         .aria_description(pending.detail.clone())
-        .track_focus(&pending.focus)
+        .track_focus(focus)
         .on_key_down(|event: &KeyDownEvent, w, cx| {
             let k = &event.keystroke;
             if k.modifiers.control || k.modifiers.alt || k.modifiers.shift {
@@ -188,7 +199,26 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
                 .pb(px(20.))
                 .child(cancel)
                 .child(confirm),
-        );
+        )
+}
+
+pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
+    let pending = cx.global::<Modal>().0.as_ref()?;
+    let dialog = match &pending.content {
+        Content::Confirm(question) => confirmation(question, &pending.focus),
+        Content::Form { title, view } => div()
+            .id("modal-form").role(Role::Dialog).aria_label(title.clone())
+            .track_focus(&pending.focus)
+            .on_key_down(|event: &KeyDownEvent, w, cx| {
+                if event.keystroke.key == "escape" {
+                    cancel(w, cx);
+                    cx.stop_propagation();
+                }
+            })
+            .w_full().max_w(px(420.)).rounded(px(12.)).border_1()
+            .border_color(rgb(palette().line)).bg(rgb(palette().raised)).shadow_lg()
+            .child(view.clone()),
+    };
     Some(
         div()
             .id("modal-scrim")
