@@ -27,7 +27,7 @@ use std::{
     fs,
     path::{Path, PathBuf},
     sync::{Arc, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 /// The tool name of a run's terminal tab.
@@ -172,7 +172,20 @@ pub(crate) enum RunState {
 pub(crate) struct Run {
     tab: u64,
     state: RunState,
+    spinner: Entity<RunSpinner>,
     _monitor: Task<()>,
+}
+
+/// Only the visible activity indicator requests frames, independently of the process monitor.
+struct RunSpinner(Instant);
+
+impl Render for RunSpinner {
+    fn render(&mut self, w: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        w.request_animation_frame();
+        let phase = (self.0.elapsed().as_secs_f64() / 0.9).fract() as f32;
+        svg().path("icons/loader-circle.svg").size_full().text_color(w.text_style().color)
+            .with_transformation(Transformation::rotate(percentage(phase)))
+    }
 }
 
 /// What a folder offers to run: the tool its build files suggest and their tasks.
@@ -338,7 +351,8 @@ impl Phoenix {
             }
         }
         let monitor = self.monitor_run(dir.clone(), id, job, code, cx);
-        self.runs.insert(dir, Run { tab: id, state: RunState::Starting, _monitor: monitor });
+        let spinner = cx.new(|_| RunSpinner(Instant::now()));
+        self.runs.insert(dir, Run { tab: id, state: RunState::Starting, spinner, _monitor: monitor });
         self.notice.clear();
         cx.notify();
     }
@@ -523,7 +537,8 @@ impl Phoenix {
         let project = self.project_of(&self.directory);
         let configs = self.prefs.run_configs.get(&project).cloned().unwrap_or_default();
         let active = configs.active().map(|c| c.name.clone());
-        let state = self.current_run().map(|run| run.state);
+        let run = self.current_run();
+        let state = run.map(|run| run.state);
         let busy = matches!(state, Some(RunState::Starting | RunState::Running));
         let label = match (&active, state) {
             (None, _) => "Configurar execução (F1)".to_owned(),
@@ -536,20 +551,13 @@ impl Phoenix {
         };
         let p = palette();
         let glyph = |color: u32| svg().path("icons/play.svg").size(px(15.)).flex_none().text_color(rgb(color));
-        let icon = match state {
-            Some(RunState::Starting) => svg()
-                .path("icons/loader-circle.svg")
-                .size(px(15.))
-                .flex_none()
-                .text_color(rgb(p.accent))
-                .with_animation(
-                    "run-spinner",
-                    Animation::new(Duration::from_millis(900)).repeat(),
-                    |svg, delta| svg.with_transformation(Transformation::rotate(percentage(delta))),
-                )
-                .into_any_element(),
-            Some(RunState::Running) => glyph(p.git_added).into_any_element(),
-            Some(RunState::Failed(_)) => glyph(p.git_deleted).into_any_element(),
+        let icon = match run.map(|run| (run.state, &run.spinner)) {
+            Some((state @ (RunState::Starting | RunState::Running), spinner)) => {
+                let color = if state == RunState::Running { p.git_added } else { p.accent };
+                div().size(px(15.)).flex_none().text_color(rgb(color))
+                    .child(spinner.clone().cached(StyleRefinement::default().size_full())).into_any_element()
+            }
+            Some((RunState::Failed(_), _)) => glyph(p.git_deleted).into_any_element(),
             _ => glyph(p.faint).into_any_element(),
         };
         let tip: SharedString = label.clone().into();
