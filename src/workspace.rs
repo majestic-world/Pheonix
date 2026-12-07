@@ -18,6 +18,7 @@ use std::{
     sync::LazyLock,
 };
 
+mod batch;
 mod groups;
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -863,6 +864,8 @@ impl Phoenix {
         );
         let group = tool("add-workspace", "Novo workspace", "icons/layers-plus.svg")
             .on_click(cx.listener(|v, _, w, cx| v.ask_new_workspace(None, w, cx)));
+        let batch = tool("add-many", "Adicionar vários projetos", "icons/folders.svg")
+            .on_click(cx.listener(|v, _, w, cx| v.open_batch_add(w, cx)));
         let add = tool("add", "Adicionar projeto", "icons/plus.svg")
             .on_click(cx.listener(|v, _, w, cx| v.add_project(None, w, cx)));
         let mut projects = div().flex().flex_col().gap(px(14.)).child(
@@ -874,7 +877,15 @@ impl Phoenix {
                 .pr(px(4.))
                 .child(section_title("Projetos"))
                 .child(
-                    div().flex().items_center().gap(px(2.)).child(collapse).child(expand).child(group).child(add),
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(2.))
+                        .child(collapse)
+                        .child(expand)
+                        .child(group)
+                        .child(batch)
+                        .child(add),
                 ),
         );
         if self.prefs.folders.is_empty() {
