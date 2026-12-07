@@ -6,7 +6,7 @@ use crate::{
     repository::{Side, Snapshot},
     tabs::{RemovalPlan, RemovalTarget},
     theme::{git_status, palette},
-    workspace::{copy_with_check, copyable},
+    workspace::{copy_with_check, copyable, icon_tile, wash},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -247,6 +247,8 @@ pub struct Explorer {
     branch: Option<String>,
     /// The name was just copied; its check is showing.
     copied: bool,
+    /// The entry last clicked, marked in the tree.
+    selected: Option<PathBuf>,
     owner: WeakEntity<crate::Phoenix>,
 }
 
@@ -285,6 +287,7 @@ impl Explorer {
             git: HashMap::new(),
             branch: None,
             copied: false,
+            selected: None,
             owner,
         };
         view.refresh(cx);
@@ -399,6 +402,10 @@ impl Explorer {
     }
 
     fn select(&mut self, entry: &Entry, window: &mut Window, cx: &mut Context<Self>) {
+        if self.selected.as_ref() != Some(&entry.path) {
+            self.selected = Some(entry.path.clone());
+            cx.notify();
+        }
         if entry.kind == Kind::Folder {
             if !self.expanded.remove(&entry.path) {
                 self.expanded.insert(entry.path.clone());
@@ -793,15 +800,52 @@ impl Explorer {
         }
         let target = entry.clone();
         let status = self.git.get(&entry.path).map(|&code| git_status(code));
-        line.id(("explorer-row", index))
+        let selected = self.selected.as_ref() == Some(&entry.path);
+        let indent = 4. + depth.min(10) as f32 * 12.;
+        // One guide per ancestor folder, under the center of its chevron.
+        let guides = (0..depth.min(10)).map(|level| {
+            div()
+                .absolute()
+                .top(px(-1.))
+                .left(px(4. + level as f32 * 12. + 5.))
+                .w(px(1.))
+                .h(px(30.))
+                .bg(wash(palette().faint, 0.45))
+        });
+        let line = div()
+            .id(("explorer-row", index))
+            .relative()
+            .h(px(28.))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .pl(px(indent))
+            .pr_2()
+            .rounded(px(6.))
             .role(Role::Button)
             .aria_label(entry.name.clone())
+            .aria_selected(selected)
             .tab_index(0)
             .when(entry.kind == Kind::Folder, |d| d.aria_expanded(open))
             .focus_visible(|d| d.bg(rgb(palette().focus)))
-            .pl(px(6. + depth.min(10) as f32 * 12.))
-            .hover(|s| s.bg(rgb(palette().raised)))
+            .when(selected, |d| d.bg(rgb(palette().accent_soft)))
+            .when(!selected, |d| d.hover(|s| s.bg(rgb(palette().raised))))
             .cursor_pointer()
+            .children(guides)
+            .when(selected, |d| {
+                d.child(
+                    div()
+                        .absolute()
+                        .left_0()
+                        .top(px(6.))
+                        .bottom(px(6.))
+                        .w(px(2.))
+                        .rounded_full()
+                        .bg(rgb(palette().accent)),
+                )
+            })
             .child(
                 div()
                     .flex_none()
@@ -825,6 +869,8 @@ impl Explorer {
                     .size(px(15.))
                     .text_color(rgb(if entry.kind == Kind::Folder {
                         palette().accent
+                    } else if selected {
+                        palette().text
                     } else {
                         palette().muted
                     })),
@@ -860,8 +906,9 @@ impl Explorer {
                 cx.weak_entity(),
                 self.root.clone(),
                 Some(entry.clone()),
-            ))
-            .into_any_element()
+            ));
+        // Rows sit inset from the pane edges, so hover and selection read as rounded plates.
+        div().w_full().px(px(6.)).py(px(1.)).child(line).into_any_element()
     }
 }
 
@@ -871,14 +918,11 @@ impl Render for Explorer {
             .flex_none()
             .flex()
             .items_center()
-            .gap_2()
-            .px(px(14.))
-            .h(px(44.))
-            .child(
-                Icon::new(IconName::FolderOpen)
-                    .size(px(16.))
-                    .text_color(rgb(palette().accent)),
-            )
+            .gap(px(10.))
+            .px(px(12.))
+            .pt(px(12.))
+            .pb(px(10.))
+            .child(icon_tile("icons/folder-open.svg"))
             .child({
                 // A branch name is what a merge request needs; a folder without Git copies its name.
                 let (copy, what) = match &self.branch {
@@ -886,14 +930,29 @@ impl Render for Explorer {
                     None => (self.root_name.to_string(), "Clique para copiar o nome da pasta".to_owned()),
                 };
                 let tip: SharedString = what.into();
-                div().flex_1().min_w_0().child(
-                    copyable("explorer-root", self.root_name.clone(), self.copied)
-                        .aria_label(tip.clone())
-                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            copy_with_check(view, copy.clone(), |v: &mut Explorer| &mut v.copied, cx)
-                        })),
-                )
+                let location = self.root.parent().map(|parent| parent.display().to_string());
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .flex()
+                    .flex_col()
+                    .gap(px(1.))
+                    .child(
+                        copyable("explorer-root", self.root_name.clone(), self.copied)
+                            .aria_label(tip.clone())
+                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                copy_with_check(view, copy.clone(), |v: &mut Explorer| &mut v.copied, cx)
+                            })),
+                    )
+                    .children(location.map(|location| {
+                        div()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.))
+                            .text_color(rgb(palette().faint))
+                            .child(location)
+                    }))
             })
             .child(
                 Button::new("explorer-new-file")
@@ -956,11 +1015,14 @@ impl Render for Explorer {
             }))
             .child(header)
             .child(
-                div().flex_none().px(px(10.)).pb(px(10.)).child(
+                div().flex_none().px(px(12.)).pb(px(8.)).child(
                     Input::new(&self.filter)
                         .small()
                         .cleanable(true)
-                        .prefix(Icon::new(IconName::Search).size(px(13.))),
+                        .prefix(Icon::new(IconName::Search).size(px(13.)))
+                        .bg(rgb(palette().raised))
+                        .border_color(rgb(palette().raised))
+                        .rounded(px(8.)),
                 ),
             )
             .when_some(self.error.clone(), |d, error| {
@@ -984,8 +1046,7 @@ impl Render for Explorer {
                     .min_h_0()
                     .min_w_0()
                     .overflow_hidden()
-                    .border_t_1()
-                    .border_color(rgb(palette().line))
+                    .pt(px(2.))
                     .child(list)
                     .context_menu(Self::menu(cx.weak_entity(), self.root.clone(), None)),
             )

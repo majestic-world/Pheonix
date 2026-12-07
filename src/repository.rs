@@ -513,12 +513,14 @@ fn range_changes(root: &Path, from: &str, to: &str, side: Side) -> Result<Vec<Ch
     Ok(changes)
 }
 
-const HISTORY_LIMIT: &str = "300";
+/// The most commits the Commits pane lists.
+pub(crate) const HISTORY_LIMIT: usize = 300;
 
 /// Only the visible history needs individual marks; a closed pane needs just a count.
 fn read_history(root: &Path, head: &str, unpushed: usize, remote_refs: bool) -> Result<Vec<Commit>> {
+    let limit = HISTORY_LIMIT.to_string();
     let local = if remote_refs && unpushed > 0 {
-        text(root, &["rev-list", "-n", HISTORY_LIMIT, head, "--not", "--remotes"])?
+        text(root, &["rev-list", "-n", &limit, head, "--not", "--remotes"])?
     } else {
         String::new()
     };
@@ -528,7 +530,7 @@ fn read_history(root: &Path, head: &str, unpushed: usize, remote_refs: bool) -> 
         &[
             "log",
             "-n",
-            HISTORY_LIMIT,
+            &limit,
             "--date=format:%d/%m/%Y %H:%M",
             "--format=%H%x00%P%x00%an%x00%ae%x00%ad%x00%D%x00%s%x1e",
             head,

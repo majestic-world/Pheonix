@@ -4,7 +4,7 @@ use super::{Review, Section};
 use crate::{
     repository::{self, Commit, Snapshot},
     theme::*,
-    workspace::{Entry, menu_entry},
+    workspace::{Entry, menu_entry, pill, wash},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -296,29 +296,33 @@ impl Review {
                     .text_color(rgb(palette().muted))
                     .child(Section::History.title()),
             )
+            .when(repo.history_loaded, |d| {
+                d.child(
+                    div()
+                        .px(px(6.))
+                        .rounded_full()
+                        .bg(rgb(palette().selected))
+                        .text_size(px(11.))
+                        .text_color(rgb(palette().muted))
+                        .child(match repo.history.len() {
+                            n if n >= repository::HISTORY_LIMIT => format!("{n}+"),
+                            n => n.to_string(),
+                        }),
+                )
+            })
             .child(div().flex_1())
             .when(local > 0, |d| {
                 let label = match local {
                     1 => "1 commit ainda não enviado".to_owned(),
                     n => format!("{n} commits ainda não enviados"),
                 };
+                let unpushed = palette().unpushed;
                 d.child(
-                    div()
+                    pill(Some("icons/arrow-up.svg"), unpushed, wash(unpushed, 0.14))
                         .id("git-unpushed")
-                        .flex()
-                        .items_center()
-                        .gap(px(2.))
-                        .text_size(px(12.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette().text))
+                        .font_weight(FontWeight::MEDIUM)
                         .aria_label(label.clone())
                         .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                        .child(
-                            svg()
-                                .path("icons/arrow-up.svg")
-                                .size(px(12.))
-                                .text_color(rgb(palette().unpushed)),
-                        )
                         .child(local.to_string()),
                 )
             });

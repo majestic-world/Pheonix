@@ -11,7 +11,7 @@ use crate::{
     modal::confirm,
     repository::{self, Change, Snapshot, Stat},
     theme::{git_status, palette},
-    workspace::{Entry, action, copy_with_check, copyable, menu_entry, primary_action},
+    workspace::{Entry, action, copy_with_check, copyable, icon_tile, menu_entry, pill, primary_action, wash},
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
@@ -210,9 +210,11 @@ impl Review {
         w: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let message = cx.new(|cx| {
-            InputState::new(w, cx).placeholder("Mensagem do commit (Enter para commitar)")
-        });
+        let message = cx.new(|cx| InputState::new(w, cx).placeholder("Mensagem do commit"));
+        // The composer frame shows focus; this view is cached, so focus changes must repaint it.
+        let message_focus = message.read(cx).focus_handle(cx);
+        cx.on_focus(&message_focus, w, |_, _, cx| cx.notify()).detach();
+        cx.on_blur(&message_focus, w, |_, _, cx| cx.notify()).detach();
         cx.subscribe_in(&message, w, |v, _, event: &InputEvent, w, cx| {
             if matches!(event, InputEvent::PressEnter { .. }) {
                 v.commit(w, cx);
@@ -1274,10 +1276,21 @@ impl Review {
     }
 
     fn summary(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
+        let p = palette();
         let totals = repo.totals();
         let sync: Option<AnyElement> = match (&repo.upstream, repo.ahead, repo.behind) {
-            (None, _, _) => Some(div().child("Sem upstream").into_any_element()),
-            (Some(_), 0, 0) => None,
+            (None, _, _) => Some(
+                pill(Some("icons/cloud-off.svg"), p.faint, rgb(p.selected))
+                    .child("Sem upstream")
+                    .into_any_element(),
+            ),
+            (Some(upstream), 0, 0) => Some(
+                pill(Some("icons/check.svg"), p.faint, rgb(p.selected))
+                    .min_w_0()
+                    .flex_shrink(1.)
+                    .child(div().min_w_0().truncate().child(upstream.clone()))
+                    .into_any_element(),
+            ),
             (Some(_), ahead, behind) => {
                 let count = |glyph: &'static str, tint: u32, n: u32| {
                     div()
@@ -1285,8 +1298,8 @@ impl Review {
                         .items_center()
                         .gap(px(2.))
                         .font_weight(FontWeight::SEMIBOLD)
-                        .text_color(rgb(palette().text))
-                        .child(svg().path(glyph).size(px(12.)).text_color(rgb(tint)))
+                        .text_color(rgb(p.text))
+                        .child(svg().path(glyph).size(px(11.)).text_color(rgb(tint)))
                         .child(n.to_string())
                 };
                 let label = match (ahead, behind) {
@@ -1295,16 +1308,13 @@ impl Review {
                     (a, b) => format!("{a} para enviar, {b} para receber"),
                 };
                 Some(
-                    div()
-                        .id("git-sync")
-                        .flex()
+                    pill(None, p.text, rgb(p.selected))
                         .gap(px(8.))
+                        .id("git-sync")
                         .aria_label(label.clone())
                         .tooltip(move |w, cx| Tooltip::new(label.clone()).build(w, cx))
-                        .when(ahead > 0, |d| d.child(count("icons/arrow-up.svg", palette().unpushed, ahead)))
-                        .when(behind > 0, |d| {
-                            d.child(count("icons/arrow-down.svg", palette().git_renamed, behind))
-                        })
+                        .when(ahead > 0, |d| d.child(count("icons/arrow-up.svg", p.unpushed, ahead)))
+                        .when(behind > 0, |d| d.child(count("icons/arrow-down.svg", p.git_renamed, behind)))
                         .into_any_element(),
                 )
             }
@@ -1313,32 +1323,44 @@ impl Review {
             .flex_none()
             .flex()
             .flex_col()
-            .gap(px(4.))
+            .gap(px(6.))
             .px(px(12.))
-            .pt(px(10.))
-            .pb(px(8.))
+            .pt(px(12.))
+            .pb(px(10.))
             .child(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(6.))
+                    .gap(px(10.))
+                    .child(icon_tile("icons/git-branch.svg"))
                     .child(
-                        svg()
-                            .path("icons/git-branch.svg")
-                            .size(px(14.))
-                            .text_color(rgb(palette().accent)),
-                    )
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            copyable("git-branch", repo.branch.clone(), self.copied)
-                                .aria_label(format!("Copiar o nome da branch {}", repo.branch))
-                                .on_click(cx.listener(|v, _, _, cx| {
-                                    let Some(branch) = v.repo.as_ref().map(|r| r.branch.clone()) else {
-                                        return;
-                                    };
-                                    copy_with_check(v, branch, |v: &mut Review| &mut v.copied, cx);
-                                })),
-                        ),
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(3.))
+                            .child(
+                                copyable("git-branch", repo.branch.clone(), self.copied)
+                                    .text_size(px(14.))
+                                    .aria_label(format!("Copiar o nome da branch {}", repo.branch))
+                                    .on_click(cx.listener(|v, _, _, cx| {
+                                        let Some(branch) = v.repo.as_ref().map(|r| r.branch.clone()) else {
+                                            return;
+                                        };
+                                        copy_with_check(v, branch, |v: &mut Review| &mut v.copied, cx);
+                                    })),
+                            )
+                            .child(
+                                div()
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(8.))
+                                    .min_w_0()
+                                    .children(sync)
+                                    .child(div().flex_1())
+                                    .child(stat_label(totals)),
+                            ),
                     )
                     .child(self.branch_menu(repo, cx))
                     .child(self.more_menu(repo, cx))
@@ -1355,7 +1377,6 @@ impl Review {
             .when_some(self.new_branch.clone(), |d, state| {
                 d.child(
                     div()
-                        .pt(px(4.))
                         .on_key_down(cx.listener(|v, e: &KeyDownEvent, _, cx| {
                             if e.keystroke.key == "escape" {
                                 v.cancel_new_branch(cx);
@@ -1364,104 +1385,115 @@ impl Review {
                         .child(Input::new(&state).small()),
                 )
             })
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(8.))
-                    .text_size(px(12.))
-                    .text_color(rgb(palette().faint))
-                    .children(sync)
-                    .child(div().flex_1())
-                    .child(stat_label(totals)),
-            )
     }
 
-    fn commit_box(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
-        let commit = if repo.files.is_empty() {
-            if repo.upstream.is_some() || repo.remote.is_some() {
-                return self.sync_box(repo, cx);
-            }
+    /// The commit message and the actions that use it, framed as one control.
+    fn composer(&self, focused: bool, hint: bool, actions: impl IntoElement) -> Div {
+        let p = palette();
+        div().flex_none().px(px(12.)).pb(px(12.)).child(
             div()
-                .flex_1()
                 .flex()
-                .justify_center()
-                .py(px(4.))
-                .rounded(px(7.))
+                .flex_col()
+                .rounded(px(10.))
                 .border_1()
-                .border_color(rgb(palette().line))
-                .text_size(px(13.))
-                .text_color(rgb(palette().faint))
-                .child("Nada para commitar")
-                .into_any_element()
-        } else {
-            let scope = if repo.files.iter().any(Change::staged) {
-                "Commita as alterações preparadas"
-            } else {
-                "Nada preparado: commita todas as alterações"
-            };
-            div()
-                .flex_1()
-                .flex()
-                .gap(px(2.))
+                .border_color(rgb(if focused { p.accent } else { p.line }))
+                .bg(rgb(p.raised))
+                .child(Input::new(&self.message).appearance(false))
                 .child(
-                    primary_action("commit", "Commit", cx.listener(|v, _, w, cx| v.commit(w, cx)))
-                        .aria_description(scope)
-                        .tooltip(move |w, cx| Tooltip::new(scope).build(w, cx))
-                        .flex_1(),
-                )
-                .when(repo.has_commits(), |d| {
-                    let this = cx.weak_entity();
-                    d.child(
-                        Button::new("commit-menu")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronDown)
-                            .accessibility_label("Mais opções de commit")
-                            .tooltip("Mais opções de commit")
-                            .cursor_pointer()
-                            .h_full()
-                            .w(px(28.))
-                            .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
-                                let this = this.clone();
-                                menu.item(
-                                    menu_entry("Commit amend", "icons/pencil.svg", Entry::Normal)
-                                        .on_click(move |_, w, cx| {
-                                            let _ = this.update(cx, |v, cx| v.amend(w, cx));
-                                        }),
-                                )
-                            }),
-                    )
-                })
-                .into_any_element()
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(6.))
+                        .pl(px(12.))
+                        .pr(px(6.))
+                        .pb(px(6.))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .text_size(px(11.))
+                                .text_color(rgb(p.faint))
+                                .when(hint, |d| d.child("Enter para commitar")),
+                        )
+                        .child(actions),
+                ),
+        )
+    }
+
+    fn commit_box(&self, repo: &Snapshot, focused: bool, cx: &Context<Self>) -> Div {
+        if repo.files.is_empty() {
+            if repo.upstream.is_some() || repo.remote.is_some() {
+                return self.sync_box(repo, focused, cx);
+            }
+            let idle = div()
+                .h(px(28.))
+                .px(px(12.))
+                .flex()
+                .items_center()
+                .rounded(px(7.))
+                .bg(rgb(palette().selected))
+                .text_size(px(12.))
+                .text_color(rgb(palette().faint))
+                .child("Nada para commitar");
+            return self.composer(focused, false, idle);
+        }
+        let scope = if repo.files.iter().any(Change::staged) {
+            "Commita as alterações preparadas"
+        } else {
+            "Nada preparado: commita todas as alterações"
         };
         let push_label = match (&repo.upstream, &repo.remote) {
             (None, Some(_)) => Some("Publicar branch".to_owned()),
             (Some(_), _) if repo.ahead > 0 => Some(format!("Enviar ↑{}", repo.ahead)),
             _ => None,
         };
-        div()
+        let actions = div()
             .flex_none()
             .flex()
-            .flex_col()
-            .gap(px(8.))
-            .px(px(12.))
-            .pb(px(10.))
-            .child(Input::new(&self.message))
+            .items_center()
+            .gap(px(2.))
             .child(
-                div()
-                    .flex()
-                    .gap(px(6.))
-                    .child(commit)
-                    .when_some(push_label, |d, label| {
-                        d.child(action("push", label, cx.listener(|v, _, _, cx| v.push(cx))))
-                    }),
+                primary_action("commit", "Commit", cx.listener(|v, _, w, cx| v.commit(w, cx)))
+                    .aria_description(scope)
+                    .tooltip(move |w, cx| Tooltip::new(scope).build(w, cx))
+                    .h(px(24.))
+                    .px(px(10.))
+                    .py_0()
+                    .text_size(px(12.)),
             )
+            .when(repo.has_commits(), |d| {
+                let this = cx.weak_entity();
+                d.child(
+                    Button::new("commit-menu")
+                        .ghost()
+                        .xsmall()
+                        .icon(IconName::ChevronDown)
+                        .accessibility_label("Mais opções de commit")
+                        .tooltip("Mais opções de commit")
+                        .cursor_pointer()
+                        .h(px(24.))
+                        .w(px(24.))
+                        .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, _| {
+                            let this = this.clone();
+                            menu.item(
+                                menu_entry("Commit amend", "icons/pencil.svg", Entry::Normal)
+                                    .on_click(move |_, w, cx| {
+                                        let _ = this.update(cx, |v, cx| v.amend(w, cx));
+                                    }),
+                            )
+                        }),
+                )
+            })
+            .when_some(push_label, |d, label| {
+                d.child(action("push", label, cx.listener(|v, _, _, cx| v.push(cx))).ml(px(4.)))
+            });
+        self.composer(focused, true, actions)
     }
 
     /// With everything committed the box offers syncing: a split button whose main half
     /// publishes, pushes or pulls, and whose menu holds every sync command.
-    fn sync_box(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
+    fn sync_box(&self, repo: &Snapshot, focused: bool, cx: &Context<Self>) -> Div {
         let tracked = repo.upstream.is_some();
         let (glyph, label, description) = if !tracked {
             ("icons/cloud-upload.svg", "Publicar branch", "Envia a branch ao remoto".to_owned())
@@ -1487,7 +1519,7 @@ impl Review {
             .role(Role::Button)
             .aria_label(label)
             .aria_description(description.clone())
-            .flex_1()
+            .px(px(12.))
             .h_full()
             .flex()
             .items_center()
@@ -1550,40 +1582,32 @@ impl Review {
                         })
                 })
         };
-        div()
+        // One bordered control as tall as the Commit button: the action and its menu.
+        let split = div()
             .flex_none()
+            .h(px(28.))
             .flex()
-            .flex_col()
-            .gap(px(8.))
-            .px(px(12.))
-            .pb(px(10.))
-            .child(Input::new(&self.message))
+            .rounded(px(7.))
+            .border_1()
+            .border_color(rgb(palette().line))
+            .bg(rgb(palette().panel))
+            .overflow_hidden()
+            .child(main)
             .child(
-                // One bordered control as tall as the Commit button: the action and its menu.
-                div()
-                    .h(px(28.))
-                    .flex()
-                    .rounded(px(7.))
-                    .border_1()
+                Button::new("sync-menu")
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ChevronDown)
+                    .accessibility_label("Mais ações de sincronização")
+                    .cursor_pointer()
+                    .h_full()
+                    .w(px(30.))
+                    .border_l_1()
                     .border_color(rgb(palette().line))
-                    .bg(rgb(palette().raised))
-                    .overflow_hidden()
-                    .child(main)
-                    .child(
-                        Button::new("sync-menu")
-                            .ghost()
-                            .xsmall()
-                            .icon(IconName::ChevronDown)
-                            .accessibility_label("Mais ações de sincronização")
-                            .cursor_pointer()
-                            .h_full()
-                            .w(px(30.))
-                            .border_l_1()
-                            .border_color(rgb(palette().line))
-                            .rounded_none()
-                            .dropdown_menu_with_anchor(Anchor::TopRight, menu),
-                    ),
-            )
+                    .rounded_none()
+                    .dropdown_menu_with_anchor(Anchor::TopRight, menu),
+            );
+        self.composer(focused, false, split)
     }
 
     /// The branch switcher: a new branch from HEAD, then the local branches and the
@@ -1689,7 +1713,7 @@ impl Review {
 }
 
 impl Render for Review {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
             .size_full()
             .min_w_0()
@@ -1748,8 +1772,9 @@ impl Render for Review {
                     }),
             );
         };
+        let focused = self.message.read(cx).focus_handle(cx).is_focused(w);
         panel = panel.child(self.summary(&repo, cx));
-        panel = panel.child(self.commit_box(&repo, cx));
+        panel = panel.child(self.commit_box(&repo, focused, cx));
         if !self.info.is_empty() {
             panel = panel.child(
                 div()
@@ -1767,14 +1792,44 @@ impl Render for Review {
             );
         }
         let count = self.rows().len();
+        let history = self.history_pane(&repo, cx);
+        // Without the Commits pane open, the changes take the remaining height.
+        let fill = history
+            .as_ref()
+            .is_none_or(|_| self.collapsed.contains(&Section::History));
         let changes = if count == 0 {
+            let p = palette();
+            let (title, detail) = if repo.has_commits() {
+                ("Tudo commitado".to_owned(), format!("Nenhuma alteração local em {}.", repo.branch))
+            } else {
+                ("Nenhuma alteração local".to_owned(), "Crie ou edite arquivos para o primeiro commit.".to_owned())
+            };
             div()
-                .flex_none()
-                .p_3()
-                .border_t_1()
-                .border_color(rgb(palette().line))
-                .text_color(rgb(palette().muted))
-                .child("Nenhuma alteração local.")
+                .id("git-clean")
+                .role(Role::Status)
+                .aria_label(format!("{title}. {detail}"))
+                .when(fill, |d| d.flex_1())
+                .when(!fill, |d| d.flex_none())
+                .flex()
+                .flex_col()
+                .items_center()
+                .justify_center()
+                .gap(px(4.))
+                .px_3()
+                .py(px(20.))
+                .child(
+                    div()
+                        .size(px(32.))
+                        .mb(px(6.))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .rounded(px(10.))
+                        .bg(wash(p.git_added, 0.14))
+                        .child(svg().path("icons/check.svg").size(px(16.)).text_color(rgb(p.git_added))),
+                )
+                .child(div().font_weight(FontWeight::SEMIBOLD).child(title))
+                .child(div().text_size(px(12.)).text_color(rgb(p.faint)).child(detail))
                 .into_any_element()
         } else {
             uniform_list(
@@ -1790,14 +1845,6 @@ impl Render for Review {
             .flex_1()
             .into_any_element()
         };
-        let history = self.history_pane(&repo, cx);
-        // Without the Commits pane open, the changes take the remaining height.
-        let fill = history
-            .as_ref()
-            .is_none_or(|_| self.collapsed.contains(&Section::History));
-        panel
-            .child(changes)
-            .when(fill && count == 0, |d| d.child(div().flex_1()))
-            .children(history)
+        panel.child(changes).children(history)
     }
 }

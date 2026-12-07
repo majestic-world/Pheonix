@@ -681,13 +681,12 @@ impl Phoenix {
         layout = layout.child(center);
         if inspect {
             let mut segments = div()
+                .flex_1()
                 .flex()
                 .items_center()
                 .p(px(3.))
                 .gap(px(2.))
                 .rounded(px(10.))
-                .border_1()
-                .border_color(rgb(palette().line))
                 .bg(rgb(palette().frame));
             for (mode, label, glyph) in [
                 (InspectorMode::Files, "Arquivos", "icons/folder-tree.svg"),
@@ -704,12 +703,16 @@ impl Phoenix {
                         .tab_index(0)
                         .focus_visible(|d| d.bg(rgb(palette().focus)))
                         .cursor_pointer()
+                        .flex_1()
                         .flex()
+                        .justify_center()
                         .gap(px(6.))
                         .items_center()
                         .rounded(px(7.))
                         .h(px(28.))
                         .px(px(12.))
+                        .border_1()
+                        .border_color(rgb(if on { palette().line } else { palette().frame }))
                         .text_color(rgb(if on { palette().text } else { palette().muted }))
                         .when(on, |d| d.bg(rgb(palette().selected)))
                         .when(!on, |d| d.hover(|d| d.bg(rgb(palette().raised)).text_color(rgb(palette().text))))
@@ -734,31 +737,40 @@ impl Phoenix {
                 .border_color(rgb(palette().line))
                 .child(segments);
             let section = || div().flex().flex_col().flex_1().min_h_0().overflow_hidden();
+            let card = || {
+                div()
+                    .flex()
+                    .flex_col()
+                    .flex_1()
+                    .min_h_0()
+                    .bg(rgb(palette().panel))
+                    .rounded(px(12.))
+                    .border_1()
+                    .border_color(rgb(palette().line))
+                    .overflow_hidden()
+            };
+            // Cached: terminal output re-renders the window every frame, and these
+            // panels only change when they notify themselves.
+            let files = show_files.then(|| {
+                let explorer = self.explorer.as_ref().unwrap().clone();
+                section().child(explorer.cached(StyleRefinement::default().size_full()))
+            });
+            let git = show_git.then(|| {
+                let review = self.review.as_ref().unwrap().clone();
+                section().child(review.cached(StyleRefinement::default().size_full()))
+            });
+            // Split mode stacks Files and Git as two cards; the mode switch heads the first.
             let pane = div()
                 .flex()
                 .flex_col()
+                .gap(px(8.))
                 .h_full()
                 .w(px((width * 0.25).clamp(275., 355.)))
-                .flex_none()
-                .bg(rgb(palette().panel))
-                .rounded(px(12.))
-                .border_1()
-                .border_color(rgb(palette().line))
-                .overflow_hidden()
-                .child(bar)
-                // Cached: terminal output re-renders the window every frame, and these
-                // panels only change when they notify themselves.
-                .when(show_files, |d| {
-                    let explorer = self.explorer.as_ref().unwrap().clone();
-                    d.child(section().child(explorer.cached(StyleRefinement::default().size_full())))
-                })
-                .when(self.prefs.inspector_mode == InspectorMode::Split, |d| {
-                    d.child(div().h(px(1.)).flex_none().bg(rgb(palette().line)))
-                })
-                .when(show_git, |d| {
-                    let review = self.review.as_ref().unwrap().clone();
-                    d.child(section().child(review.cached(StyleRefinement::default().size_full())))
-                });
+                .flex_none();
+            let pane = match (files, git) {
+                (Some(files), Some(git)) => pane.child(card().child(bar).child(files)).child(card().child(git)),
+                (files, git) => pane.child(card().child(bar).children(files).children(git)),
+            };
             layout = layout.child(pane);
         }
         let frame = div()

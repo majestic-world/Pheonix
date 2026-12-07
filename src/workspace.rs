@@ -197,6 +197,41 @@ pub(crate) fn menu_entry(
     .disabled(entry == Entry::Disabled)
 }
 
+/// A panel heading's glyph on a tinted plate: the anchor of the Files and Git headers.
+pub(crate) fn icon_tile(glyph: &'static str) -> Div {
+    let p = palette();
+    div()
+        .flex_none()
+        .size(px(28.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(8.))
+        .bg(rgb(p.accent_soft))
+        .child(svg().path(glyph).size(px(15.)).text_color(rgb(p.accent)))
+}
+
+/// `color` at `alpha` opacity, for washes behind status text drawn in that color.
+pub(crate) fn wash(color: u32, alpha: f32) -> Rgba {
+    Rgba { a: alpha, ..rgb(color) }
+}
+
+/// A small rounded status label: an optional glyph and its text, tinted `ink` on `fill`.
+pub(crate) fn pill(glyph: Option<&'static str>, ink: u32, fill: impl Into<Fill>) -> Div {
+    div()
+        .flex_none()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .h(px(18.))
+        .px(px(7.))
+        .rounded_full()
+        .bg(fill)
+        .text_size(px(11.))
+        .text_color(rgb(ink))
+        .children(glyph.map(|g| svg().path(g).size(px(11.)).text_color(rgb(ink))))
+}
+
 /// A name that copies itself on click, as a web page lets one select it. A check shows
 /// for a moment after copying.
 pub(crate) fn copyable(id: &'static str, label: impl Into<SharedString>, copied: bool) -> Stateful<Div> {
