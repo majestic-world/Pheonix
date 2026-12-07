@@ -1,5 +1,5 @@
 use super::{Action, Driver, Event, Kind, Wire};
-use crate::chat::{PromptPart, Protocol};
+use crate::chat::{PlanItem, PromptPart, Protocol, WorkState};
 use crate::chat::prompt::mixed_fixture;
 use serde_json::{Value, json};
 use std::path::Path;
@@ -666,4 +666,118 @@ fn usage_snapshots_do_not_fill_missing_fields_from_prior_updates_or_billed_total
         assert_eq!(snapshots.next(), expected);
         assert_eq!(snapshots.next(), None);
     }
+}
+
+#[test]
+fn plans_replace_only_the_active_turn_snapshot_and_clear_on_the_next_turn() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.thread = "root".into();
+    let start = |id: &str| json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":id,"items":[],"status":"inProgress"}}});
+    let snapshot = |thread: &str, turn: &str, plan: Value| json!({"method":"turn/plan/updated","params":{
+        "threadId":thread,"turnId":turn,"explanation":null,"plan":plan
+    }});
+    let plans = || std::iter::from_fn(|| events.try_recv().ok()).filter_map(|e| match e {
+        Event::Plan(items) => Some(items),
+        Event::Text { kind: Kind::Info, .. } => panic!("plan repeated as flat status text"),
+        _ => None,
+    }).collect::<Vec<_>>();
+    d.frame(start("first"), &mut io);
+    d.frame(snapshot("root", "first", json!([
+        {"step":"A","status":"completed"},{"step":"B","status":"inProgress"},{"step":"C","status":"pending"}
+    ])), &mut io);
+    d.frame(snapshot("root", "first", json!([])), &mut io);
+    d.frame(snapshot("root", "first", json!([{"step":"D","status":"newStatus"}])), &mut io);
+    d.frame(snapshot("root", "first", Value::Null), &mut io);
+    d.frame(snapshot("other", "first", json!([])), &mut io);
+    d.frame(json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"first","items":[],"status":"completed"}}}), &mut io);
+    d.frame(snapshot("root", "first", json!([])), &mut io);
+    let step = |title: &str, state| PlanItem { title: title.into(), state };
+    assert_eq!(plans(), vec![vec![step("A", WorkState::Done), step("B", WorkState::Running),
+        step("C", WorkState::Pending)], vec![], vec![step("D", WorkState::Unknown)]]);
+    d.frame(start("second"), &mut io);
+    d.frame(snapshot("root", "first", json!([{"step":"stale","status":"pending"}])), &mut io);
+    assert_eq!(plans(), vec![Vec::<PlanItem>::new()]);
+}
+
+#[test]
+fn wait_and_partial_collab_results_preserve_individual_receiver_states() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.thread = "root".into();
+    d.turn = Some("turn".into());
+    let call = |method: &str, id: &str, tool: &str, status: &str, receivers: Value, states: Value| {
+        let mut params = json!({"threadId":"root","turnId":"turn","item":{
+            "type":"collabAgentToolCall","id":id,"tool":tool,"status":status,"senderThreadId":"root",
+            "receiverThreadIds":receivers,"agentsStates":states,"model":null,"reasoningEffort":null,
+            "prompt":if tool == "spawnAgent" {Some("Review parser")} else {None}
+        }});
+        params[if method == "item/started" {"startedAtMs"} else {"completedAtMs"}] = json!(123);
+        json!({"method":method,"params":params})
+    };
+    d.frame(call("item/started", "spawn", "spawnAgent", "inProgress", json!([]), json!({})), &mut io);
+    d.frame(call("item/completed", "spawn", "spawnAgent", "completed", json!(["a"]),
+        json!({"a":{"status":"running","message":null}})), &mut io);
+    d.frame(call("item/started", "wait", "wait", "inProgress", json!(["a","b","c"]), json!({})), &mut io);
+    // A completed wait with no received results does not finish any agent.
+    d.frame(call("item/completed", "wait", "wait", "completed", json!([]), json!({})), &mut io);
+    d.frame(call("item/completed", "wait2", "wait", "failed", json!(["a","b","c"]),
+        json!({"b":{"status":"completed","message":"Reviewed"},"c":{"status":"errored","message":"No model"}})), &mut io);
+    let mut workers = vec![];
+    let mut calls = vec![];
+    while let Ok(e) = events.try_recv() {
+        match e {
+            Event::Worker(w) => workers.push((w.id, w.state, w.detail)),
+            Event::Text { kind: Kind::Tool, key, .. } => calls.push(key),
+            _ => {}
+        }
+    }
+    assert_eq!(calls, ["spawn", "spawn", "wait", "wait", "wait2"]);
+    assert_eq!(workers, vec![
+        ("a".into(), WorkState::Running, Some("Review parser".into())),
+        ("b".into(), WorkState::Unknown, None), ("c".into(), WorkState::Unknown, None),
+        ("b".into(), WorkState::Done, Some("Reviewed".into())),
+        ("c".into(), WorkState::Failed, Some("No model".into())),
+    ]);
+}
+
+#[test]
+fn child_activity_can_finish_after_its_parent_without_reopening_or_overwriting_a_later_turn() {
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.thread = "root".into();
+    d.turn = Some("first".into());
+    let thread = |id: &str, parent: &str| json!({"method":"thread/started","params":{"thread":{
+        "id":id,"source":{"subAgent":{"thread_spawn":{"depth":1,"parent_thread_id":parent,"agent_nickname":"Ada"}}},
+        "agentNickname":"Ada","status":{"type":"active","activeFlags":[]},"turns":[]
+    }}});
+    let activity = |kind: &str| json!({"method":"item/completed","params":{
+        "threadId":"root","turnId":"first","completedAtMs":123,"item":{"type":"subAgentActivity",
+        "id":"activity","kind":kind,"agentThreadId":"worker","agentPath":"/root/review"}
+    }});
+    let status = |id: &str, ty: &str| json!({"method":"thread/status/changed","params":{
+        "threadId":id,"status":{"type":ty}
+    }});
+    d.frame(thread("neighbor", "other"), &mut io);
+    d.frame(status("neighbor", "systemError"), &mut io);
+    d.frame(thread("worker", "root"), &mut io);
+    let Event::Worker(w) = events.try_recv().unwrap() else { panic!("child missing") };
+    assert_eq!((w.id.as_str(), w.name.as_deref(), w.state), ("worker", Some("Ada"), WorkState::Running));
+    d.frame(json!({"method":"turn/completed","params":{"threadId":"root","turn":{"id":"first","items":[],"status":"completed"}}}), &mut io);
+    assert!(matches!(events.try_recv().unwrap(), Event::Busy(false)));
+    d.frame(status("worker", "idle"), &mut io);
+    d.frame(activity("interrupted"), &mut io);
+    let Event::Worker(w) = events.try_recv().unwrap() else { panic!("late activity missing") };
+    assert_eq!((w.id.as_str(), w.state), ("worker", WorkState::Cancelled));
+    assert!(events.try_recv().is_err());
+    d.frame(json!({"method":"turn/started","params":{"threadId":"root","turn":{"id":"next","items":[],"status":"inProgress"}}}), &mut io);
+    d.frame(activity("completed"), &mut io);
+    assert!(matches!(events.try_recv().unwrap(), Event::Busy(true)));
+    assert!(events.try_recv().is_err());
+    // A genuinely later outcome for the same worker still names its original
+    // parent turn. Only the old timestamp above, not the parent ID, was stale.
+    let mut later = activity("completed");
+    later["params"]["completedAtMs"] = json!(200);
+    d.frame(later, &mut io);
+    assert!(matches!(events.try_recv().unwrap(), Event::Worker(w) if w.id == "worker" && w.state == WorkState::Done));
 }

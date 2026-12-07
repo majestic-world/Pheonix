@@ -98,8 +98,36 @@ impl ChatCommand {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum WorkState {
+    Pending,
+    Running,
+    Done,
+    Failed,
+    Cancelled,
+    Unknown,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PlanItem {
+    pub title: String,
+    pub state: WorkState,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct WorkerUpdate {
+    pub id: String,
+    pub name: Option<String>,
+    pub detail: Option<String>,
+    pub state: WorkState,
+}
+
 #[derive(Clone, Debug)]
 pub(crate) enum Event {
+    /// Complete provider snapshot; an empty plan clears the previous one.
+    Plan(Vec<PlanItem>),
+    /// Incremental update keyed by the provider's worker identity.
+    Worker(WorkerUpdate),
     ImageSupport(bool),
     Commands(Vec<ChatCommand>),
     /// Latest context occupancy, not cumulative usage across model calls.

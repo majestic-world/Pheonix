@@ -10,6 +10,7 @@ mod model_identity;
 mod model_palette;
 mod question;
 mod timeline;
+mod tracker;
 mod transcript;
 
 use crate::{
@@ -36,6 +37,7 @@ use std::{
     time::{Duration, Instant},
 };
 use timeline::Timeline;
+use tracker::Tracker;
 
 pub struct ChatClosed;
 
@@ -55,6 +57,7 @@ pub struct ChatView {
     session: ChatSession,
     _pump: Task<()>,
     timeline: Timeline,
+    tracker: Option<Entity<Tracker>>,
     composer: Entity<TextareaState>,
     completion: Completion,
     context_meter: ContextMeter,
@@ -148,6 +151,7 @@ impl ChatView {
             session,
             _pump: pump,
             timeline: Timeline::new(),
+            tracker: None,
             composer,
             completion: Completion::new(),
             context_meter: ContextMeter::default(),
@@ -188,6 +192,9 @@ impl ChatView {
         self.awaiting_send = false;
         self.close_pickers();
         self.finish_work();
+        if let Some(tracker) = &self.tracker {
+            tracker.update(cx, |t, cx| { t.disconnect(); cx.notify(); });
+        }
         self.busy = false;
         self.options_open = false;
         self.editing = None;
@@ -207,6 +214,16 @@ impl ChatView {
         let mut events = events.peekable();
         while let Some(event) = events.next() {
             match event {
+                Event::Plan(plan) => {
+                    if !plan.is_empty() || self.tracker.is_some() {
+                        self.tracker.get_or_insert_with(|| cx.new(|_| Tracker::default()))
+                            .update(cx, |t, cx| { t.replace_plan(plan); cx.notify(); });
+                    }
+                }
+                Event::Worker(worker) => {
+                    self.tracker.get_or_insert_with(|| cx.new(|_| Tracker::default()))
+                        .update(cx, |t, cx| { t.update_worker(worker); cx.notify(); });
+                }
                 Event::Text {
                     kind,
                     key,
@@ -599,6 +616,9 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .gap(px(4.))
+            .when_some(self.tracker.as_ref().filter(|t| !t.read(cx).is_empty()), |d, t| {
+                d.child(t.clone())
+            })
             .when(self.options_open, |d| d.child(self.settings(cx)))
             .when_some(self.attachment_strip(cx), |d, strip| d.child(strip))
             .when_some(self.completion_panel(w, cx), |d, panel| d.child(panel))

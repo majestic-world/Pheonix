@@ -1,4 +1,6 @@
 mod code;
+mod plan;
+mod workers;
 #[cfg(test)]
 mod tests;
 
@@ -7,6 +9,8 @@ use std::{collections::HashMap, fmt::Write};
 use serde_json::Value;
 
 use self::code::{CodeInput, CodeTool};
+use self::plan::{Plans, is_todo_write};
+use self::workers::Workers;
 use super::super::usage;
 use super::{Event, Kind, Wire, note, string};
 
@@ -17,6 +21,8 @@ pub(super) struct Output {
     streams: HashMap<String, Stream>,
     next_block: HashMap<String, usize>,
     serial: u64,
+    plans: Plans,
+    workers: Workers,
     // Compare the SDK result with the last top-level text, never a nested agent's.
     answer: Option<(String, String)>,
 }
@@ -30,12 +36,14 @@ struct Block {
     key: String,
     thought: bool,
     code: Option<CodeInput>,
+    quiet_input: bool,
 }
 
 impl Output {
     pub(super) fn reset(&mut self) {
         self.streams.clear();
         self.next_block.clear();
+        self.plans.reset_calls();
         self.answer = None;
     }
 
@@ -48,13 +56,16 @@ impl Output {
     }
 
     pub(super) fn message(&mut self, mut frame: Value, io: &mut Wire) {
+        let top_level = frame["parent_tool_use_id"].is_null() && frame["agent_id"].is_null();
         if string(&frame, "type") == "stream_event" {
             let event = frame["event"].take();
-            return self.partial(string(&frame, "parent_tool_use_id"), event, io);
+            return self.partial(string(&frame, "parent_tool_use_id"), top_level, event, io);
         }
         let assistant = string(&frame, "type") == "assistant";
         let error = frame["error"].is_string();
-        let top_level = frame["parent_tool_use_id"].is_null();
+        if assistant && !error {
+            self.workers.assistant(&frame, io);
+        }
         let content = frame["message"].get_mut("content").map(Value::take);
         let Some(Value::Array(blocks)) = content else {
             return;
@@ -73,6 +84,11 @@ impl Output {
         } else {
             0
         };
+        // The SDK attaches structured output to the user envelope, not its block.
+        // Never attribute one payload to several parallel tool results.
+        let payload = &frame["tool_use_result"];
+        let output = (payload.is_null() || blocks.iter().filter(|b| b["type"] == "tool_result").count() == 1)
+            .then_some(payload);
         for (i, mut block) in blocks.into_iter().enumerate() {
             if !assistant && !is_result(string(&block, "type")) {
                 continue;
@@ -80,6 +96,16 @@ impl Output {
             let index = (offset + i) as u64;
             if top_level && (!assistant || error || block["type"] != "text") {
                 self.answer = None;
+            }
+            if assistant && block["type"] == "tool_use" && !error {
+                self.workers.call(&block);
+                if top_level && self.plans.call(&block).is_some() && is_todo_write(&block) {
+                    note(io, Kind::Tool, block_key(&id, index), format!("{} ({})", string(&block, "name"), string(&block, "id")));
+                    continue;
+                }
+            } else if !assistant && block["type"] == "tool_result" {
+                self.workers.result(&block, output.unwrap_or(&Value::Null), io);
+                if top_level && self.plans.result(&block, output, io) == Some(true) { continue; }
             }
             if let Some(tool) = CodeTool::from_block(&block) {
                 let key = code::key(&block, &id, index);
@@ -117,10 +143,10 @@ impl Output {
         }
     }
 
-    fn partial(&mut self, parent: &str, mut event: Value, io: &mut Wire) {
+    fn partial(&mut self, parent: &str, top_level: bool, mut event: Value, io: &mut Wire) {
         match string(&event, "type") {
             "message_start" => {
-                if parent.is_empty() {
+                if top_level {
                     self.answer = None;
                 }
                 if let Some(message) = event["message"]["id"].as_str() {
@@ -142,7 +168,7 @@ impl Output {
                     return;
                 };
                 let mut content = event["content_block"].take();
-                if parent.is_empty() {
+                if top_level {
                     self.answer = None;
                 }
                 let thought = matches!(string(&content, "type"), "thinking" | "redacted_thinking");
@@ -156,10 +182,11 @@ impl Output {
                     let had_text = tool.snapshot(key.clone(), content["input"].take(), false, io);
                     CodeInput::new(tool, had_text)
                 });
-                if code.is_none()
+                let quiet_input = top_level && is_todo_write(&content);
+                if !quiet_input && code.is_none()
                     && let Some((kind, text)) = render(content, false)
                 {
-                    if parent.is_empty() && kind == Kind::Assistant {
+                    if top_level && kind == Kind::Assistant {
                         Self::remember(&mut self.answer, &key, &text, false);
                     }
                     io.emit(Event::Text {
@@ -169,7 +196,7 @@ impl Output {
                         append: thought,
                     });
                 }
-                s.blocks.insert(i, Block { key, thought, code });
+                s.blocks.insert(i, Block { key, thought, code, quiet_input });
             }
             "content_block_delta" => {
                 let Some(block) = event["index"]
@@ -178,6 +205,7 @@ impl Output {
                 else {
                     return;
                 };
+                if block.quiet_input { return; }
                 let delta = &mut event["delta"];
                 if let Some(code) = &mut block.code {
                     if string(delta, "type") == "input_json_delta"
@@ -196,7 +224,7 @@ impl Output {
                 if let Value::String(text) = delta[field].take()
                     && !text.is_empty()
                 {
-                    if parent.is_empty() && kind == Kind::Assistant {
+                    if top_level && kind == Kind::Assistant {
                         Self::remember(&mut self.answer, &block.key, &text, true);
                     }
                     io.emit(Event::Text {
@@ -231,6 +259,7 @@ impl Output {
     }
 
     pub(super) fn system(&mut self, frame: &Value, io: &mut Wire) {
+        if self.workers.system(frame, io) { return; }
         let (kind, field) = match string(frame, "subtype") {
             "local_command_output" => (Kind::Info, "content"),
             "task_started" | "task_progress" => (Kind::Info, "description"),
@@ -324,6 +353,10 @@ impl Output {
             );
         }
     }
+}
+
+fn field<'a>(value: &'a Value, key: &str) -> Option<&'a str> {
+    value[key].as_str().filter(|s| !s.trim().is_empty())
 }
 
 fn block_key(message: &str, index: u64) -> String {

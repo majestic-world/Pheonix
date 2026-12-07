@@ -5,8 +5,9 @@ mod edits;
 mod options;
 #[cfg(test)]
 mod tests;
+mod work;
 
-use super::{Action, Agent, ChatCommand, Choice, Event, Kind, Protocol, Wire, usage};
+use super::{Action, Agent, ChatCommand, Choice, Event, Kind, PlanItem, Protocol, Wire, WorkState, WorkerUpdate, usage};
 use content::{Tool, block, raw};
 use options::{Control, Route};
 use serde_json::{Value, json};
@@ -55,6 +56,7 @@ pub(super) struct Driver {
     chunk_group: u64,
     answer_key: Option<String>,
     tools: HashMap<String, Tool>,
+    work: work::Tracker,
     permissions: HashMap<String, Permission>,
 }
 
@@ -84,6 +86,7 @@ impl Driver {
             chunk_group: 0,
             answer_key: None,
             tools: HashMap::new(),
+            work: work::Tracker::default(),
             permissions: HashMap::new(),
         }
     }
@@ -292,6 +295,7 @@ impl Driver {
             tool.close_code(self.turn, id, io);
         }
         self.tools.clear();
+        self.work.end_turn();
         self.answer_key = None;
         io.emit(Event::Busy(false));
     }
@@ -425,6 +429,36 @@ impl Driver {
         }
     }
 
+    // A child has its own conversation and plan. Retain its actual tool activity
+    // (OpenCode namespaces these call IDs), but never splice its reasoning, answer,
+    // or plan into the parent's stream.
+    fn child_content(&mut self, update: &mut Value, io: &mut Wire) {
+        if matches!(update["sessionUpdate"].as_str(), Some("tool_call" | "tool_call_update"))
+            && let Some(id) = update["toolCallId"].as_str().map(str::to_owned)
+        {
+            let tool = self.tools.entry(id.clone()).or_default();
+            tool.patch(update);
+            tool.publish(self.turn, &id, io);
+        }
+    }
+
+    fn child_notification(&mut self, params: &mut Value, io: &mut Wire) {
+        if self.agent != Agent::OpenCode || self.session.is_none()
+            || params["rootSessionId"].as_str() != self.session.as_deref()
+        {
+            return;
+        }
+        let Some(child) = params["childSessionId"].as_str().filter(|s| !s.is_empty()) else { return };
+        match params["type"].as_str() {
+            Some("status") => self.work.child_status(child, params, io),
+            Some("update") => {
+                self.work.observed_child(child, params["title"].as_str(), io);
+                self.child_content(&mut params["update"], io);
+            }
+            _ => {}
+        }
+    }
+
     fn session_update(&mut self, mut params: Value, io: &mut Wire) {
         if self.session.is_none() {
             let tag = &params["update"]["sessionUpdate"];
@@ -453,6 +487,13 @@ impl Driver {
         let Some(v) = params.get_mut("update") else {
             return;
         };
+        if self.agent == Agent::OpenCode
+            && let Some(child) = v["_meta"]["opencode/child-session"]["id"].as_str().filter(|s| !s.is_empty())
+        {
+            self.work.observed_child(child, v["_meta"]["opencode/child-session"]["title"].as_str(), io);
+            self.child_content(v, io);
+            return;
+        }
         match v["sessionUpdate"].as_str() {
             Some(name @ ("agent_message_chunk" | "agent_thought_chunk")) => {
                 let kind = if name == "agent_message_chunk" {
@@ -500,6 +541,7 @@ impl Driver {
                 if tag == "tool_call" || self.chunk_kind != Some(Kind::Thought) {
                     self.end_chunk(io);
                 }
+                self.work.tool(self.agent, self.turn, &id, v, io);
                 let tool = self.tools.entry(id.clone()).or_default();
                 tool.patch(v);
                 tool.publish(self.turn, &id, io);
@@ -509,22 +551,10 @@ impl Driver {
                     return;
                 };
                 self.answer_key = None;
-                let mut text = String::from("Plano");
-                for entry in entries {
-                    if let Some(task) = entry["content"].as_str() {
-                        let state = entry["status"].as_str().unwrap_or("pending");
-                        let _ = write!(text, "\n[{state}] {task}");
-                    }
-                }
                 if self.chunk_kind != Some(Kind::Thought) {
                     self.end_chunk(io);
                 }
-                io.emit(Event::Text {
-                    kind: Kind::Info,
-                    key: format!("acp:{}:plan", self.turn),
-                    text,
-                    append: false,
-                });
+                self.work.plan(entries, io);
             }
             Some("usage_update") => {
                 let (used, total) = context_usage(v);
@@ -610,11 +640,15 @@ impl Protocol for Driver {
                 }
             }
         }
+        let mut capabilities = json!({"session":{"configOptions":{"boolean":{}},"notices":{}}});
+        if self.agent == Agent::OpenCode {
+            capabilities["_meta"] = json!({"opencode/child-session-updates":true});
+        }
         self.request(
             "initialize",
             json!({"protocolVersion":VERSION,
                 "clientInfo":{"name":"phoenix", "version":env!("CARGO_PKG_VERSION")},
-                "clientCapabilities":{"session":{"configOptions":{"boolean":{}},"notices":{}}}
+                "clientCapabilities":capabilities
             }),
             Request::Initialize,
             io,
@@ -708,6 +742,7 @@ impl Protocol for Driver {
             let id = v.get_mut("id").map(Value::take);
             match (v["method"].as_str(), id) {
                 (Some("session/update"), None) => self.session_update(v["params"].take(), io),
+                (Some("opencode/session/child_update"), None) => self.child_notification(&mut v["params"], io),
                 (Some("$/cancel_request"), None) => { self.withdraw(&v["params"]["requestId"], io); }
                 (Some("session/request_permission"), Some(id)) => self.permission(id, &mut v["params"], io),
                 (_, Some(id)) => io.send(json!({"jsonrpc":"2.0", "id":id, "error":{"code":-32601, "message":"Unsupported client method"}})),

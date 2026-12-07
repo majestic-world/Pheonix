@@ -473,6 +473,174 @@ fn plan_notice_and_parallel_tool_completion_do_not_split_a_thought() {
     assert_eq!(ended, [&first.0, &next.0].map(String::as_str));
 }
 
+fn workers(events: Vec<Event>) -> Vec<WorkerUpdate> {
+    events.into_iter().filter_map(|event| match event {
+        Event::Worker(worker) => Some(worker),
+        _ => None,
+    }).collect()
+}
+
+#[test]
+fn omp_phases_and_abandonment_survive_the_following_lossy_acp_mirror() {
+    let mut p = Peer::open(json!({"sessionId":"s"}));
+    p.prompt();
+    p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"t","name":"todo",
+        "kind":"think","status":"pending","rawInput":{"op":"drop","task":"Package binaries"}}));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed",
+        "rawOutput":{"content":[{"type":"text","text":"Remaining items: none."}],
+            "details":{"op":"drop","storage":"session","phases":[
+                {"name":"Design","tasks":[{"content":"Review","status":"completed"}]},
+                {"name":"Build","tasks":[{"content":"Package binaries","status":"abandoned"}]}
+            ]}}}));
+    p.update("s", json!({"sessionUpdate":"plan","entries":[
+        {"content":"Review","priority":"medium","status":"completed"},
+        {"content":"Package binaries","priority":"medium","status":"completed"}
+    ]}));
+    p.update("foreign", json!({"sessionUpdate":"plan","entries":[]}));
+    p.update("s", json!({"sessionUpdate":"plan","entries":[{"content":"New task","status":"new_status"}]}));
+    p.update("s", json!({"sessionUpdate":"plan","entries":[]}));
+    let events = p.drain();
+    assert!(events.iter().any(|e| matches!(e, Event::Text { kind: Kind::Tool, text, .. } if text.contains("Remaining items"))));
+    let plans: Vec<_> = events.into_iter().filter_map(|e| match e { Event::Plan(items) => Some(items), _ => None }).collect();
+    assert_eq!(plans, vec![
+        vec![PlanItem { title:"Design · Review".into(), state:WorkState::Done },
+            PlanItem { title:"Build · Package binaries".into(), state:WorkState::Cancelled }],
+        vec![PlanItem { title:"New task".into(), state:WorkState::Unknown }], vec![],
+    ]);
+}
+
+#[test]
+fn omp_batch_progress_and_final_results_correlate_by_slot_not_display_name_or_order() {
+    let mut p = Peer::open(json!({"sessionId":"s"}));
+    p.prompt();
+    p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"batch","name":"task",
+        "kind":"other","status":"pending","rawInput":{"context":"Review changes","tasks":[
+            {"name":"Audit","agent":"task","task":"Inspect parser"},
+            {"agent":"task","steps":["Review storage","Review queries"]}
+        ]}}));
+    let requested = workers(p.drain());
+    assert_eq!(requested.len(), 2);
+    assert_ne!(requested[0].id, requested[1].id);
+    assert!(requested.iter().all(|w| w.state == WorkState::Pending));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"batch","status":"in_progress",
+        "rawOutput":{"content":[{"type":"text","text":"Running 2 agents..."}],
+            "details":{"results":[],"progress":[{"index":1,"id":"Cedar","agent":"task",
+                "task":"Review storage","status":"running"}]}}}));
+    let running = workers(p.drain());
+    assert_eq!(running.len(), 1);
+    assert_eq!(running[0].id, requested[1].id);
+    assert_eq!(running[0].name.as_deref(), Some("Cedar"));
+    assert_eq!(running[0].state, WorkState::Running);
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"batch",
+        "rawOutput":{"details":{"progress":[{"index":1,"id":"Cedar","currentToolIntent":"Checking query bounds"}]}}}));
+    let patch = workers(p.drain());
+    assert_eq!(patch.len(), 1);
+    assert_eq!((&patch[0].id, patch[0].state), (&requested[1].id, WorkState::Running));
+    assert_eq!(patch[0].detail.as_deref(), Some("Checking query bounds"));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"batch","status":"completed",
+        "rawOutput":{"content":[{"type":"text","text":"Results"}],"details":{"results":[
+            {"index":1,"id":"Cedar","task":"Review storage","exitCode":1,"aborted":true},
+            {"index":0,"id":"Audit2","task":"Inspect parser","exitCode":0,"aborted":false}
+        ]}}}));
+    let finished = workers(p.drain());
+    assert_eq!(finished.len(), 2);
+    assert_eq!((&finished[0].id, finished[0].state), (&requested[1].id, WorkState::Cancelled));
+    assert_eq!((&finished[1].id, finished[1].state), (&requested[0].id, WorkState::Done));
+    assert_eq!(finished[1].name.as_deref(), Some("Audit2"));
+}
+
+#[test]
+fn omp_detached_ack_is_not_completion_and_wait_resolves_only_the_observed_worker() {
+    let mut p = Peer::open(json!({"sessionId":"s"}));
+    let call = p.prompt();
+    p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"spawn","name":"task","rawInput":{}}));
+    assert!(workers(p.drain()).is_empty());
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"spawn","status":"completed",
+        "rawOutput":{"content":[{"type":"text","text":"Spawned Audit"}],"details":{"results":[],
+            "async":{"state":"running","jobId":"Audit","type":"task"},
+            "progress":[{"index":0,"id":"Audit","agent":"task","status":"running","task":"Review parser"}]}}}));
+    p.answer(&call, json!({"stopReason":"end_turn"}));
+    let spawned = workers(p.drain());
+    assert_eq!(spawned.len(), 1);
+    assert_eq!(spawned[0].state, WorkState::Running);
+    p.prompt();
+    p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"w","name":"wait","rawInput":{}}));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"w","status":"completed",
+        "rawOutput":{"details":{"op":"wait","jobs":[
+            {"id":"shell-1","type":"bash","status":"completed"},
+            {"id":"Audit","agentUrlId":"Audit","type":"task","status":"failed","errorText":"Stopped"}
+        ]}}}));
+    let result = workers(p.drain());
+    assert_eq!(result.len(), 1);
+    assert_eq!((&result[0].id, result[0].state), (&spawned[0].id, WorkState::Failed));
+    p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"r","name":"read","rawInput":{"path":"proc://"}}));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"r","status":"completed",
+        "rawOutput":{"details":{"proc":{"jobs":[{"type":"bash","id":"sh","status":"running"}],
+            "agents":[{"id":"Other","parentId":"main","live":false,"activity":"Reading"}]}}}}));
+    let registry = workers(p.drain());
+    assert_eq!(registry.len(), 1);
+    assert_eq!((registry[0].name.as_deref(), registry[0].state), (Some("Other"), WorkState::Unknown));
+}
+
+#[test]
+fn omp_final_only_results_do_not_invent_intermediate_states_or_assume_an_exit_code() {
+    let mut p = Peer::open(json!({"sessionId":"s"}));
+    p.prompt();
+    p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"f","name":"task","rawInput":{}}));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"f","status":"completed",
+        "rawOutput":{"content":[{"type":"text","text":"Success"}],"details":{"results":[
+            {"id":"A","index":0,"exitCode":0,"error":"Invalid output"},
+            {"id":"B","index":1,"output":"All done!"}
+        ]}}}));
+    let seen = workers(p.drain());
+    assert_eq!(seen.iter().map(|w| w.state).collect::<Vec<_>>(), [WorkState::Failed, WorkState::Unknown]);
+}
+
+#[test]
+fn opencode_child_lifecycle_wins_over_spawn_ack_and_keeps_child_content_out_of_parent_plan() {
+    let mut p = Peer::new();
+    p.driver.agent = Agent::OpenCode;
+    p.driver.start(&mut p.wire);
+    let init = p.call();
+    assert_eq!(init["params"]["clientCapabilities"]["_meta"]["opencode/child-session-updates"], true);
+    p.answer(&init, json!({"protocolVersion":1}));
+    let open = p.call();
+    p.answer(&open, json!({"sessionId":"s"}));
+    p.prompt();
+    let note = |root: &str, status: &str| json!({"jsonrpc":"2.0","method":"opencode/session/child_update",
+        "params":{"type":"status","rootSessionId":root,"parentSessionId":root,"depth":1,
+            "childSessionId":"child","title":"Audit","status":status}});
+    p.frame(note("other","failed"));
+    p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"c","name":"subagent","rawInput":{},"status":"pending"}));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"c","status":"in_progress",
+        "rawInput":{"agent":"review","description":"Inspect parser","prompt":"Look for parser errors"}}));
+    p.frame(note("s","created"));
+    p.frame(note("s","running"));
+    p.update("s", json!({"sessionUpdate":"plan","_meta":{"opencode/child-session":{"id":"child","title":"Audit"}},"entries":[]}));
+    p.frame(note("s","interrupted"));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"c","status":"completed",
+        "rawOutput":{"metadata":{"sessionID":"child","status":"running"}}}));
+    let events = p.drain();
+    assert!(!events.iter().any(|e| matches!(e, Event::Plan(_))));
+    let children = workers(events);
+    assert!(children.iter().all(|w| w.id == "child"));
+    assert_eq!(children.iter().map(|w| w.state).collect::<Vec<_>>(),
+        [WorkState::Pending, WorkState::Running, WorkState::Cancelled, WorkState::Cancelled]);
+    assert_eq!(children.last().unwrap().detail.as_deref(), Some("Inspect parser"));
+}
+
+#[test]
+fn opencode_todowrite_publishes_confirmed_metadata_not_proposed_input() {
+    let mut p = Peer::open(json!({"sessionId":"s"}));
+    p.driver.agent = Agent::OpenCode;
+    p.prompt();
+    p.update("s", json!({"sessionUpdate":"tool_call","toolCallId":"t","name":"todowrite","rawInput":{"todos":[]}}));
+    p.update("s", json!({"sessionUpdate":"tool_call_update","toolCallId":"t","status":"completed",
+        "rawOutput":{"metadata":{"todos":[{"content":"Migrate data","status":"cancelled"}]}}}));
+    let plans: Vec<_> = p.drain().into_iter().filter_map(|e| match e { Event::Plan(items) => Some(items), _ => None }).collect();
+    assert_eq!(plans, vec![vec![PlanItem { title:"Migrate data".into(), state:WorkState::Cancelled }]]);
+}
+
 #[test]
 fn named_thoughts_reusing_a_message_id_do_not_reopen_an_earlier_phase() {
     let mut peer = Peer::open(json!({"sessionId":"s"}));

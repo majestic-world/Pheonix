@@ -1,3 +1,5 @@
+mod progress;
+
 use super::*;
 use crate::chat::prompt::mixed_fixture;
 

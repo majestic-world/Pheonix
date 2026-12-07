@@ -67,6 +67,20 @@ for await (const line of createInterface({input:process.stdin})) {
     }
     case 'session/prompt': {
       turn = id;
+      if (params.prompt.some(part => part.text === 'Acompanhar revisão local')) {
+        const plan = statuses => update({sessionUpdate:'plan',entries:['Ler fontes','Revisar parser','Validar'].map((content,i)=>({content,status:statuses[i]}))});
+        const worker = {index:0,id:'Audit',agent:'task',task:'Inspecionar parser'};
+        plan(['completed','in_progress','pending']);
+        update({sessionUpdate:'tool_call',toolCallId:'inspect',name:'task',title:'task',kind:'other',status:'pending',rawInput:{agent:'task',name:worker.id,task:worker.task}});
+        update({sessionUpdate:'tool_call_update',toolCallId:'inspect',status:'in_progress',rawOutput:{details:{results:[],progress:[{...worker,status:'running'}]}}});
+        await displayed('worker-visible');
+        plan(['completed','completed','completed']);
+        update({sessionUpdate:'tool_call_update',toolCallId:'inspect',status:'completed',rawOutput:{details:{results:[{...worker,exitCode:0,aborted:false,output:'Verificado'}]}}});
+        await displayed('worker-finished');
+        update({sessionUpdate:'plan',entries:[]});
+        reply({stopReason:'end_turn'});
+        break;
+      }
       if (process.env.PHOENIX_CHAT_BURST === '1') { void streamUntilCancelled(id); break; }
       if (++count === 2) {
         const kind = 'agent_thought_chunk', messageId = 'live-thought';

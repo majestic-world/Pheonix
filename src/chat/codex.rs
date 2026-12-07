@@ -4,6 +4,7 @@ use std::collections::HashMap;
 use std::path::Path;
 
 mod output;
+mod progress;
 mod requests;
 mod skills;
 mod speed;
@@ -18,6 +19,8 @@ pub(super) struct Driver {
     pending: HashMap<u64, &'static str>,
     thread: String,
     turn: Option<String>,
+    last_turn: Option<String>,
+    progress: progress::Progress,
     starting: bool,
     cancel: bool,
     answer: Option<Answer>,
@@ -88,6 +91,8 @@ impl Driver {
             pending: HashMap::new(),
             thread: String::new(),
             turn: None,
+            last_turn: None,
+            progress: progress::Progress::default(),
             starting: false,
             cancel: false,
             answer: None,
@@ -253,6 +258,7 @@ impl Driver {
     fn observe_turn(&mut self, turn: &Value, io: &mut Wire) {
         if self.turn.is_none() && let Some(id) = turn["id"].as_str() {
             self.turn = Some(id.into());
+            self.progress.start_turn(io);
             if self.cancel {
                 self.interrupt(io);
             }
@@ -415,6 +421,10 @@ impl super::Protocol for Driver {
             let p = &v["params"];
             if !v["id"].is_null() {
                 self.request(method, &v["id"], p, io);
+            } else if method == "thread/started" {
+                self.progress.child_started(&p["thread"], &self.thread, io);
+            } else if method == "thread/status/changed" {
+                self.progress.child_status(s(p, "threadId"), &p["status"], io);
             } else if p["threadId"].as_str().is_none_or(|id| id == self.thread) {
                 self.notice(method, p, io);
             }
@@ -549,6 +559,19 @@ impl super::Protocol for Driver {
 
 impl Driver {
     fn notice(&mut self, method: &str, p: &Value, io: &mut Wire) {
+        let is_current = !self.thread.is_empty()
+            && p["threadId"].as_str() == Some(self.thread.as_str())
+            && self.turn.as_deref().is_some_and(|turn| p["turnId"] == turn);
+        if matches!(method, "item/started" | "item/completed") && p["item"]["type"] == "subAgentActivity" {
+            // Children can finish asynchronously after the parent turn stops. Do
+            // not feed their activity into answer detection or reopen the turn.
+            if p["threadId"] == self.thread.as_str() && p["turnId"].is_string() {
+                let just_finished = self.turn.is_none()
+                    && self.last_turn.as_deref().is_some_and(|turn| p["turnId"] == turn);
+                self.progress.activity(&p["item"], &self.thread, progress::item_time(p), is_current || just_finished, io);
+            }
+            return;
+        }
         if method.starts_with("item/")
             && p["turnId"].as_str().is_some_and(|id| Some(id) != self.turn.as_deref())
         {
@@ -619,7 +642,9 @@ impl Driver {
                     .join("\n"),
                 false,
             ),
-            "turn/started" => {
+            "turn/started" if p["threadId"] == self.thread.as_str()
+                && p["turn"]["id"].as_str().is_some_and(|id| Some(id) != self.last_turn.as_deref())
+                && p["turn"]["status"].as_str().is_none_or(|status| status == "inProgress") => {
                 self.observe_turn(&p["turn"], io);
                 io.emit(Event::Busy(true));
             }
@@ -699,23 +724,13 @@ impl Driver {
                     });
                 }
             }
-            "turn/plan/updated" => {
-                let plan = rows(&p["plan"])
-                    .iter()
-                    .map(|step| format!("{}: {}", s(step, "status"), s(step, "step")))
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                text(
-                    io,
-                    Kind::Info,
-                    format!("{}:plan", s(p, "turnId")),
-                    plan,
-                    false,
-                );
-            }
+            "turn/plan/updated" if is_current => self.progress.plan(&p["plan"], io),
             "item/started" | "item/completed" => {
                 let item = &p["item"];
                 if self.turn.is_some() {
+                    if is_current && item["type"] == "collabAgentToolCall" {
+                        self.progress.collab(item, &self.thread, progress::item_time(p), io);
+                    }
                     self.observe_item(item, method == "item/started");
                 }
                 if s(item, "type") == "fileChange" {
@@ -743,7 +758,7 @@ impl Driver {
         }
     }
     fn finish(&mut self, io: &mut Wire) {
-        self.turn = None;
+        self.last_turn = self.turn.take();
         self.starting = false;
         self.cancel = false;
         self.answer = None;

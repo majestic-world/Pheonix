@@ -110,7 +110,7 @@ function chatHover(win, find, get, marker, pid) {
 }
 
 // Replay a real ACP handshake offline, including a burst, a declined permission and cancellation.
-export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false, burstCancel=false}={}) {
+export async function verifyChat(computer, executable, inspect, {images=false, completions=false, effortOnly=false, burstCancel=false, tracker=false}={}) {
   const root = await mkdtemp(join(tmpdir(), 'Phoenix chat '));
   const profile = join(root, 'profile'), project = join(root, 'workspace');
   const settings = join(profile, 'Phoenix IDE', 'projects.json');
@@ -124,7 +124,7 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     await writeFile(join(project,'docs','guia rápido.md'),'');
   }
   await writeFile(shim, `@echo off\r\nnode.exe "${resolve('tests/fixtures/chat-acp.mjs')}" %*\r\n`);
-  await writeFile(settings, JSON.stringify({folders:[project],current:project,programs:[null,process.env.ComSpec,null,shim]}));
+  await writeFile(settings, JSON.stringify({folders:[project],current:project,agent_chat:tracker,programs:[null,process.env.ComSpec,null,shim]}));
   const app = spawn(executable, [], {cwd:project,env:{...process.env,LOCALAPPDATA:profile,PHOENIX_CHAT_TRACE:trace,PHOENIX_CHAT_ANSWER:answer,PHOENIX_CHAT_BURST:burstCancel?'1':'0'},stdio:'ignore'});
   const exited = new Promise(resolve => app.once('exit',resolve));
   let win;
@@ -141,6 +141,29 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     const get = title => until(()=>find(title),title);
     const click = async title => (await get(title)).click();
     const frames = async () => (await readFile(trace,'utf8').catch(()=>'' )).split('\n').filter(Boolean).map(l=>JSON.parse(l));
+    if (tracker) {
+      await click('Abrir Oh My Pi');
+      await get('Modelo local: Venice · DeepSeek');
+      assert.equal(await find('Tarefas: 0/0'),undefined,'no empty tracking panel');
+      await click('Mensagem ao agente'); await win.type('Acompanhar revisão local'); await win.press('enter');
+      await get('Tarefas: 1/3'); await get('Revisar parser · Em andamento');
+      await get('Subagentes: 1 em execução');
+      const workerRow = async state => (await win.ax()).split('\n').some(line=>line.includes('Audit · '+state));
+      await until(()=>workerRow('Em andamento'),'live worker row');
+      if (inspect) await inspect(win,'tracking-active');
+      await click('Tarefas: 1/3');
+      await until(async()=>!await find('Revisar parser · Em andamento'),'folded plan');
+      assert.ok(await workerRow('Em andamento'),'folding tasks must not hide subagents');
+      await writeFile(`${trace}.worker-visible`,'');
+      await get('Tarefas: 3/3'); await get('Subagentes: 1');
+      await until(()=>workerRow('Concluído'),'worker completion in the same panel');
+      await click('Subagentes: 1');
+      await click('Tarefas: 3/3'); await get('Validar · Concluído');
+      await writeFile(`${trace}.worker-finished`,'');
+      await until(async()=>!await find('Tarefas: 3/3'),'empty plan removed');
+      await get('Subagentes: 1');
+      return {tasksReplaced:true,workerLifecycle:true,independentCollapse:true};
+    }
     await click('Abrir Codex'); await get('Sessão 1: Codex');
     await click('Preferências'); await click('Chat');
     await until(async () => JSON.parse(await readFile(settings,'utf8')).agent_chat, 'saved chat mode');
@@ -262,7 +285,7 @@ export async function verifyChat(computer, executable, inspect, {images=false, c
     await hover.copy('Sua mensagem','Copiar prompt',prompt);
     await hover.hidden('Mensagem do agente');
     await hover.copy('Resposta final','Copiar resposta final',answer);
-    for (const row of [receipt,'Plano\n[completed] Conferir o exemplo','Expandir Ferramenta','Expandir Raciocínio','Uso de tokens']) await hover.hidden(row);
+    for (const row of [receipt,'Conferir o exemplo · Concluído','Expandir Ferramenta','Expandir Raciocínio','Uso de tokens']) await hover.hidden(row);
     assert.equal((await get('Enviar')).enabled, false, 'clearing the submitted draft disables send');
     await get(selectedModel);
     if (inspect) await inspect(win, 'finished');

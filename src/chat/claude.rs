@@ -319,6 +319,7 @@ impl Protocol for Driver {
                 if self.ready
                     && !self.busy
                     && frame["parent_tool_use_id"].is_null()
+                    && frame["agent_id"].is_null()
                     && (frame["type"] == "assistant" || frame["event"]["type"] == "message_start")
                 {
                     self.busy = true;
@@ -344,7 +345,7 @@ impl Protocol for Driver {
                     );
                 }
             }
-            "result" if frame["parent_tool_use_id"].is_null() && (self.busy || !self.ready) => {
+            "result" if frame["parent_tool_use_id"].is_null() && frame["agent_id"].is_null() && (self.busy || !self.ready) => {
                 if let Some(uuid) = frame["uuid"].as_str()
                     && !self.results.insert(uuid.to_owned())
                 {
