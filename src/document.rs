@@ -15,6 +15,7 @@ use gpui_kit::component::{
     input::{Editor, EditorState, InputEvent},
     text::TextView,
 };
+use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rfd::AsyncFileDialog;
 use std::{
     fmt::Write as _,
@@ -23,11 +24,42 @@ use std::{
     ops::Range,
     path::{Path, PathBuf},
     sync::Arc,
+    time::Duration,
 };
 
 actions!(document, [SaveDocument]);
 
 const PREVIEW_BYTES: usize = 16 * 1024;
+
+/// Why a document reads its file again.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reading {
+    Open,
+    /// The user discards the draft.
+    Discard,
+    /// Another program changed the file while the document had no draft.
+    Follow,
+}
+
+/// Watch the file's folder so a clean document follows edits other programs make, including
+/// editors that save by replacing the file.
+fn watch_file(path: &Path, wake: async_channel::Sender<()>) -> Option<RecommendedWatcher> {
+    let parent = path.parent()?;
+    let name = path.file_name()?.to_os_string();
+    let mut watcher = notify::recommended_watcher(move |event: notify::Result<notify::Event>| {
+        let touched = event.map_or(true, |e| {
+            !matches!(e.kind, EventKind::Access(_))
+                && (e.need_rescan()
+                    || e.paths.iter().any(|p| p.file_name().is_some_and(|n| n.eq_ignore_ascii_case(&name))))
+        });
+        if touched {
+            let _ = wake.try_send(());
+        }
+    })
+    .ok()?;
+    watcher.watch(parent, RecursiveMode::NonRecursive).ok()?;
+    Some(watcher)
+}
 
 enum DocumentBody {
     Notice(&'static str),
@@ -247,15 +279,33 @@ pub struct Document {
     scroll: ScrollHandle,
     /// Markdown shows formatted until the user switches to the editor.
     formatted: bool,
+    /// Wakes `_follow` when the file changes on disk; replaced when the file moves.
+    disk_wake: async_channel::Sender<()>,
+    _watcher: Option<RecommendedWatcher>,
+    _follow: Task<()>,
 }
 
 impl EventEmitter<DocumentChanged> for Document {}
 
 impl Document {
     pub fn new(root: PathBuf, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
+        let (disk_wake, changed) = async_channel::bounded(1);
+        let follow = cx.spawn_in(window, async move |this, cx| {
+            while changed.recv().await.is_ok() {
+                // Writers touch a file several times per save; read once it settles.
+                cx.background_executor().timer(Duration::from_millis(150)).await;
+                while changed.try_recv().is_ok() {}
+                if this.update_in(cx, |document, window, cx| document.follow_disk(window, cx)).is_err() {
+                    return;
+                }
+            }
+        });
         let mut document = Self {
             display: Self::display(&root, &path),
             formatted: is_markdown(&path),
+            _watcher: watch_file(&path, disk_wake.clone()),
+            disk_wake,
+            _follow: follow,
             root,
             resolved_root: None,
             path,
@@ -270,11 +320,22 @@ impl Document {
             error: None,
             scroll: ScrollHandle::new(),
         };
-        document.read_disk(false, None, window, cx);
+        document.read_disk(Reading::Open, None, window, cx);
         document
     }
 
-    fn read_disk(&mut self, discard: bool, notice: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+    /// Show what another program wrote, unless the user has a draft; a draft keeps its own
+    /// conflict check on save. A read or save in flight is retried once it settles.
+    fn follow_disk(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.saving {
+            let _ = self.disk_wake.try_send(());
+        } else if !self.dirty() && self.conflict.is_none() {
+            self.read_disk(Reading::Follow, None, window, cx);
+        }
+    }
+
+    fn read_disk(&mut self, reading: Reading, notice: Option<SharedString>, window: &mut Window, cx: &mut Context<Self>) {
+        let discard = reading == Reading::Discard;
         if self.saving { return; }
         let revision = self.revision;
         let generation = self.disk_generation;
@@ -291,6 +352,17 @@ impl Document {
             let _ = this.update_in(cx, |document, window, cx| {
                 document.saving = false;
                 if generation != document.disk_generation { cx.notify(); return; }
+                if reading == Reading::Follow {
+                    // A draft started meanwhile, or the file holds what the editor already shows.
+                    let unchanged = match (&document.body, &loaded) {
+                        (Body::Edit { format, .. }, Ok(Loaded::Edit(_, read))) => format.0 == read.0,
+                        _ => false,
+                    };
+                    if document.revision != revision || document.path != path || unchanged {
+                        cx.notify();
+                        return;
+                    }
+                }
                 if discard && (document.revision != revision || document.path != path) {
                     document.error = Some("O rascunho mudou; o recarregamento foi cancelado.".into());
                     cx.notify();
@@ -390,6 +462,7 @@ impl Document {
             self.error = Some("Arquivo movido. Confira o rascunho e tente novamente.".into());
         }
         self.path = path;
+        self._watcher = watch_file(&self.path, self.disk_wake.clone());
         cx.notify();
     }
 
@@ -531,7 +604,7 @@ impl Document {
                         document.recoveries.clear();
                         document.previewed_recovery = None;
                         if document.path == target {
-                            document.read_disk(false, warning.map(Into::into), window, cx);
+                            document.read_disk(Reading::Open, warning.map(Into::into), window, cx);
                         } else {
                             document.error = Some(warning.unwrap_or_else(|| format!("Versão restaurada em {}.", target.display())).into());
                         }
@@ -659,7 +732,7 @@ impl Render for Document {
                 })))
                 .when(!matches!(self.conflict, Some(DiskConflict::Missing | DiskConflict::MissingParent)), |d| {
                     d.child(action("reload-document", "Descartar e recarregar", cx.listener(|document, _, window, cx| {
-                        document.read_disk(true, None, window, cx);
+                        document.read_disk(Reading::Discard, None, window, cx);
                     })))
                 })
                 .when(matches!(self.conflict, Some(DiskConflict::Missing)), |d| {
