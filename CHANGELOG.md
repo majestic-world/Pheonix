@@ -14,6 +14,11 @@
 - Instale com `npx skills add majestic-world/Phoenix` e atualize com `npx skills update`.
 - A partir da versão 1.1.0, `phoenix-start-repository` inclui `@AGENTS.md` no `CLAUDE.md` para compartilhar as instruções com o Claude sem duplicá-las. Se o arquivo já existir, seu conteúdo é preservado.
 
+### Extensões do Oh My Pi
+- `phoenix-endpoint` adiciona o comando `/endpoint` para gerenciar provedores e modelos.
+- `phoenix-turn-time` mostra a duração e o uso de tokens ao fim de cada turno.
+- As duas extensões podem ser instaladas e atualizadas separadamente pelo marketplace Phoenix. Consulte as [instruções e a limitação conhecida no Windows](README.md#extensões-do-oh-my-pi).
+
 ## 0.3
 
 ### Projetos e workspaces
