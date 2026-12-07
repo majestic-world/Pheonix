@@ -337,7 +337,7 @@ pub(crate) fn menu_entry(
     .disabled(entry == Entry::Disabled)
 }
 
-/// A panel heading's glyph on a tinted plate: the anchor of the Files and Git headers.
+/// The Files panel heading's glyph on a tinted plate.
 pub(crate) fn icon_tile(glyph: &'static str) -> Div {
     let p = palette();
     div()

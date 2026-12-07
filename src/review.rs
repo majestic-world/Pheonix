@@ -11,7 +11,7 @@ use crate::{
     modal::confirm,
     repository::{self, Change, Snapshot, Stat},
     theme::{git_status, palette},
-    workspace::{Entry, action, copy_with_check, copyable, icon_tile, menu_entry, pill, primary_action, wash},
+    workspace::{Entry, action, copy_with_check, copyable, menu_entry, pill, primary_action, wash},
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
@@ -1332,15 +1332,15 @@ impl Review {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(10.))
-                    .child(icon_tile("icons/git-branch.svg"))
+                    .gap(px(6.))
+                    .child(svg().path("icons/git-branch.svg").size(px(15.)).flex_none().text_color(rgb(p.accent)))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
                             .flex()
-                            .flex_col()
-                            .gap(px(3.))
+                            .items_center()
+                            .gap(px(6.))
                             .child(
                                 copyable("git-branch", repo.branch.clone(), self.copied)
                                     .text_size(px(14.))
@@ -1352,17 +1352,9 @@ impl Review {
                                         copy_with_check(v, branch, |v: &mut Review| &mut v.copied, cx);
                                     })),
                             )
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .min_w_0()
-                                    .children(sync)
-                                    .child(div().flex_1())
-                                    .child(stat_label(totals)),
-                            ),
+                            .children(sync),
                     )
+                    .child(stat_label(totals))
                     .child(self.branch_menu(repo, cx))
                     .child(self.more_menu(repo, cx))
                     .child(
