@@ -686,7 +686,7 @@ impl Phoenix {
                 .items_center()
                 .p(px(3.))
                 .gap(px(2.))
-                .rounded(px(10.))
+                .rounded(px(6.))
                 .bg(rgb(palette().frame));
             for (mode, label, glyph) in [
                 (InspectorMode::Files, "Arquivos", "icons/folder-tree.svg"),
