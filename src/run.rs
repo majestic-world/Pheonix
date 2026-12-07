@@ -1,5 +1,5 @@
 //! Run configurations, like an IDE's Run button: per project, a tool (Make, Cargo, npm,
-//! Gradle…) and its task. F1 or the bug button runs the active one in a hidden
+//! Gradle…) and its task. F1 or the run button runs the active one in a hidden
 //! PowerShell whose terminal opens as a tab of its own without taking focus. Running
 //! again stops the last run first, with the whole process tree it started.
 use crate::{
@@ -518,7 +518,7 @@ impl Phoenix {
         task.update(cx, |s, cx| s.focus(w, cx));
     }
 
-    /// The bug button beside the session chooser; right-click manages the configurations.
+    /// The run button beside the session chooser; right-click manages the configurations.
     pub(crate) fn run_button(&self, cx: &Context<Self>) -> impl IntoElement + use<> {
         let project = self.project_of(&self.directory);
         let configs = self.prefs.run_configs.get(&project).cloned().unwrap_or_default();
@@ -535,11 +535,11 @@ impl Phoenix {
             (Some(name), _) => format!("Executar {name} (F1)"),
         };
         let p = palette();
-        let glyph = |color: u32| svg().path("icons/bug.svg").size(px(16.)).flex_none().text_color(rgb(color));
+        let glyph = |color: u32| svg().path("icons/play.svg").size(px(15.)).flex_none().text_color(rgb(color));
         let icon = match state {
             Some(RunState::Starting) => svg()
                 .path("icons/loader-circle.svg")
-                .size(px(16.))
+                .size(px(15.))
                 .flex_none()
                 .text_color(rgb(p.accent))
                 .with_animation(
@@ -550,25 +550,11 @@ impl Phoenix {
                 .into_any_element(),
             Some(RunState::Running) => glyph(p.git_added).into_any_element(),
             Some(RunState::Failed(_)) => glyph(p.git_deleted).into_any_element(),
-            _ => glyph(p.muted).into_any_element(),
+            _ => glyph(p.faint).into_any_element(),
         };
         let tip: SharedString = label.clone().into();
         let has_output = state.is_some();
-        div()
-            .id("run-project")
-            .role(Role::Button)
-            .aria_label(label)
-            .tab_index(0)
-            .size(px(30.))
-            .flex_none()
-            .flex()
-            .items_center()
-            .justify_center()
-            .rounded(px(8.))
-            .cursor_pointer()
-            .hover(|d| d.bg(rgb(palette().raised)))
-            .focus_visible(|d| d.bg(rgb(palette().focus)))
-            .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+        crate::chrome::tool_frame("run-project", label)
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(|v, _, w, cx| v.run_project(w, cx)))
             .child(icon)
@@ -706,7 +692,7 @@ impl Render for RunForm {
             .flex()
             .flex_col()
             .child(dialog::header(
-                "icons/bug.svg",
+                "icons/play.svg",
                 Tone::Accent,
                 title,
                 "F1 executa a configuração ativa do projeto na pasta aberta.",

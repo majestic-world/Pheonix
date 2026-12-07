@@ -4,7 +4,7 @@ use crate::{
     review::Review,
     tabs::{Closing, Content, Tab},
     theme::*,
-    workspace::{Entry, folder_name, menu_entry},
+    workspace::{Entry, folder_name, menu_entry, wash},
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -79,30 +79,54 @@ fn icon(path: &'static str, color: u32, dimension: f32) -> Svg {
         .text_color(rgb(color))
 }
 
+/// The frame every header tool button shares: a compact square that lights up on hover.
+pub(crate) fn tool_frame(id: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(title)
+        .tab_index(0)
+        .size(px(28.))
+        .flex_none()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(3.))
+        .cursor_pointer()
+        .hover(|d| d.bg(wash(palette().text, 0.07)))
+        .focus_visible(|d| d.bg(rgb(palette().focus)))
+        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+}
+
 fn tool_button(
     id: &'static str,
     title: &'static str,
     path: &'static str,
     active: bool,
 ) -> Stateful<Div> {
+    // Active reads by color alone: the accent against the faint idle glyphs.
+    tool_frame(id, title)
+        .tooltip(move |w, cx| Tooltip::new(title).build(w, cx))
+        .child(icon(path, if active { palette().accent } else { palette().faint }, 15.))
+}
+
+/// Header buttons sit together on one quiet plate, like a segmented control.
+fn toolbar() -> Div {
     div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(title)
-        .tab_index(0)
-        .size(px(30.))
         .flex_none()
         .flex()
         .items_center()
-        .justify_center()
-        .rounded(px(8.))
-        .cursor_pointer()
-        .when(active, |d| d.bg(rgb(palette().selected)))
-        .hover(|d| d.bg(rgb(palette().raised)))
-        .focus_visible(|d| d.bg(rgb(palette().focus)))
-        .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
-        .tooltip(move |w, cx| Tooltip::new(title).build(w, cx))
-        .child(icon(path, if active { palette().text } else { palette().muted }, 16.))
+        .gap(px(2.))
+        .p(px(3.))
+        .rounded(px(4.))
+        .border_1()
+        .border_color(rgb(palette().line))
+        .bg(rgb(palette().raised))
+}
+
+/// Separates the actions from the view toggles inside a toolbar.
+fn toolbar_divider() -> Div {
+    div().w(px(1.)).h(px(16.)).mx(px(3.)).flex_none().bg(rgb(palette().line))
 }
 
 /// `(index, count)` places the tab in the strip, for the context menu.
@@ -148,7 +172,7 @@ fn workspace_tab(
                 format!("Sessão {id}: {tool}"),
                 format!("{tool} #{id} · {state}"),
                 if *tool == crate::run::TAB {
-                    icon("icons/bug.svg", palette().muted, 14.).into_any_element()
+                    icon("icons/play.svg", palette().muted, 14.).into_any_element()
                 } else {
                     agent_logo(tool, 14., scale).into_any_element()
                 },
@@ -542,19 +566,21 @@ impl Phoenix {
             .border_b_1()
             .border_color(rgb(palette().line))
             .child(
-                tool_button(
-                    "side-nav",
-                    "Alternar navegação",
-                    "icons/panel-left.svg",
-                    nav,
-                )
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.show_nav = Some(!nav);
-                    if compact && !nav {
-                        v.show_inspector = Some(false)
-                    }
-                    cx.notify()
-                })),
+                toolbar().child(
+                    tool_button(
+                        "side-nav",
+                        "Alternar navegação",
+                        "icons/panel-left.svg",
+                        nav,
+                    )
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.show_nav = Some(!nav);
+                        if compact && !nav {
+                            v.show_inspector = Some(false)
+                        }
+                        cx.notify()
+                    })),
+                ),
             )
             // The strip scrolls its own content; the scrollbar overlays it from outside.
             .child(
@@ -568,50 +594,54 @@ impl Phoenix {
                     .horizontal_scrollbar(scroll),
             )
             .child(
-                tool_button(
-                    "new-terminal",
-                    "Nova aba PowerShell",
-                    "icons/plus.svg",
-                    false,
-                )
-                .aria_description("Atalho: Ctrl+T")
-                .on_click(cx.listener(|v, _, w, cx| v.launch(0, w, cx))),
-            )
-            .child(self.run_button(cx))
-            .child(
-                tool_button(
-                    "session-chooser",
-                    "Nova sessão",
-                    "icons/house.svg",
-                    launchpad,
-                )
-                .aria_description("Escolher PowerShell, Codex, Claude Code, Oh My Pi ou OpenCode")
-                .aria_expanded(launchpad)
-                .on_click(cx.listener(|v, _, w, cx| {
-                    if v.launcher_open && v.active != 0 {
-                        v.activate_tab(v.active, w, cx);
-                    } else {
-                        v.launcher_open = true;
-                        v.settings = false;
-                        w.focus(&v.workspace_focus, cx);
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(
-                tool_button(
-                    "inspector",
-                    "Inspetor de arquivos e Git",
-                    "icons/panel-right.svg",
-                    inspect,
-                )
-                .on_click(cx.listener(move |v, _, _, cx| {
-                    v.show_inspector = Some(!inspect);
-                    if compact && !inspect {
-                        v.show_nav = Some(false)
-                    }
-                    cx.notify()
-                })),
+                toolbar()
+                    .child(
+                        tool_button(
+                            "new-terminal",
+                            "Nova aba PowerShell",
+                            "icons/plus.svg",
+                            false,
+                        )
+                        .aria_description("Atalho: Ctrl+T")
+                        .on_click(cx.listener(|v, _, w, cx| v.launch(0, w, cx))),
+                    )
+                    .child(self.run_button(cx))
+                    .child(toolbar_divider())
+                    .child(
+                        tool_button(
+                            "session-chooser",
+                            "Nova sessão",
+                            "icons/house.svg",
+                            launchpad,
+                        )
+                        .aria_description("Escolher PowerShell, Codex, Claude Code, Oh My Pi ou OpenCode")
+                        .aria_expanded(launchpad)
+                        .on_click(cx.listener(|v, _, w, cx| {
+                            if v.launcher_open && v.active != 0 {
+                                v.activate_tab(v.active, w, cx);
+                            } else {
+                                v.launcher_open = true;
+                                v.settings = false;
+                                w.focus(&v.workspace_focus, cx);
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        tool_button(
+                            "inspector",
+                            "Inspetor de arquivos e Git",
+                            "icons/panel-right.svg",
+                            inspect,
+                        )
+                        .on_click(cx.listener(move |v, _, _, cx| {
+                            v.show_inspector = Some(!inspect);
+                            if compact && !inspect {
+                                v.show_nav = Some(false)
+                            }
+                            cx.notify()
+                        })),
+                    ),
             );
         let body = div()
             .id(if showing_terminal {
