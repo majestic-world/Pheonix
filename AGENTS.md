@@ -3,6 +3,7 @@
 - Write code and comments in English. Reply to the user in Brazilian Portuguese (pt-BR).
 - Commit only when the user requests it or a manually invoked skill explicitly requires it. Use Conventional Commits with the description in pt-BR.
 - Match singular or plural to the count: `1 classe`, `2 classes`, not `classe(s)`.
+- Record every significant user-facing change, including fixes, skills, and extensions, in `CHANGELOG.md` as part of the same change. Use `package.version` from `Cargo.toml` for the release heading (omit a trailing `.0` patch); create the heading if missing. Describe what changed for the user in pt-BR.
 
 ## Agent skills
 

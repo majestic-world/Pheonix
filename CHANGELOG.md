@@ -3,8 +3,12 @@
 ## 0.4
 
 ### Navegador de projeto
-- Preview HTTP(S) em uma aba do projeto, com visualização Desktop ou emulação de iPhone, iPad e MacBook pelo WebView2 do Windows.
+- Abra várias abas de navegador por projeto. Cada aba mantém sua página e seu histórico. A visualização usa o WebView2 do Windows, com modo Desktop ou emulação de iPhone, iPad e MacBook.
+- A barra de endereço abre links e pesquisa texto no Google. Endereços sem protocolo, como `localhost:3000`, usam HTTP; um `https://` explícito é preservado.
 - **Selecionar elemento** copia HTML, estilos e seletor. Cole no chat ou terminal de sua escolha; não é necessário ter um agente aberto.
+
+### Interface
+- O botão `+` abre o menu **Nova aba** para escolher PowerShell, um agente ou o navegador. `Ctrl+T` continua abrindo o PowerShell diretamente.
 
 ### Executar
 - O indicador do `F1` gira apenas durante a preparação da tarefa. O botão volta a mostrar o ícone de execução verde quando a tarefa entra em execução ou termina com sucesso; em caso de falha, o ícone fica vermelho.
