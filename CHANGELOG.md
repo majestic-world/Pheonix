@@ -6,6 +6,9 @@
 - Preview HTTP(S) em uma aba do projeto, com visualização Desktop ou emulação de iPhone, iPad e MacBook pelo WebView2 do Windows.
 - **Selecionar elemento** copia HTML, estilos e seletor. Cole no chat ou terminal de sua escolha; não é necessário ter um agente aberto.
 
+### Executar
+- O indicador do `F1` gira apenas durante a preparação da tarefa. O botão volta a mostrar o ícone de execução verde quando a tarefa entra em execução ou termina com sucesso; em caso de falha, o ícone fica vermelho.
+
 ## 0.3
 
 ### Projetos e workspaces
