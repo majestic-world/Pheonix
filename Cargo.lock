@@ -4713,6 +4713,7 @@ dependencies = [
  "similar",
  "tempfile",
  "ureq",
+ "url",
  "webview2-com",
  "which",
  "windows 0.62.2",

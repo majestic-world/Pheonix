@@ -488,10 +488,14 @@ impl Phoenix {
     pub(crate) fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let width = f32::from(w.viewport_size().width);
         let nav = self.show_nav.unwrap_or(width >= 780.);
-        let inspect = self.browser.is_none() && self.show_inspector.unwrap_or(width >= 1000.);
         let compact = width < 780.;
         if self.context_folder.as_ref() != Some(&self.directory) {
             let previous = self.context_folder.replace(self.directory.clone());
+            if let Some(previous) = &previous && let Some(browser) = self.browser.take() {
+                browser.hide();
+                self.parked_browsers.insert(previous.clone(), browser);
+            }
+            self.browser = self.parked_browsers.remove(&self.directory);
             if let (Some(previous), Some(review)) = (previous, self.review.take()) {
                 review.update(cx, |r, cx| r.set_visible(false, cx));
                 if review.read(cx).has_pending_writes() {
@@ -501,6 +505,7 @@ impl Phoenix {
             self.review = self.parked_reviews.remove(&self.directory);
             self.explorer = None;
         }
+        let inspect = self.browser.is_none() && self.show_inspector.unwrap_or(width >= 1000.);
         let show_files = inspect && self.prefs.inspector_mode != InspectorMode::Git;
         let show_git = inspect && self.prefs.inspector_mode != InspectorMode::Files;
         let diff = self.active_diff().cloned();
@@ -738,7 +743,8 @@ impl Phoenix {
         if let Some(browser) = &self.browser {
             let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some();
             layout = layout.child(div().id("project-browser").role(Role::Group).aria_label("Navegador")
-                .w(px((width * 0.35).max(180.))).h_full().flex_none().child(browser.surface(obscured)));
+                .w(px((width * 0.35).max(180.))).h_full().flex_none().flex().flex_col()
+                .child(browser.toolbar(cx)).child(div().flex_1().min_h_0().child(browser.surface(obscured))));
         }
         if inspect {
             let mut segments = div()

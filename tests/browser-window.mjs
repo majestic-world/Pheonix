@@ -7,7 +7,7 @@ import { setTimeout as delay } from 'node:timers/promises';
 import { gitEnvironment } from './git-environment.mjs';
 import { pressButton } from './window-controls.mjs';
 
-export async function verifyBrowserPanel(computer, executable, { missingRuntime = false } = {}) {
+export async function verifyBrowserPanel(computer, executable, { missingRuntime = false, scenario } = {}) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix browser '));
   const config = join(profile, 'Phoenix IDE');
   let app;
@@ -16,7 +16,9 @@ export async function verifyBrowserPanel(computer, executable, { missingRuntime 
     const project = join(profile, 'project'), shim = join(profile, 'agent.cmd');
     await mkdir(project);
     await writeFile(shim, `@echo off\r\nnode.exe "${resolve('tests/fixtures/chat-acp.mjs')}" %*\r\n`);
-    await writeFile(join(config, 'projects.json'), JSON.stringify({folders:[project], current:project, agent_chat:true, programs:[null,null,null,shim]}));
+    const beta = join(profile, 'Beta');
+    await mkdir(beta);
+    await writeFile(join(config, 'projects.json'), JSON.stringify({folders:[project,beta], current:project, agent_chat:true, programs:[null,null,null,shim]}));
     const env = {...gitEnvironment(profile), PHOENIX_CHAT_TRACE:join(profile,'rpc.jsonl')};
     if (missingRuntime) env.WEBVIEW2_BROWSER_EXECUTABLE_FOLDER = join(profile, 'missing-runtime');
     const isolatedExe = join(profile, 'phoenix.exe');
@@ -46,6 +48,7 @@ export async function verifyBrowserPanel(computer, executable, { missingRuntime 
     const loaded = Date.now() + 12000;
     while (!await welcome() && Date.now() < loaded) await delay(100);
     assert.ok(await welcome(), 'WebView2 must display its start page');
+    if (scenario) { await scenario(win, profile); return; }
     const resize = async command => {
       // UIA refuses caption actions on some background windows; target the fixture HWND only.
       const script = `Add-Type 'using System;using System.Runtime.InteropServices;public class FixtureWindow{[DllImport("user32")] public static extern bool ShowWindowAsync(IntPtr w,int c);}'; [void][FixtureWindow]::ShowWindowAsync([IntPtr]${Number(record.id)},${command})`;

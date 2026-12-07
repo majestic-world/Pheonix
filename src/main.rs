@@ -64,6 +64,7 @@ enum InspectorMode {
 
 struct Phoenix {
     browser: Option<std::rc::Rc<browser::Browser>>,
+    parked_browsers: HashMap<PathBuf, std::rc::Rc<browser::Browser>>,
     focus: FocusHandle,
     focused_terminal: Option<u64>,
     directory: PathBuf,
@@ -422,6 +423,7 @@ fn main() {
                     .detach();
                     let mut phoenix = Phoenix {
                         browser: None,
+                        parked_browsers: HashMap::new(),
                         focus,
                         focused_terminal: None,
                         terminal_focus_on_return: false,
