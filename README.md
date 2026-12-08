@@ -63,7 +63,7 @@ Com `make`:
 | `make build` | compila em release |
 | `make run` | abre o perfil `fast` |
 | `make dev` | abre em debug |
-| `make dist` | gera `dist\Phoenix Installer.exe` (requer Inno Setup 6) |
+| `make dist` | gera `dist\Phoenix Installer.exe` com saída por etapas (requer Node.js e Inno Setup 6; use `ISCC=<caminho>` se ele estiver em outra pasta) |
 
 ## Documentação
 

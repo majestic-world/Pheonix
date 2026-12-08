@@ -3,7 +3,7 @@
 ; Non-commercial use only
 
 #define MyAppName "Phoenix IDE"
-; Passed by `make dist` from Cargo.toml: ISCC -DMyAppVersion=<version> setup.iss
+; Passed by `make dist` (scripts/dist.mjs) from Cargo.toml: ISCC /DMyAppVersion=<version> setup.iss
 #ifndef MyAppVersion
   #error MyAppVersion is not defined. Build the installer with `make dist`.
 #endif
