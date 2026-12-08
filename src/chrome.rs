@@ -100,7 +100,7 @@ pub(crate) fn tool_frame(id: &'static str, title: impl Into<SharedString>) -> St
         .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
 }
 
-fn tool_button(
+pub(crate) fn tool_button(
     id: &'static str,
     title: &'static str,
     path: &'static str,
@@ -113,7 +113,7 @@ fn tool_button(
 }
 
 /// Header buttons sit together on one quiet plate, like a segmented control.
-fn toolbar() -> Div {
+pub(crate) fn toolbar() -> Div {
     div()
         .flex_none()
         .flex()

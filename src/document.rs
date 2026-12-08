@@ -99,11 +99,11 @@ fn language(path: &Path) -> Language {
     else {
         return Language::Plain;
     };
-    // Diff recognizes these file extensions in addition to the registry's language aliases.
+    // Map file extensions that are not aliases in the language registry.
     Language::from_str(match extension.to_ascii_lowercase().as_str() {
         "jsx" | "mjs" | "cjs" => "javascript",
         "mts" | "cts" => "typescript",
-        "htm" => "html",
+        "htm" | "svg" => "html",
         "pyi" => "python",
         other => other,
     })
@@ -709,7 +709,8 @@ impl Render for Document {
             .flex()
             .items_center()
             .gap_2()
-            .h(px(36.))
+            .min_h(px(36.))
+            .py(px(5.))
             .px_3()
             .border_b_1()
             .border_color(rgb(palette().line))
@@ -802,6 +803,24 @@ impl Render for Document {
 mod tests {
     use super::{DocumentBody, EDIT_BYTES, HighlightTheme, Loaded, PREVIEW_BYTES, fs, load, load_stream, preview_bytes, write_copy, write_text, WriteOutcome};
     use std::io::Seek;
+    use std::path::Path;
+
+    #[test]
+    fn previewable_documents_highlight_source_tokens_in_both_themes() {
+        for theme in [HighlightTheme::default_light(), HighlightTheme::default_dark()] {
+            for (name, source, token) in [
+                ("readme.MD", "# Phoenix\n", "Phoenix"),
+                ("notes.markdown", "## Detalhes\n", "Detalhes"),
+                ("logo.SVG", "<svg><path fill=\"red\"/></svg>", "path"),
+            ] {
+                let offset = source.find(token).unwrap();
+                let spans = super::document_highlights(Path::new(name), source, &theme);
+                assert!(spans.iter().any(|(range, style)| {
+                    range.contains(&offset) && style.color.is_some()
+                }), "missing syntax color on {token} in {name}");
+            }
+        }
+    }
 
     #[test]
     fn highlights_use_displayed_utf8_offsets_in_a_truncated_document() {

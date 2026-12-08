@@ -5,6 +5,7 @@
 ### Arquivos
 - Clicar em uma imagem na árvore abre a prévia na aba central, mantendo as proporções.
 - Markdown e SVG abrem com o código à esquerda e a prévia à direita. É possível mostrar só o código ou só a prévia sem perder o rascunho; ao fechar e reabrir o arquivo, a aba volta ao modo dividido.
+- O editor destaca a sintaxe de Markdown e SVG. No cabeçalho, os ícones de código, divisão e olho alternam entre os três modos, com espaço acima e abaixo do grupo.
 
 ## 0.7
 

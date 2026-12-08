@@ -1,5 +1,5 @@
 use super::{Body, Document, DocumentBody, svg};
-use crate::{theme::palette, workspace::action};
+use crate::{chrome::{tool_button, toolbar}, theme::palette};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{input::Editor, text::TextView};
 use std::{path::Path, sync::Arc, time::Duration};
@@ -116,28 +116,19 @@ impl Document {
     }
 
     pub(super) fn mode_controls(&self, cx: &Context<Self>) -> Div {
-        div().flex_none().flex().gap(px(2.)).children(
+        toolbar().children(
             [
-                (Layout::Code, "view-code", "Código"),
-                (Layout::Split, "view-split", "Dividido"),
-                (Layout::Preview, "view-preview", "Prévia"),
+                (Layout::Code, "view-code", "Código", "icons/code.svg"),
+                (Layout::Split, "view-split", "Dividido", "icons/columns-2.svg"),
+                (Layout::Preview, "view-preview", "Prévia", "icons/eye.svg"),
             ]
-            .map(|(mode, id, label)| {
-                let selected = self.layout == mode;
-                action(
-                    id,
-                    label,
-                    cx.listener(move |doc, _, _, cx| {
+            .map(|(mode, id, label, icon)| {
+                tool_button(id, label, icon, self.layout == mode)
+                    .aria_selected(self.layout == mode)
+                    .on_click(cx.listener(move |doc, _, _, cx| {
                         doc.layout = mode;
                         cx.notify();
-                    }),
-                )
-                .py(px(2.))
-                .aria_selected(selected)
-                .when(selected, |b| {
-                    b.bg(rgb(palette().selected))
-                        .border_color(rgb(palette().primary))
-                })
+                    }))
             }),
         )
     }
