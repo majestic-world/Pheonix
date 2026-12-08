@@ -2,6 +2,9 @@
 
 ## 0.6
 
+### Skills
+- `phoenix-start-repository` agora cria o `.gitattributes` com `* text=auto eol=lf`, evitando diffs fantasmas no Git causados por diferenças de fim de linha (CRLF/LF).
+
 ### Interface
 - Arquivos e pastas ignorados pelo Git, como `target` e `dist` quando estão no `.gitignore`, aparecem com nomes e ícones em cinza mais escuro na árvore sem deixar de ser navegáveis.
 - O ícone do botão de execução (`F1`) fica verde só enquanto a tarefa roda; quando ela termina com sucesso, volta à cor normal sem precisar fechar a aba do terminal. Falhas continuam em vermelho.
