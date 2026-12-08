@@ -694,14 +694,13 @@ impl Render for Document {
             Body::Edit { .. } | Body::Read(DocumentBody::Text { .. }) => PreviewKind::for_path(&self.path),
             Body::Read(_) => None,
         };
-        let (status, tone): (SharedString, u32) = match &self.body {
+        let status = match &self.body {
             Body::Read(DocumentBody::Text { truncated: true, .. }) => {
-                ("Somente leitura · primeiros 16 KiB".into(), palette().muted)
+                Some("Somente leitura · primeiros 16 KiB")
             }
-            Body::Read(_) => ("Somente leitura".into(), palette().muted),
-            Body::Edit { .. } if self.saving => ("Salvando…".into(), palette().muted),
-            Body::Edit { .. } if self.dirty() => ("Não salvo".into(), palette().warning),
-            Body::Edit { .. } => ("Salvo".into(), palette().faint),
+            Body::Read(_) => Some("Somente leitura"),
+            Body::Edit { .. } if self.saving => Some("Salvando…"),
+            Body::Edit { .. } => None,
         };
         let editable = matches!(self.body, Body::Edit { .. });
         let header = div()
@@ -718,8 +717,8 @@ impl Render for Document {
             .text_size(px(12.))
             .text_color(rgb(palette().muted))
             .child(Icon::new(IconName::File).size(px(14.)))
-            .child(div().flex_1().min_w_0().truncate().child(self.display.clone()))
-            .child(div().flex_none().text_color(rgb(tone)).child(status))
+            .child(crate::chrome::document_title(self.display.clone(), self.dirty()).flex_1())
+            .when_some(status, |d, status| d.child(div().flex_none().child(status)))
             .when(kind.is_some(), |d| d.child(self.mode_controls(cx)))
             .when(editable && self.dirty() && self.error.is_some() && !self.saving, |d| {
                 d.child(action("save-copy", "Salvar uma cópia", cx.listener(|document, _, window, cx| {

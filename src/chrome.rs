@@ -131,6 +131,14 @@ fn toolbar_divider() -> Div {
     div().w(px(1.)).h(px(16.)).mx(px(3.)).flex_none().bg(rgb(palette().line))
 }
 
+/// Keep the unsaved marker visible even when a long name is truncated.
+pub(crate) fn document_title(title: SharedString, unsaved: bool) -> Div {
+    div().min_w_0().flex().items_center()
+        .when(unsaved, |d| d.font_weight(FontWeight::BOLD))
+        .child(div().min_w_0().truncate().child(title))
+        .when(unsaved, |d| d.child(div().flex_none().child("*")))
+}
+
 /// `(index, count)` places the tab in the strip, for the context menu.
 fn workspace_tab(
     tab: &Tab,
@@ -207,7 +215,7 @@ fn workspace_tab(
                 .id(("select-tab", id))
                 .role(Role::Button)
                 .aria_label(label)
-                .aria_description(tip.clone())
+                .aria_description(if unsaved { format!("{tip} · Alterações não salvas").into() } else { tip.clone() })
                 .aria_selected(selected)
                 .tab_index(0)
                 .h_full()
@@ -224,24 +232,13 @@ fn workspace_tab(
                 .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
                 .on_click(cx.listener(move |v, _, w, cx| v.activate_tab(id, w, cx)))
                 .child(glyph)
-                .child(div().min_w_0().truncate().child(title))
+                .child(document_title(title, unsaved))
                 .when(exited, |d| {
                     d.child(
                         div()
                             .text_size(px(11.))
                             .text_color(rgb(palette().faint))
                             .child("encerrada"),
-                    )
-                })
-                .when(unsaved, |d| {
-                    d.child(
-                        div()
-                            .id(("unsaved", id))
-                            .aria_label("Alterações não salvas")
-                            .size(px(7.))
-                            .flex_none()
-                            .rounded_full()
-                            .bg(rgb(palette().warning)),
                     )
                 })
                 .when(terminal, |d| {
