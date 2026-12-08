@@ -948,29 +948,14 @@ impl Render for Explorer {
                     None => (self.root_name.to_string(), "Clique para copiar o nome da pasta".to_owned()),
                 };
                 let tip: SharedString = what.into();
-                let location = self.root.parent().map(|parent| parent.display().to_string());
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .flex()
-                    .flex_col()
-                    .gap(px(1.))
-                    .child(
-                        copyable("explorer-root", self.root_name.clone(), self.copied)
-                            .aria_label(tip.clone())
-                            .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
-                            .on_click(cx.listener(move |view, _, _, cx| {
-                                copy_with_check(view, copy.clone(), |v: &mut Explorer| &mut v.copied, cx)
-                            })),
-                    )
-                    .children(location.map(|location| {
-                        div()
-                            .min_w_0()
-                            .truncate()
-                            .text_size(px(11.))
-                            .text_color(rgb(palette().faint))
-                            .child(location)
-                    }))
+                div().flex_1().min_w_0().flex().child(
+                    copyable("explorer-root", self.root_name.clone(), self.copied)
+                        .aria_label(tip.clone())
+                        .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            copy_with_check(view, copy.clone(), |v: &mut Explorer| &mut v.copied, cx)
+                        })),
+                )
             })
             .child(
                 Button::new("explorer-new-file")
