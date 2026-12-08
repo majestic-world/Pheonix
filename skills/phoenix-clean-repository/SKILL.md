@@ -1,13 +1,13 @@
 ---
 name: phoenix-clean-repository
-description: "Limpa a .scratch após ler seu conteúdo, preservar conhecimento duradouro na documentação do projeto e debater a seleção com um subagente. Use para pedidos de limpeza dessa pasta ou de seus specs e tickets locais; não para limpeza genérica de código, builds ou dependências."
+description: "Limpa a .scratch após ler seu conteúdo e preservar conhecimento duradouro na documentação do projeto. Use para pedidos de limpeza dessa pasta ou de seus specs e tickets locais; não para limpeza genérica de código, builds ou dependências."
 metadata:
-  version: "1.0.0"
+  version: "1.1.0"
 ---
 
 # Phoenix Clean Repository
 
-Transforme conhecimento temporário realmente útil em documentação mantida e, depois de uma revisão independente, remova a `.scratch` do projeto. O resultado pode ser nenhuma alteração em documentação quando ela já cobre tudo que importa. Nunca crie commit nem prepare staging.
+Transforme conhecimento temporário realmente útil em documentação mantida e, depois de revisar a própria seleção, remova a `.scratch` do projeto. O resultado pode ser nenhuma alteração em documentação quando ela já cobre tudo que importa. Nunca crie commit nem prepare staging.
 
 ## 1. Delimite a limpeza
 
@@ -27,15 +27,17 @@ Preserve somente informação cuja perda prejudicaria a manutenção: decisões 
 
 Descarte duplicatas, planos superados, propostas não adotadas, diários de execução, logs transitórios e detalhes recuperáveis diretamente do código sem valor explicativo adicional. Não copie segredos, dumps de dados ou credenciais para a documentação. Não arquive toda a `.scratch` sob outro nome nem crie um documento para cada spec ou ticket.
 
-Forme uma seleção curta para revisão: grupos de fontes lidas, conhecimento a preservar, destino proposto e motivo para descartar o restante. Mantenha esse registro na conversa ou em um local temporário fora da `.scratch`, sem criar um catálogo permanente de descarte.
+Forme uma seleção curta: grupos de fontes lidas, conhecimento a preservar, destino proposto e motivo para descartar o restante. Mantenha esse registro na conversa ou em um local temporário fora da `.scratch`, sem criar um catálogo permanente de descarte.
 
-## 3. Debata a seleção com um subagente
+## 3. Revise a seleção como cético
 
-Depois de formar sua própria decisão, chame obrigatoriamente um subagente para avaliar omissões e excesso de documentação. Forneça a raiz, as instruções aplicáveis, o inventário completo e sua seleção com justificativas; dê acesso às fontes e à documentação, não apenas ao seu resumo.
+Releia a seleção como se fosse de outra pessoa, com as fontes abertas, não a partir do seu resumo. A revisão termina quando cada grupo tiver passado por estes testes:
 
-Peça que examine também o material proposto para descarte, procure conhecimento importante perdido, confira se propostas foram confundidas com fatos e questione documentos redundantes ou sem utilidade duradoura. A revisão deve ser somente leitura e apontar evidências e destinos, sem apagar arquivos ou criar documentação em paralelo.
+- Descartado: nenhuma decisão, invariante, contrato, restrição ou pendência relevante fica sem destino.
+- Preservado: o item é comportamento implementado ou decisão aceita, ou está marcado como pendente; não é uma proposta tratada como fato.
+- Destino: o item ainda não está coberto pela documentação existente e tem utilidade duradoura no lugar escolhido.
 
-Debata os achados, releia as fontes contestadas e ajuste a decisão com base nas evidências. Não aceite automaticamente nem ignore a opinião do subagente. Resolva divergências materiais antes da exclusão; se faltar uma decisão do usuário para proteger informação importante, apresente apenas esse ponto. Sem subagente disponível, mantenha a pasta e informe que a revisão obrigatória ficou pendente.
+Releia as fontes sempre que a resposta não for evidente e ajuste a seleção conforme as evidências. Se faltar uma decisão do usuário para proteger informação importante, apresente apenas esse ponto e preserve a pasta até a resposta.
 
 ## 4. Consolide a documentação
 
@@ -43,7 +45,7 @@ Atualize primeiro documentos existentes, no local recomendado pelo `AGENTS.md`. 
 
 Sintetize o resultado atual e os motivos necessários para entendê-lo, sem copiar o histórico da execução. Não promova propostas a fatos nem altere decisões arquiteturais silenciosamente. Troque referências concretas aos arquivos que serão removidos por explicações autossuficientes ou links mantidos; referências genéricas à convenção `.scratch/` podem continuar válidas.
 
-Confirme que cada item selecionado ficou coberto e que nenhuma alteração alheia foi sobrescrita. Peça ao mesmo subagente que confira as alterações finais e se ainda há algo importante nas fontes sem destino. A exclusão depende dessa conferência, inclusive quando a decisão final for não acrescentar documentação.
+Confirme que cada item selecionado ficou coberto, que nenhuma alteração alheia foi sobrescrita e que nada importante das fontes ficou sem destino. A exclusão depende dessa conferência, inclusive quando a decisão final for não acrescentar documentação.
 
 ## 5. Remova somente depois de concluir a preservação
 
@@ -51,8 +53,8 @@ Confira novamente o inventário e o conteúdo contra o que foi lido, usando meta
 
 Verifique o caminho absoluto final: ele deve ser exatamente a `.scratch` da raiz confirmada, sem redirecionamentos por links. Remova apenas esse diretório com a ferramenta nativa apropriada. No Windows, use uma única operação PowerShell com `-LiteralPath` após verificar o alvo; não monte comandos de exclusão em outro shell nem use `git clean` ou `reset` para a limpeza.
 
-Verifique que a pasta foi removida, que os documentos mantidos não têm links concretos quebrados para ela e que o diff contém somente a consolidação e a exclusão esperadas, preservando alterações preexistentes. Não modifique código, faça staging ou crie commit. A autorização já dada para limpar é suficiente para a exclusão revisada; não acrescente uma confirmação genérica ao final.
+Verifique que a pasta foi removida, que os documentos mantidos não têm links concretos quebrados para ela e que o diff contém somente a consolidação e a exclusão esperadas, preservando alterações preexistentes. Não modifique código, faça staging ou crie commit. A autorização já dada para limpar é suficiente para a exclusão; não acrescente uma confirmação genérica ao final.
 
 ## Entrega
 
-Informe brevemente o que foi preservado e onde, que a revisão do subagente foi concluída e que a `.scratch` foi removida sem commit. Se houver impedimento, identifique o conteúdo ou a decisão pendente e diga claramente que a pasta foi preservada. Não declare limpeza concluída enquanto houver material sem avaliação ou preservação necessária por resolver.
+Informe brevemente o que foi preservado e onde e que a `.scratch` foi removida sem commit. Se houver impedimento, identifique o conteúdo ou a decisão pendente e diga claramente que a pasta foi preservada. Não declare limpeza concluída enquanto houver material sem avaliação ou preservação necessária por resolver.

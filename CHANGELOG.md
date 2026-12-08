@@ -9,6 +9,9 @@
 ### Terminal
 - Em Preferências → Histórico do terminal, escolha quantas linhas cada terminal guarda para rolar de volta: 1.000, 5.000, 10.000 (padrão) ou 20.000. A escolha vale também para os terminais já abertos; menos linhas usam menos memória e deixam o redimensionamento mais leve.
 
+### Skills
+- `phoenix-clean-repository` não chama mais um subagente para revisar a seleção e a documentação final. O próprio agente revisa o que descarta e o que preserva com as fontes abertas, e a limpeza termina mais rápido.
+
 ## 0.6
 
 ### Skills

@@ -1,7 +1,7 @@
 interface:
   display_name: "Phoenix Clean Repository"
   short_description: "Limpa a .scratch preservando conhecimento útil"
-  default_prompt: "Use $phoenix-clean-repository para revisar a .scratch, preservar apenas conhecimento duradouro na documentação do projeto, debater as decisões com um subagente e excluir a pasta sem criar commit."
+  default_prompt: "Use $phoenix-clean-repository para revisar a .scratch, preservar apenas conhecimento duradouro na documentação do projeto e excluir a pasta sem criar commit."
 
 policy:
   allow_implicit_invocation: false
