@@ -6,6 +6,10 @@ use std::{collections::HashMap, mem, ops::Range, sync::Arc};
 // thousands of short lines. Sealed text never changes; streaming only reshapes the tail.
 const BLOCK_BYTES: usize = 4096;
 const BLOCK_LINES: usize = 24;
+// One tool result or diagnostic stream must not own the transcript for the rest of the
+// session. The timeline keeps the head of the output and says where it stopped.
+const OUTPUT_BYTES: usize = 256 * 1024;
+const CLIPPED: &str = "… Saída cortada: o chat mostra até 256 KiB por item.";
 
 // A harness can stream dots between tool calls. Keep the raw prefix for a later
 // delta (e.g. ".gitignore"), without rendering an assistant header for it.
@@ -230,6 +234,10 @@ struct Body {
     // Tool output stays literal; answers and reasoning carry Markdown state across blocks.
     markdown: Option<Markdown>,
     diff: bool,
+    // Only tool output, diffs and diagnostics are bounded; answers and prompts stay whole.
+    capped: bool,
+    bytes: usize,
+    clipped: bool,
 }
 
 impl Body {
@@ -237,11 +245,35 @@ impl Body {
         Self {
             markdown: matches!(kind, Kind::Assistant | Kind::Thought).then(Markdown::default),
             diff: kind == Kind::Code,
+            capped: matches!(kind, Kind::Tool | Kind::Code | Kind::Info | Kind::Error),
             ..Self::default()
         }
     }
 
     fn push(&mut self, text: &str) {
+        if self.clipped {
+            return;
+        }
+        let room = if self.capped { OUTPUT_BYTES - self.bytes } else { usize::MAX };
+        if text.len() <= room {
+            self.bytes += text.len();
+            return self.write(text);
+        }
+        let head = &text[..text.floor_char_boundary(room)];
+        self.write(head);
+        let open_line = if self.tail.is_empty() {
+            self.blocks.last().is_some_and(|b| !b.newline)
+        } else {
+            !self.tail.ends_with('\n')
+        };
+        if open_line {
+            self.write("\n");
+        }
+        self.write(CLIPPED);
+        self.clipped = true;
+    }
+
+    fn write(&mut self, text: &str) {
         self.snapshot = None;
         for mut line in text.split_inclusive('\n') {
             while !line.is_empty() {
@@ -615,6 +647,10 @@ impl Timeline {
         self.list.remeasure_items(msg.first..msg.first + 1);
     }
 
+    pub fn images(&self) -> impl Iterator<Item = &Arc<Image>> {
+        self.messages.iter().flat_map(|m| m.images.iter().map(|(_, image)| image))
+    }
+
     fn keyed(&self, kind: Kind, key: &str) -> Option<usize> {
         self.keys.get(&kind)?.get(key).copied()
     }
@@ -712,7 +748,7 @@ impl Timeline {
     }
 
     fn update_body(&mut self, i: usize, text: &str, append: bool) {
-        if append && text.is_empty() {
+        if append && (text.is_empty() || self.messages[i].body.clipped) {
             return;
         }
         let msg = &mut self.messages[i];
@@ -1179,5 +1215,29 @@ mod tests {
         t.text(Kind::Assistant, "a".into(), "nova resposta", true);
         assert_eq!(t.copy(1), "resposta");
         assert_eq!(t.copy(2), "nova resposta");
+    }
+
+    #[test]
+    fn tool_output_stops_at_the_display_limit_until_replaced() {
+        let mut t = Timeline::new();
+        // 301-byte lines put the cut inside a three-byte character.
+        let line = format!("{}\n", "€".repeat(100));
+        for _ in 0..OUTPUT_BYTES.div_ceil(line.len()) + 10 {
+            t.text(Kind::Info, "process:stderr".into(), &line, true);
+        }
+        let shown = t.copy(0);
+        let head = &shown[..shown.len() - CLIPPED.len() - 1];
+        assert!(shown.ends_with(&format!("\n{CLIPPED}")));
+        assert!(OUTPUT_BYTES - head.len() < "€".len());
+        assert!(line.repeat(OUTPUT_BYTES / line.len() + 1).starts_with(head));
+        let rows = t.list.item_count();
+        t.text(Kind::Info, "process:stderr".into(), "mais", true);
+        assert_eq!((t.copy(0), t.list.item_count()), (shown, rows));
+
+        t.text(Kind::Info, "process:stderr".into(), "novo", false);
+        assert_eq!(t.copy(0), "novo");
+        let answer = "a".repeat(OUTPUT_BYTES + 1);
+        t.text(Kind::Assistant, "r".into(), &answer, false);
+        assert_eq!(t.copy(1), answer);
     }
 }

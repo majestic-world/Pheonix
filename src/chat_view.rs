@@ -16,6 +16,7 @@ mod transcript;
 use crate::{
     attention::{self, Attention},
     chat::{Action, ChatSession, Choice, Event, Kind, process::Job},
+    chat_image,
     chrome::agent_logo,
     theme::palette,
 };
@@ -118,6 +119,10 @@ impl ChatView {
         // Selection changes (arrows, clicks, drag) need not emit a text-change event.
         cx.observe_in(&composer, w, |v, _, w, cx| v.sync_completion(false, w, cx))
             .detach();
+        cx.on_release_in(w, |v, w, cx| {
+            chat_image::release(v.timeline.images().chain(v.attachments.thumbnails()), w, cx);
+        })
+        .detach();
         let events = session.events.clone();
         let pump = cx.spawn_in(w, async move |this, cx| {
             while let Ok(first) = events.recv().await {

@@ -241,6 +241,8 @@ enum Input {
     End(Option<String>),
 }
 const MAX_FRAME: u64 = 8 * 1024 * 1024;
+// One 8 MiB frame must not pin its line buffer for the rest of the session.
+const RETAINED_LINE: usize = 64 * 1024;
 
 /// Pipe backpressure must not prevent the user from stopping a turn.
 fn next_input(
@@ -271,6 +273,7 @@ fn read_pipe(pipe: impl Read, stdout: bool, tx: flume::Sender<Input>) {
     let mut line = Vec::new();
     loop {
         line.clear();
+        line.shrink_to(RETAINED_LINE);
         let input = match (&mut reader)
             .take(MAX_FRAME + 1)
             .read_until(b'\n', &mut line)

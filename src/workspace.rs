@@ -725,6 +725,7 @@ impl Phoenix {
         self.prefs.run_configs.remove(root);
         self.project_pickers.remove(root);
         self.parked.retain(|dir, _| !inside(dir));
+        self.git_results.retain(|dir, _| !inside(dir));
         if inside(&self.directory) {
             // The tabs go with the project; choosing another folder must not park them.
             self.tabs.clear();

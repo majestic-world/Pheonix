@@ -96,6 +96,17 @@ impl ChatImage {
     }
 }
 
+/// GPUI decodes `Image` sources into its process-wide asset cache and sprite atlas, with no
+/// eviction. Release the previews a closed conversation can no longer show.
+pub(crate) fn release<'a>(images: impl IntoIterator<Item = &'a Arc<Image>>, w: &mut Window, cx: &mut App) {
+    for image in images {
+        if let Some(render) = image.clone().get_render_image(w, cx) {
+            cx.drop_image(render, Some(w));
+        }
+        image.clone().remove_asset(cx);
+    }
+}
+
 type Remove = Rc<dyn Fn(usize, &mut Window, &mut App)>;
 
 pub(crate) fn strip<'a>(

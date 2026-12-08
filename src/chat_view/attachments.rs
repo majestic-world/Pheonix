@@ -113,6 +113,13 @@ impl Attachments {
             .filter_map(|&id| Some((id, &self.image(id).ok()?.thumbnail)))
     }
 
+    pub(super) fn thumbnails(&self) -> impl Iterator<Item = &Arc<Image>> {
+        self.slots.iter().filter_map(|slot| match slot {
+            Slot::Ready(image) => Some(&image.thumbnail),
+            Slot::Preparing | Slot::Failed => None,
+        })
+    }
+
     pub(super) fn take_previews(&mut self) -> Vec<(usize, Arc<Image>)> {
         let previews = self
             .previews()
