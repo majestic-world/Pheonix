@@ -556,7 +556,7 @@ impl Phoenix {
                 div().size(px(15.)).flex_none().text_color(rgb(p.accent))
                     .child(spinner.clone().cached(StyleRefinement::default().size_full())).into_any_element()
             }
-            Some((RunState::Running | RunState::Finished, _)) => glyph(p.git_added).into_any_element(),
+            Some((RunState::Running, _)) => glyph(p.git_added).into_any_element(),
             Some((RunState::Failed(_), _)) => glyph(p.git_deleted).into_any_element(),
             _ => glyph(p.faint).into_any_element(),
         };
