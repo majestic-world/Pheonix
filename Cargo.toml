@@ -56,10 +56,11 @@ embed-resource = "3"
 [profile.dev]
 debug = 0
 
-# Runtime speed and memory over build time and binary size.
+# Runtime speed over binary size, with a parallel link step: thin LTO with 16 codegen
+# units keeps nearly all of fat LTO's speed while building several times faster.
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 16
 
 # Optimized but quick to rebuild, for `make run`: no LTO, parallel codegen, incremental.
 [profile.fast]
