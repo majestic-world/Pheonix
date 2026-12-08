@@ -242,7 +242,7 @@ mod tests {
         let script = dir.path().join("read-line.cmd");
         // This recipient waits for input but never evaluates it.
         fs::write(&script, b"@echo off\r\nset /p line=\r\n").unwrap();
-        let open = || Session::open(script.as_os_str(), dir.path(), Size(50, 8), None).unwrap();
+        let open = || Session::open(script.as_os_str(), dir.path(), Size(50, 8), None, crate::session::DEFAULT_HISTORY).unwrap();
         let first = open();
         let pending = PendingPaste { text: "linha um\nlinha dois".into(), origin: Arc::downgrade(&first.job) };
         drop(first);

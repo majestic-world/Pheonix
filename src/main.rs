@@ -186,7 +186,7 @@ impl Phoenix {
             cx.notify();
             return;
         }
-        let opened = Session::open(&program, &self.directory, self.size, agent.filter(|_| full_access));
+        let opened = Session::open(&program, &self.directory, self.size, agent.filter(|_| full_access), self.prefs.terminal_history);
         match opened {
             Ok(session) => {
                 self.next += 1;

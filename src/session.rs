@@ -22,6 +22,9 @@ use alacritty_terminal::vte::ansi::Processor;
 use anyhow::Result;
 use tempfile::TempPath;
 
+/// Scrollback lines a terminal keeps unless the user picks another amount.
+pub(crate) const DEFAULT_HISTORY: usize = 10_000;
+
 #[derive(Clone, Copy)]
 pub struct Size(pub usize, pub usize);
 impl Dimensions for Size {
@@ -73,15 +76,15 @@ impl Session {
     pub fn running(&self) -> bool {
         self.exit.lock().unwrap().is_none()
     }
-    pub fn open(program: &OsStr, directory: &Path, size: Size, full_agent: Option<Agent>) -> Result<Self> {
+    pub fn open(program: &OsStr, directory: &Path, size: Size, full_agent: Option<Agent>, history: usize) -> Result<Self> {
         let args = full_agent.map_or(&[][..], Agent::full_terminal_args).iter().map(OsStr::new);
-        Self::start(program, args, directory, size)
+        Self::start(program, args, directory, size, history)
     }
     /// Run `program` with `args`, as a project's run configuration does.
-    pub(crate) fn run(program: &OsStr, args: &[&OsStr], directory: &Path, size: Size) -> Result<Self> {
-        Self::start(program, args.iter().copied(), directory, size)
+    pub(crate) fn run(program: &OsStr, args: &[&OsStr], directory: &Path, size: Size, history: usize) -> Result<Self> {
+        Self::start(program, args.iter().copied(), directory, size, history)
     }
-    fn start<'a>(program: &OsStr, args: impl Iterator<Item = &'a OsStr>, directory: &Path, size: Size) -> Result<Self> {
+    fn start<'a>(program: &OsStr, args: impl Iterator<Item = &'a OsStr>, directory: &Path, size: Size, history: usize) -> Result<Self> {
         anyhow::ensure!(
             directory.is_dir(),
             "Pasta indisponível: {}",
@@ -94,7 +97,7 @@ impl Session {
         let (input, rx) = mpsc::channel();
         let bell = Arc::new(AtomicBool::new(false));
         let grid = Arc::new(Mutex::new(Term::new(
-            Config::default(),
+            Config { scrolling_history: history, ..Config::default() },
             &size,
             Replies { input: input.clone(), bell: bell.clone() },
         )));
@@ -191,6 +194,13 @@ impl Session {
         self.grid.lock().unwrap().resize(size);
         Ok(())
     }
+    /// Shrinking drops the oldest lines at once; growing keeps what the terminal still has.
+    pub(crate) fn set_history(&self, lines: usize) {
+        self.grid.lock().unwrap().set_options(Config { scrolling_history: lines, ..Config::default() });
+        if let Some(wake) = self.repaint.upgrade() {
+            let _ = wake.try_send(());
+        }
+    }
 }
 impl Drop for Session {
     fn drop(&mut self) {
@@ -262,7 +272,7 @@ mod tests {
             "for /L %%n in (1,1,32) do echo first answer %%n\r\n",
             "echo ready>first.done\r\nset /p next=\r\n",
             "echo second answer\r\necho ready>second.done\r\nset /p wait=\r\n")).unwrap();
-        let session = Session::open(script.as_os_str(), folder.path(), Size(50, 8), None).unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(50, 8), None, DEFAULT_HISTORY).unwrap();
         until(|| (folder.path().join("first.done").exists()
             && session.grid.lock().unwrap().history_size() >= 20).then_some(()));
         {
@@ -283,11 +293,22 @@ mod tests {
     }
 
     #[test]
+    fn scrollback_keeps_the_chosen_number_of_lines_and_shrinks_while_open() {
+        let folder = tempfile::tempdir().unwrap();
+        let script = folder.path().join("lines.cmd");
+        fs::write(&script, "@echo off\r\nfor /L %%n in (1,1,60) do echo line %%n\r\nset /p wait=\r\n").unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(50, 8), None, 30).unwrap();
+        until(|| (session.grid.lock().unwrap().history_size() == 30).then_some(()));
+        session.set_history(5);
+        assert_eq!(session.grid.lock().unwrap().history_size(), 5);
+    }
+
+    #[test]
     fn a_unicode_batch_launcher_preserves_the_directory_arguments_io_and_exit_code() {
         let folder = tempfile::tempdir().unwrap();
         let script = folder.path().join("ação & teste %TEMP%!.cmd");
         fs::write(&script, "@echo off\r\nset /p answer=\r\n>answer.txt echo %~1;%~2;%answer%;%TERM%\r\nexit /b 7\r\n").unwrap();
-        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), Some(Agent::Omp)).unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), Some(Agent::Omp), DEFAULT_HISTORY).unwrap();
         session.resize(Size(100, 30)).unwrap();
         session.send(b"terminal input\r".to_vec());
         let exit = until(|| session.exit.lock().unwrap().clone());
@@ -303,7 +324,7 @@ mod tests {
         fs::write(&script, concat!("@echo off\r\n",
             "\"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe\" -NoProfile -NoLogo -Command ",
             "\"[IO.File]::WriteAllText('worker.pid', [string]$PID); [Console]::ReadLine()\"\r\n")).unwrap();
-        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), None).unwrap();
+        let session = Session::open(script.as_os_str(), folder.path(), Size(80, 25), None, DEFAULT_HISTORY).unwrap();
         let pid = until(|| fs::read_to_string(folder.path().join("worker.pid")).ok()?.parse::<u32>().ok());
         assert!(session.job.member_pids(&mut Vec::new()).unwrap().contains(&(pid as usize)));
         let handle = unsafe { OpenProcess(PROCESS_SYNCHRONIZE, false, pid) }.unwrap();

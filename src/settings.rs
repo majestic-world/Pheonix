@@ -341,6 +341,35 @@ impl Phoenix {
         card
     }
 
+    fn terminal_history_card(&self, cx: &Context<Self>) -> Div {
+        let mut card = card(
+            "Histórico do terminal",
+            "Linhas que cada terminal guarda para rolar de volta, inclusive nas abas já abertas. Menos linhas usam menos memória e deixam o redimensionamento mais leve; ao reduzir, as linhas mais antigas são descartadas.",
+        );
+        for (id, title, lines) in [
+            ("history-1000", "1.000 linhas", 1_000),
+            ("history-5000", "5.000 linhas", 5_000),
+            ("history-10000", "10.000 linhas", crate::session::DEFAULT_HISTORY),
+            ("history-20000", "20.000 linhas", 20_000),
+        ] {
+            // 24-byte cells: an estimate for a full history at 200 columns.
+            let megabytes = (lines * 200 * 24).div_ceil(1_000_000);
+            let default = if lines == crate::session::DEFAULT_HISTORY { "Padrão. " } else { "" };
+            let detail = format!("{default}Até ~{megabytes} MB por terminal cheio com 200 colunas.");
+            card = card.child(choice(id, title, detail, self.prefs.terminal_history == lines, true)
+                .tab_index(0)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    if v.prefs.terminal_history != lines {
+                        v.prefs.terminal_history = lines;
+                        v.set_terminal_history(lines);
+                        v.persist();
+                        cx.notify();
+                    }
+                })));
+        }
+        card
+    }
+
     fn worktree_card(&self, cx: &Context<Self>) -> Div {
         let base = self.prefs.worktree_base();
         let custom = self.prefs.worktree_root.is_some();
@@ -575,6 +604,7 @@ impl Phoenix {
                     .child(self.update_card(cx))
                     .child(self.tools_card(scale, cx))
                     .child(self.powershell_card(cx))
+                    .child(self.terminal_history_card(cx))
                     .child(self.worktree_card(cx))
                     .child(self.theme_card(cx))
                     .when_some(self.accent_pickers.as_ref(), |d, pickers| d.child(self.accent_settings(pickers, cx)))

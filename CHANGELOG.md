@@ -6,6 +6,9 @@
 - Saídas de ferramenta, diffs e mensagens de erro ou de diagnóstico do agente param em 256 KiB por item no chat, com um aviso de corte. Sessões longas com comandos verbosos ou arquivos grandes usam menos memória, e um agente que escreve muito no stderr não deixa mais a conversa lenta.
 - Fechar uma aba de chat libera a memória das imagens coladas nela.
 
+### Terminal
+- Em Preferências → Histórico do terminal, escolha quantas linhas cada terminal guarda para rolar de volta: 1.000, 5.000, 10.000 (padrão) ou 20.000. A escolha vale também para os terminais já abertos; menos linhas usam menos memória e deixam o redimensionamento mais leve.
+
 ## 0.6
 
 ### Skills

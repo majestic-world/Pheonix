@@ -294,6 +294,14 @@ impl Phoenix {
         std::iter::once((self.directory.as_path(), self.tabs.as_slice()))
             .chain(self.parked.iter().map(|(dir, group)| (dir.as_path(), group.items.as_slice())))
     }
+    /// Every open terminal, parked projects included, follows a new scrollback preference.
+    pub(crate) fn set_terminal_history(&self, lines: usize) {
+        for tab in self.tab_groups().flat_map(|(_, tabs)| tabs) {
+            if let Some((_, session)) = tab.as_terminal() {
+                session.set_history(lines);
+            }
+        }
+    }
     pub(crate) fn session_jobs<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Path, u64, &'static str, &'a Arc<Job>, bool)> + 'a {
         self.tab_groups().flat_map(move |(dir, tabs)| {
             tabs.iter().filter_map(move |t| t.session_job(cx).map(|(n, job, live)| (dir, t.id, n, job, live)))

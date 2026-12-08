@@ -326,7 +326,7 @@ impl Phoenix {
             session.job.stop();
         }
         let args = [OsStr::new("-NoLogo"), OsStr::new("-NoProfile"), OsStr::new("-Command"), OsStr::new(&line)];
-        let session = match Session::run(shell.as_os_str(), &args, &dir, self.size) {
+        let session = match Session::run(shell.as_os_str(), &args, &dir, self.size, self.prefs.terminal_history) {
             Ok(session) => session,
             Err(error) => {
                 self.notice = format!("Executar {}: {error:#}", config.name);

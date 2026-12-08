@@ -65,6 +65,8 @@ pub struct Preferences {
     pub favorites: BTreeSet<PathBuf>,
     /// The rail lists only starred projects.
     pub favorites_only: bool,
+    /// Scrollback lines each terminal keeps.
+    pub terminal_history: usize,
 }
 
 impl Default for Preferences {
@@ -89,6 +91,7 @@ impl Default for Preferences {
             run_configs: BTreeMap::new(),
             favorites: BTreeSet::new(),
             favorites_only: false,
+            terminal_history: crate::session::DEFAULT_HISTORY,
         }
     }
 }
@@ -231,6 +234,7 @@ impl Preferences {
             run_configs,
             favorites,
             favorites_only,
+            terminal_history,
         } = self;
         list(folders, &base.folders, &mut latest.folders);
         field(current, &base.current, &mut latest.current);
@@ -263,6 +267,7 @@ impl Preferences {
             latest.favorites.insert(added.clone());
         }
         field(favorites_only, &base.favorites_only, &mut latest.favorites_only);
+        field(terminal_history, &base.terminal_history, &mut latest.terminal_history);
     }
 }
 
@@ -478,7 +483,7 @@ pub(crate) fn copy_with_check<T: 'static>(
 fn button(
     id: impl Into<SharedString>,
     label: impl Into<SharedString>,
-    hover: u32,
+    hover: Rgba,
 ) -> Stateful<Div> {
     let id = id.into();
     div()
@@ -496,7 +501,7 @@ fn button(
         .text_size(px(14.))
         .text_color(rgb(palette().text))
         .cursor_pointer()
-        .hover(move |s| s.bg(rgb(hover)))
+        .hover(move |s| s.bg(hover))
         .focus_visible(|s| s.border_color(rgb(palette().accent)))
 }
 
@@ -507,7 +512,7 @@ fn action_button(
     (fill, text, hover): (u32, u32, u32),
 ) -> Stateful<Div> {
     let label = label.into();
-    button(id, label.clone(), hover)
+    button(id, label.clone(), rgb(hover))
         .justify_center()
         .px(px(10.))
         .py(px(4.))
@@ -879,12 +884,11 @@ impl Phoenix {
 
     fn projects(&self, cx: &Context<Self>) -> Div {
         let tool = |id: &'static str, label: &'static str, glyph: &'static str| {
-            button(id, label, palette().raised)
+            button(id, label, wash(palette().text, 0.06))
                 .size(px(24.))
                 .flex_none()
                 .justify_center()
                 .rounded(px(6.))
-                .hover(|s| s.bg(wash(palette().text, 0.06)))
                 .child(svg().path(glyph).size(px(14.)).text_color(rgb(palette().muted)))
                 .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
         };
@@ -912,13 +916,12 @@ impl Phoenix {
         let favorites = button(
             "favorites-only",
             if only { "Mostrar todos os projetos" } else { "Mostrar só os favoritos" },
-            palette().raised,
+            wash(palette().text, 0.06),
         )
         .size(px(24.))
         .flex_none()
         .justify_center()
         .rounded(px(6.))
-        .hover(|s| s.bg(wash(palette().text, 0.06)))
         .aria_selected(only)
         // Active reads by color alone, like the header's toggles.
         .child(svg().path("icons/star.svg").size(px(14.)).text_color(rgb(if only {
@@ -957,7 +960,7 @@ impl Phoenix {
         );
         if self.prefs.folders.is_empty() {
             projects = projects.child(
-                button("add-first", "Adicionar projeto", palette().raised)
+                button("add-first", "Adicionar projeto", rgb(palette().raised))
                     .w_full()
                     .h(px(32.))
                     .gap(px(9.))
@@ -1097,7 +1100,7 @@ impl Phoenix {
         }
         let id = format!("project-{i}");
         let toggle = root.to_path_buf();
-        let header = button(id.clone(), format!("Projeto: {name}"), palette().raised)
+        let header = button(id.clone(), format!("Projeto: {name}"), wash(palette().text, 0.06))
             .group(id.clone())
             .aria_expanded(open)
             .w_full()
@@ -1107,7 +1110,6 @@ impl Phoenix {
             .px(px(8.))
             .rounded(px(7.))
             .text_size(px(12.))
-            .hover(|s| s.bg(wash(palette().text, 0.06)))
             .on_click(cx.listener(move |v, _, _, cx| {
                 if !v.collapsed_projects.remove(&toggle) {
                     v.collapsed_projects.insert(toggle.clone());
@@ -1423,7 +1425,7 @@ impl Phoenix {
             }
         };
         let target = path.to_path_buf();
-        button(id.clone(), label, palette().raised)
+        button(id.clone(), label, wash(palette().text, 0.06))
             .group(id)
             .relative()
             .w_full()
@@ -1434,7 +1436,6 @@ impl Phoenix {
             .rounded(px(7.))
             .text_size(px(13.))
             .text_color(rgb(palette().text))
-            .hover(|s| s.bg(wash(palette().text, 0.06)))
             .when(selected, |r| {
                 r.bg(wash(tint, 0.14)).child(
                     div()
@@ -1472,7 +1473,7 @@ impl Phoenix {
 
     pub fn workspace_bar(&self, cx: &Context<Self>) -> Div {
         let open = self.settings;
-        let settings = button("settings", "Preferências", palette().raised)
+        let settings = button("settings", "Preferências", rgb(palette().raised))
             .aria_selected(open)
             .aria_description("Atalho: Ctrl+,")
             .w_full()

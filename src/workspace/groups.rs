@@ -331,7 +331,7 @@ impl Phoenix {
         }
         let id = format!("workspace-{k}");
         let toggle = name.to_owned();
-        let header = button(id.clone(), format!("Workspace: {name}"), palette().raised)
+        let header = button(id.clone(), format!("Workspace: {name}"), wash(palette().text, 0.06))
             .group(id.clone())
             .aria_expanded(open)
             .w_full()
@@ -341,7 +341,6 @@ impl Phoenix {
             .px(px(8.))
             .rounded(px(7.))
             .text_size(px(12.))
-            .hover(|s| s.bg(wash(palette().text, 0.06)))
             .on_click(cx.listener(move |v, _, _, cx| {
                 if !v.collapsed_workspaces.remove(&toggle) {
                     v.collapsed_workspaces.insert(toggle.clone());
