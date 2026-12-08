@@ -752,7 +752,9 @@ impl Render for Document {
                         cx.listener(|document, _, _, cx| document.save(false, cx)),
                     )
                     .aria_description("Atalho: Ctrl+S")
-                    .py(px(2.)),
+                    .h(px(crate::chrome::HEADER_BUTTON_HEIGHT))
+                    .py_0()
+                    .rounded(px(4.)),
                 )
             });
         let content = self.content(kind, window, cx);

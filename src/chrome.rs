@@ -81,6 +81,8 @@ fn icon(path: &'static str, color: u32, dimension: f32) -> Svg {
         .text_color(rgb(color))
 }
 
+pub(crate) const HEADER_BUTTON_HEIGHT: f32 = 28.;
+
 /// The frame every header tool button shares: a compact square that lights up on hover.
 pub(crate) fn tool_frame(id: &'static str, title: impl Into<SharedString>) -> Stateful<Div> {
     div()
@@ -88,7 +90,7 @@ pub(crate) fn tool_frame(id: &'static str, title: impl Into<SharedString>) -> St
         .role(Role::Button)
         .aria_label(title)
         .tab_index(0)
-        .size(px(28.))
+        .size(px(HEADER_BUTTON_HEIGHT))
         .flex_none()
         .flex()
         .items_center()
