@@ -4704,6 +4704,7 @@ dependencies = [
  "notify",
  "ntapi",
  "raw-window-handle",
+ "resvg",
  "rfd",
  "same-file",
  "semver",

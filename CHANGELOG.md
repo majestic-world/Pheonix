@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.8
+
+### Arquivos
+- Clicar em uma imagem na árvore abre a prévia na aba central, mantendo as proporções.
+- Markdown e SVG abrem com o código à esquerda e a prévia à direita. É possível mostrar só o código ou só a prévia sem perder o rascunho; ao fechar e reabrir o arquivo, a aba volta ao modo dividido.
+
 ## 0.7
 
 ### Chat

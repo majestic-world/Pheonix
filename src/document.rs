@@ -1,7 +1,11 @@
 //! A project file opened in a central tab. Text files up to `EDIT_BYTES` open in a code
 //! editor and save with Ctrl+S; larger files show a read-only preview of their start.
-//! Markdown files open formatted, with a switch to the editor.
+//! Markdown and SVG documents open with their source beside a live preview.
 mod format;
+mod layout;
+mod raster;
+mod svg;
+use self::layout::{Layout, PreviewKind, SvgPreview};
 use self::format::Format;
 use crate::{
     files::{DiskConflict, EDIT_BYTES, Kind, Recovery, WriteOutcome, invalid_name, is_artifact, kind, open_document, reason, recoveries, restore, write_text},
@@ -12,9 +16,8 @@ use gpui::{prelude::*, *};
 use gpui_kit::component::{
     ActiveTheme, Icon, IconName, Rope, ThemeMode,
     highlighter::{HighlightTheme, Language, SyntaxHighlighter},
-    input::{Editor, EditorState, InputEvent},
+    input::{EditorState, InputEvent},
     scroll::{ScrollableElement, ScrollbarAxis},
-    text::TextView,
 };
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rfd::AsyncFileDialog;
@@ -64,6 +67,7 @@ fn watch_file(path: &Path, wake: async_channel::Sender<()>) -> Option<Recommende
 
 enum DocumentBody {
     Notice(&'static str),
+    Image(Arc<RenderImage>),
     Text {
         text: SharedString,
         numbers: SharedString,
@@ -105,11 +109,6 @@ fn language(path: &Path) -> Language {
     })
 }
 
-fn is_markdown(path: &Path) -> bool {
-    path.extension()
-        .and_then(|e| e.to_str())
-        .is_some_and(|e| e.eq_ignore_ascii_case("md") || e.eq_ignore_ascii_case("markdown"))
-}
 
 fn document_highlights(
     path: &Path,
@@ -203,7 +202,7 @@ fn load(root: &Path, path: &Path, theme: &HighlightTheme) -> io::Result<Loaded> 
             return Ok(Loaded::Recover(body, choices));
         }
     }
-    let file = match open_file(root, path) {
+    let mut file = match open_file(root, path) {
         Ok(Ok(file)) => file,
         Ok(Err(notice)) => return Ok(Loaded::Read(DocumentBody::Notice(notice))),
         Err(e) if e.kind() == io::ErrorKind::NotFound => {
@@ -214,6 +213,12 @@ fn load(root: &Path, path: &Path, theme: &HighlightTheme) -> io::Result<Loaded> 
         Err(e) => return Err(e),
     };
     let size = file.metadata()?.len();
+    if let Some(decoded) = raster::load(&mut file, size, path)? {
+        return Ok(Loaded::Read(match decoded {
+            Ok(image) => DocumentBody::Image(image),
+            Err(message) => DocumentBody::Notice(message),
+        }));
+    }
     load_stream(file, size, path, theme)
 }
 
@@ -278,8 +283,8 @@ pub struct Document {
     previewed_recovery: Option<usize>,
     error: Option<SharedString>,
     scroll: ScrollHandle,
-    /// Markdown shows formatted until the user switches to the editor.
-    formatted: bool,
+    layout: Layout,
+    svg_preview: SvgPreview,
     /// Wakes `_follow` when the file changes on disk; replaced when the file moves.
     disk_wake: async_channel::Sender<()>,
     _watcher: Option<RecommendedWatcher>,
@@ -301,9 +306,11 @@ impl Document {
                 }
             }
         });
+        cx.on_release_in(window, |doc: &mut Self, w, cx| doc.release_images(w, cx)).detach();
         let mut document = Self {
             display: Self::display(&root, &path),
-            formatted: is_markdown(&path),
+            layout: Layout::default(),
+            svg_preview: SvgPreview::default(),
             _watcher: watch_file(&path, disk_wake.clone()),
             disk_wake,
             _follow: follow,
@@ -374,7 +381,7 @@ impl Document {
                 }
                 document.recoveries.clear();
                 document.previewed_recovery = None;
-                document.body = match loaded {
+                let body = match loaded {
                     Ok(Loaded::Edit(text, format)) => {
                         let language = language(&document.path).name().to_string();
                         let state = cx.new(|cx| EditorState::new(window, cx).language(language).default_value(text));
@@ -406,6 +413,8 @@ impl Document {
                     }
                     Err(error) => Body::Read(DocumentBody::Notice(reason(error))),
                 };
+                document.release_images(window, cx);
+                document.body = body;
                 if discard { document.revision += 1; }
                 document.saved_revision = document.revision;
                 document.error = notice;
@@ -455,8 +464,8 @@ impl Document {
     /// Follow a rename of the file or of a folder above it.
     pub fn moved(&mut self, path: PathBuf, cx: &mut Context<Self>) {
         self.display = Self::display(&self.root, &path);
-        if !is_markdown(&path) {
-            self.formatted = false;
+        if PreviewKind::for_path(&path) != PreviewKind::for_path(&self.path) {
+            self.layout = Layout::default();
         }
         if self.saving && matches!(self.body, Body::Edit { .. }) {
             self.disk_generation += 1;
@@ -621,6 +630,7 @@ impl Document {
 
     fn preview(&self, body: &DocumentBody) -> AnyElement {
         match body {
+            DocumentBody::Image(image) => layout::picture(image, self.display.clone(), ObjectFit::ScaleDown),
             DocumentBody::Notice(note) => div()
                 .p_3()
                 .text_size(px(13.))
@@ -676,17 +686,14 @@ impl Document {
 }
 
 impl Render for Document {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Body::Read(body) = &mut self.body {
             body.recolor(&self.path, &cx.theme().highlight_theme);
         }
-        let markdown = is_markdown(&self.path);
-        let source: Option<SharedString> = match &self.body {
-            Body::Edit { state, .. } => Some(state.read(cx).value()),
-            Body::Read(DocumentBody::Text { text, .. }) => Some(text.clone()),
-            Body::Read(DocumentBody::Notice(_)) => None,
+        let kind = match self.body {
+            Body::Edit { .. } | Body::Read(DocumentBody::Text { .. }) => PreviewKind::for_path(&self.path),
+            Body::Read(_) => None,
         };
-        let rendered = (self.formatted && markdown).then_some(source).flatten();
         let (status, tone): (SharedString, u32) = match &self.body {
             Body::Read(DocumentBody::Text { truncated: true, .. }) => {
                 ("Somente leitura · primeiros 16 KiB".into(), palette().muted)
@@ -712,20 +719,7 @@ impl Render for Document {
             .child(Icon::new(IconName::File).size(px(14.)))
             .child(div().flex_1().min_w_0().truncate().child(self.display.clone()))
             .child(div().flex_none().text_color(rgb(tone)).child(status))
-            .when(markdown && editable, |d| {
-                let formatted = self.formatted;
-                d.child(
-                    action(
-                        "markdown-mode",
-                        if formatted { "Editar" } else { "Visualizar" },
-                        cx.listener(move |document, _, _, cx| {
-                            document.formatted = !formatted;
-                            cx.notify();
-                        }),
-                    )
-                    .py(px(2.)),
-                )
-            })
+            .when(kind.is_some(), |d| d.child(self.mode_controls(cx)))
             .when(editable && self.dirty() && self.error.is_some() && !self.saving, |d| {
                 d.child(action("save-copy", "Salvar uma cópia", cx.listener(|document, _, window, cx| {
                     document.save_copy(window, cx);
@@ -761,33 +755,7 @@ impl Render for Document {
                     .py(px(2.)),
                 )
             });
-        let content = match (&self.body, rendered) {
-            (_, Some(text)) => div()
-                .id("markdown-view")
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .child(
-                    TextView::markdown(
-                        ElementId::Name(format!("markdown:{}", self.path.display()).into()),
-                        text,
-                    )
-                        .scrollable(true)
-                        .selectable(true)
-                        .size_full()
-                        .px(px(28.))
-                        .py(px(20.))
-                        .text_size(px(14.)),
-                )
-                .into_any_element(),
-            (Body::Read(body), None) => self.preview(body),
-            (Body::Edit { state, .. }, None) => div()
-                .flex_1()
-                .min_h_0()
-                .min_w_0()
-                .child(Editor::new(state).bordered(false).text_size(px(14.)).h_full())
-                .into_any_element(),
-        };
+        let content = self.content(kind, window, cx);
         div()
             .id("document-view")
             .role(Role::Group)
