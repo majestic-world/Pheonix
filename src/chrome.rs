@@ -160,7 +160,7 @@ fn workspace_tab(
             title.clone(),
             format!("Arquivo: {title}"),
             path.display().to_string(),
-            icon("icons/file-text.svg", palette().accent, 14.).into_any_element(),
+            crate::file_icons::file(title, 16., false).into_any_element(),
             false,
             false,
         ),

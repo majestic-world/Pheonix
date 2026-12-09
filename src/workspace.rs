@@ -402,7 +402,7 @@ pub(crate) fn menu_entry(
 }
 
 /// The Files panel heading's glyph on a tinted plate.
-pub(crate) fn icon_tile(glyph: &'static str) -> Div {
+pub(crate) fn icon_tile(glyph: impl IntoElement) -> Div {
     let p = palette();
     div()
         .flex_none()
@@ -412,7 +412,7 @@ pub(crate) fn icon_tile(glyph: &'static str) -> Div {
         .justify_center()
         .rounded(px(8.))
         .bg(rgb(p.accent_soft))
-        .child(svg().path(glyph).size(px(15.)).text_color(rgb(p.accent)))
+        .child(glyph)
 }
 
 /// `color` at `alpha` opacity, for washes behind status text drawn in that color.

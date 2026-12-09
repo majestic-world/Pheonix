@@ -1,6 +1,7 @@
 //! The project file tree in the inspector: browse, filter, and manage files through the
 //! context menu (new file or folder, rename, Recycle Bin, reveal in File Explorer, copy path).
 use crate::{
+    file_icons,
     files::{self, Kind, guard_folders, invalid_name, reason},
     modal::confirm,
     repository::{Side, Snapshot},
@@ -740,26 +741,18 @@ impl Explorer {
         }
     }
 
-    fn name_field(&self, depth: usize, icon: IconName) -> Option<Div> {
-        let edit = self.edit.as_ref()?;
-        Some(
-            div()
-                .h(px(30.))
-                .w_full()
-                .min_w_0()
-                .flex()
-                .items_center()
-                .gap(px(5.))
-                .pl(px(18. + depth.min(10) as f32 * 12.))
-                .pr_2()
-                .child(Icon::new(icon).size(px(15.)).text_color(rgb(palette().muted)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(Input::new(&edit.input).small()),
-                ),
-        )
+    fn name_field(edit: &Edit, depth: usize, icon: impl IntoElement) -> Div {
+        div()
+            .h(px(30.))
+            .w_full()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(5.))
+            .pl(px(18. + depth.min(10) as f32 * 12.))
+            .pr_2()
+            .child(icon)
+            .child(div().flex_1().min_w_0().child(Input::new(&edit.input).small()))
     }
 
     fn row(&self, index: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
@@ -781,40 +774,34 @@ impl Explorer {
                     .into_any_element();
             }
             Row::Create(depth) => {
-                let icon = match self.edit.as_ref().map(|edit| edit.kind) {
-                    Some(EditKind::Folder) => IconName::FolderClosed,
-                    _ => IconName::File,
+                let Some(edit) = &self.edit else { return line.into_any_element() };
+                let icon = match edit.kind {
+                    EditKind::Folder => file_icons::folder("", false, 16., false),
+                    _ => file_icons::file("", 16., false),
                 };
-                return self
-                    .name_field(*depth, icon)
-                    .map_or_else(|| line.into_any_element(), IntoElement::into_any_element);
+                return Self::name_field(edit, *depth, icon).into_any_element();
             }
             Row::Entry(depth, entry) => (*depth, entry),
         };
         let open = entry.kind == Kind::Folder && self.expanded.contains(&entry.path);
-        let icon = match entry.kind {
-            Kind::Folder if open => IconName::FolderOpen,
-            Kind::Folder => IconName::FolderClosed,
-            Kind::Link => IconName::ExternalLink,
-            Kind::Other => IconName::Ban,
-            #[cfg(not(windows))]
-            Kind::Unavailable => IconName::Ban,
-            Kind::File => IconName::File,
-        };
-        let renaming = self
-            .edit
-            .as_ref()
-            .is_some_and(|edit| edit.target.as_ref() == Some(&entry.path));
-        if renaming && let Some(field) = self.name_field(depth, icon.clone()) {
-            return field.into_any_element();
-        }
-        let target = entry.clone();
         let status = self.git.get(&entry.path).map(|&code| git_status(code));
         // Git reports the root of an ignored directory without listing its descendants.
         let ignored = status.is_none()
             && !self.ignored.is_empty()
             && entry.path.ancestors().any(|path| self.ignored.contains(path));
         let selected = self.selected.as_ref() == Some(&entry.path);
+        let icon = match entry.kind {
+            Kind::File => file_icons::file(&entry.search, 16., ignored).into_any_element(),
+            Kind::Folder => file_icons::folder(&entry.search, open, 16., ignored).into_any_element(),
+            _ => Icon::new(if entry.kind == Kind::Link { IconName::ExternalLink } else { IconName::Ban })
+                .size(px(15.))
+                .text_color(rgb(if ignored { palette().faint } else { palette().muted }))
+                .into_any_element(),
+        };
+        if let Some(edit) = self.edit.as_ref().filter(|edit| edit.target.as_ref() == Some(&entry.path)) {
+            return Self::name_field(edit, depth, icon).into_any_element();
+        }
+        let target = entry.clone();
         let indent = 4. + depth.min(10) as f32 * 12.;
         // One guide per ancestor folder, under the center of its chevron.
         let guides = (0..depth.min(10)).map(|level| {
@@ -878,19 +865,7 @@ impl Explorer {
                         )
                     }),
             )
-            .child(
-                Icon::new(icon)
-                    .size(px(15.))
-                    .text_color(rgb(if ignored {
-                        palette().faint
-                    } else if entry.kind == Kind::Folder {
-                        palette().accent
-                    } else if selected {
-                        palette().text
-                    } else {
-                        palette().muted
-                    })),
-            )
+            .child(icon)
             .child(
                 div()
                     .flex_1()
@@ -940,7 +915,7 @@ impl Render for Explorer {
             .px(px(12.))
             .pt(px(12.))
             .pb(px(10.))
-            .child(icon_tile("icons/folder-open.svg"))
+            .child(icon_tile(file_icons::folder(&self.root_name, true, 16., false)))
             .child({
                 // A branch name is what a merge request needs; a folder without Git copies its name.
                 let (copy, what) = match &self.branch {

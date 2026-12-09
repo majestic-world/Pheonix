@@ -10,6 +10,7 @@ mod dialog;
 mod document;
 mod chrome;
 mod explorer;
+mod file_icons;
 mod files;
 mod input;
 mod installer;

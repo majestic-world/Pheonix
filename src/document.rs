@@ -14,7 +14,7 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
-    ActiveTheme, Icon, IconName, Rope, ThemeMode,
+    ActiveTheme, Rope, ThemeMode,
     highlighter::{HighlightTheme, Language, SyntaxHighlighter},
     input::{EditorState, InputEvent},
     scroll::{ScrollableElement, ScrollbarAxis},
@@ -716,7 +716,7 @@ impl Render for Document {
             .bg(rgb(palette().panel))
             .text_size(px(12.))
             .text_color(rgb(palette().muted))
-            .child(Icon::new(IconName::File).size(px(14.)))
+            .child(crate::file_icons::file(self.path.file_name().and_then(|n| n.to_str()).unwrap_or_default(), 16., false))
             .child(crate::chrome::document_title(self.display.clone(), self.dirty()).flex_1())
             .when_some(status, |d, status| d.child(div().flex_none().child(status)))
             .when(kind.is_some(), |d| d.child(self.mode_controls(cx)))

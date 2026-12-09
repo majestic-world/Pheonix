@@ -1,0 +1,4 @@
+# Byte ranges in catalog.json address the exact upstream UTF-8 bytes.
+icons.svgpack binary
+catalog.json text eol=lf
+LICENSE.txt text eol=lf
