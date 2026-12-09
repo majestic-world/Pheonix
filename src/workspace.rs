@@ -1348,7 +1348,8 @@ impl Phoenix {
         if !open {
             return group;
         }
-        let mut rows = div().flex().flex_col().gap(px(1.));
+        // Worktree rows sit indented under their project's name.
+        let mut rows = div().flex().flex_col().gap(px(1.)).pl(px(12.));
         for (j, (path, tree)) in project_places(root, trees).enumerate() {
             let place = match tree {
                 None => Place::Root,

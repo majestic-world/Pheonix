@@ -4,6 +4,7 @@
 
 ### Projetos e workspaces
 - Projetos que são subpastas do mesmo repositório Git não compartilham mais a linha `main`. Cada projeto mostra uma linha por worktree, que abre a própria subpasta dentro dela e só destaca esse projeto. Antes, clicar em `main` de um deles abria a pasta do repositório inteiro e marcava todos ao mesmo tempo. Uma worktree criada a partir desse projeto também abre na subpasta dele.
+- Na lista de projetos, as linhas de branch e worktree ficam recuadas 12 px em relação ao nome do projeto, deixando claro a qual projeto pertencem.
 
 ## 0.8
 
