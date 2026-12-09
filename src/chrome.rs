@@ -536,11 +536,18 @@ impl Phoenix {
             self.explorer = None;
         }
         let inspect = self.show_inspector.unwrap_or(width >= 1000.);
-        let show_files = inspect && self.prefs.inspector_mode != InspectorMode::Git;
-        let show_git = inspect && self.prefs.inspector_mode != InspectorMode::Files;
+        // Files and Git read only a project's folders. Without one, the open folder is a
+        // fallback, such as the user's home, and nothing in it is the user's to browse here.
+        let in_project = self.prefs.folders.contains(&self.project_of(&self.directory));
+        let show_files = inspect && in_project && self.prefs.inspector_mode != InspectorMode::Git;
+        let show_git = inspect && in_project && self.prefs.inspector_mode != InspectorMode::Files;
         let diff = self.active_diff().cloned();
         // The file tree colors files by Git status, so it observes the repository too.
-        let git_observed = inspect || (diff.is_some() && !self.launcher_open);
+        let git_observed = in_project && (inspect || (diff.is_some() && !self.launcher_open));
+        if !in_project {
+            // A project removed while open leaves no tree watching its folder.
+            self.explorer = None;
+        }
         if git_observed && self.review.is_none() {
             let owner = cx.weak_entity();
             let result = self.git_results.remove(&self.directory);
@@ -879,7 +886,29 @@ impl Phoenix {
                 .flex_none();
             let pane = match (files, git) {
                 (Some(files), Some(git)) => pane.child(card().child(bar).child(files)).child(card().child(git)),
-                (files, git) => pane.child(card().child(bar).children(files).children(git)),
+                (files, git) => pane.child(card().child(bar).children(files).children(git).when(!in_project, |card| {
+                    card.child(
+                        div()
+                            .id("inspector-empty")
+                            .role(Role::Status)
+                            .flex_1()
+                            .flex()
+                            .flex_col()
+                            .items_center()
+                            .justify_center()
+                            .gap(px(8.))
+                            .p(px(24.))
+                            .text_center()
+                            .child(icon("icons/folder-plus.svg", palette().faint, 22.))
+                            .child(div().text_size(px(13.)).text_color(rgb(palette().muted)).child("Nenhum projeto aberto"))
+                            .child(
+                                div()
+                                    .text_size(px(12.))
+                                    .text_color(rgb(palette().faint))
+                                    .child("Adicione um projeto para ver os arquivos e o Git."),
+                            ),
+                    )
+                })),
             };
             layout = layout.child(pane);
         }
