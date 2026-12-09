@@ -29,6 +29,9 @@ use std::{
 #[derive(Clone)]
 pub struct Tree {
     pub(crate) path: PathBuf,
+    /// The project's folder in this worktree: the worktree itself, or, for a project
+    /// registered by a subfolder of the checkout, that subfolder at the same place in it.
+    pub(crate) folder: PathBuf,
     pub(crate) branch: Option<String>,
     pub(crate) primary: bool,
     /// Locked in Git (`git worktree lock`), with its reason, empty when none was given.
@@ -52,7 +55,7 @@ impl ProjectListing {
 }
 
 fn list_project(root: &Path) -> Option<Vec<Tree>> {
-    if let Ok(trees) = list(root) { return Some(trees); }
+    if let Ok(trees) = list(root).and_then(|trees| in_subfolder(root, trees)) { return Some(trees); }
     // A plain folder is a conclusive empty listing. An inaccessible or broken
     // checkout (including a .git file or a bare repo) is not. Never infer absence
     // from localized Git stderr or an error other than a missing marker.
@@ -62,14 +65,33 @@ fn list_project(root: &Path) -> Option<Vec<Tree>> {
         .then(Vec::new)
 }
 
+/// Sibling projects registered by subfolders of one checkout each open their own
+/// subfolder in every worktree instead of sharing the checkout's row.
+fn in_subfolder(root: &Path, mut trees: Vec<Tree>) -> Result<Vec<Tree>> {
+    let prefix = subfolder(root)?;
+    if !prefix.is_empty() {
+        for tree in &mut trees {
+            tree.folder = tree.path.join(&prefix);
+        }
+    }
+    Ok(trees)
+}
+
+/// Where `root` sits inside its checkout, with Windows separators; empty at the top.
+fn subfolder(root: &Path) -> Result<String> {
+    Ok(text(root, &["rev-parse", "--show-prefix"])?.trim_end_matches('/').replace('/', "\\"))
+}
+
 pub fn list(root: &Path) -> Result<Vec<Tree>> {
     let raw = run(root, &["worktree", "list", "--porcelain", "-z"])?;
     let mut trees: Vec<Tree> = Vec::new();
     for field in std::str::from_utf8(&raw)?.split('\0') {
         if let Some(path) = field.strip_prefix("worktree ") {
+            // Git prints forward slashes; the rest of the IDE shows Windows paths.
+            let path = PathBuf::from(path.replace('/', "\\"));
             trees.push(Tree {
-                // Git prints forward slashes; the rest of the IDE shows Windows paths.
-                path: path.replace('/', "\\").into(),
+                folder: path.clone(),
+                path,
                 branch: None,
                 primary: trees.is_empty(),
                 lock: None,
@@ -503,7 +525,14 @@ impl Phoenix {
         let root = c.project.clone();
         let task = cx.background_spawn({
             let root = root.clone();
-            async move { create(&root, &name, &base, &dest).map(|_| dest) }
+            async move {
+                create(&root, &name, &base, &dest)?;
+                // A project registered by a subfolder opens that subfolder in the new worktree.
+                Ok::<_, anyhow::Error>(match subfolder(&root) {
+                    Ok(prefix) if !prefix.is_empty() => dest.join(prefix),
+                    _ => dest,
+                })
+            }
         });
         cx.spawn_in(w, async move |this, cx| {
             let result = task.await;
@@ -755,7 +784,7 @@ impl Phoenix {
 
 #[cfg(test)]
 mod tests {
-    use super::{forget_missing, list, names, remove, run};
+    use super::{forget_missing, list, list_project, names, remove, run};
     use anyhow::Result;
     use std::fs;
 
@@ -792,6 +821,29 @@ mod tests {
         fs::remove_dir_all(&folder)?;
         forget_missing(root, &tree)?;
         assert_eq!(list(root)?.len(), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn sibling_subfolders_of_one_checkout_open_their_own_folder_in_every_worktree() -> Result<()> {
+        let (repo, place) = (tempfile::tempdir()?, tempfile::tempdir()?);
+        let root = repo.path();
+        crate::repository::init(root)?;
+        for dir in ["vps", "Datapack"] {
+            fs::create_dir(root.join(dir))?;
+            fs::write(root.join(dir).join("readme.txt"), dir)?;
+        }
+        run(root, &["add", "."])?;
+        run(root, &["-c", "user.name=t", "-c", "user.email=t@t", "commit", "-m", "x"])?;
+        let linked = place.path().join("feature");
+        run(root, &["worktree", "add", "-b", "feature", "--", linked.to_str().unwrap(), "HEAD"])?;
+        let checkouts: Vec<_> = list(root)?.into_iter().map(|t| t.path).collect();
+        let folders = |project: &str| -> Vec<_> {
+            list_project(&root.join(project)).unwrap().into_iter().map(|t| t.folder).collect()
+        };
+        assert_eq!(folders("vps"), checkouts.iter().map(|c| c.join("vps")).collect::<Vec<_>>());
+        assert_eq!(folders("Datapack"), checkouts.iter().map(|c| c.join("Datapack")).collect::<Vec<_>>());
+        assert!(list_project(root).unwrap().iter().all(|t| t.folder == t.path), "the checkout itself is unchanged");
         Ok(())
     }
 

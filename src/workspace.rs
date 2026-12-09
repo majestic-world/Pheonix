@@ -658,15 +658,15 @@ fn dot_field() -> impl IntoElement {
     .inset_0()
 }
 
-/// A registered folder is always an exact navigation target. Git may also report its
-/// containing checkout and other worktrees, which are separate tab contexts.
+/// A registered folder is always an exact navigation target. Each worktree is listed by
+/// the project's folder in it, so a subfolder project never lists its containing checkout.
 fn project_places<'a>(
     root: &'a Path,
     trees: Option<&'a [crate::worktrees::Tree]>,
 ) -> impl Iterator<Item = (&'a Path, Option<&'a crate::worktrees::Tree>)> {
     let trees = trees.unwrap_or_default();
-    (!trees.iter().any(|t| t.path == root)).then_some((root, None)).into_iter()
-        .chain(trees.iter().map(|t| (t.path.as_path(), Some(t))))
+    (!trees.iter().any(|t| t.folder == root)).then_some((root, None)).into_iter()
+        .chain(trees.iter().map(|t| (t.folder.as_path(), Some(t))))
 }
 
 fn exclusive_contexts(
@@ -1029,7 +1029,7 @@ impl Phoenix {
             .iter()
             .filter_map(|root| self.project_trees.get(root).map(|listing| &listing.trees))
             .flatten()
-            .map(|tree| tree.path.as_path())
+            .map(|tree| tree.folder.as_path())
             .collect();
         let extra = |path: &&PathBuf| {
             !self.prefs.folders.contains(path) && !listed.contains(&path.as_path())
@@ -1355,7 +1355,8 @@ impl Phoenix {
                 Some(t) if t.primary => Place::Primary,
                 Some(_) => Place::Linked,
             };
-            let title = folder_name(path);
+            // A worktree row is named by its checkout; a subfolder project shares its name in all.
+            let title = folder_name(tree.map_or(path, |t| t.path.as_path()));
             let id = format!("tree-{i}-{j}");
             let mut row = self.place_row(
                 id.clone(),
@@ -1607,16 +1608,17 @@ mod tests {
     }
 
     #[test]
-    fn registering_a_subfolder_keeps_its_own_row_and_shared_checkouts() {
+    fn sibling_subfolders_of_one_checkout_never_share_a_row() {
         let repo = Path::new("repo");
         let a = repo.join("a");
         let b = repo.join("b");
         let child = a.join("child");
-        let trees = vec![Tree {
-            path: repo.into(), branch: Some("main".into()), primary: true, lock: None,
-        }];
-        let rows: Vec<_> = project_places(&a, Some(&trees)).map(|(p, _)| p).collect();
-        assert_eq!(rows, [a.as_path(), repo]);
+        let tree = |folder: &Path| Tree {
+            path: repo.into(), folder: folder.into(), branch: Some("main".into()), primary: true, lock: None,
+        };
+        let own = [tree(&a)];
+        let rows: Vec<_> = project_places(&a, Some(&own)).map(|(p, _)| p).collect();
+        assert_eq!(rows, [a.as_path()]);
         let folders = vec![a.clone(), child.clone(), b.clone()];
         let listing = |rows| {
             let mut project = ProjectListing::default();
@@ -1624,7 +1626,7 @@ mod tests {
             project
         };
         let listings = HashMap::from([
-            (a.clone(), listing(trees.clone())), (child, listing(trees.clone())), (b, listing(trees)),
+            (a.clone(), listing(vec![tree(&a)])), (child.clone(), listing(vec![tree(&child)])), (b.clone(), listing(vec![tree(&b)])),
         ]);
         assert_eq!(exclusive_contexts(&a, &folders, &listings), HashSet::from([a.clone()]));
     }
@@ -1635,7 +1637,7 @@ mod tests {
         let a = repo.join("a");
         let b = repo.join("b");
         let folders = [a.clone(), b.clone()];
-        let tree = Tree { path: repo.clone(), branch: None, primary: true, lock: None };
+        let tree = Tree { path: repo.clone(), folder: a.clone(), branch: None, primary: true, lock: None };
         let mut listings = HashMap::<_, ProjectListing>::new();
         listings.entry(a.clone()).or_default().finish(Some(vec![tree.clone()]));
         assert!(exclusive_contexts(&a, &folders, &listings).is_empty());
@@ -1645,7 +1647,7 @@ mod tests {
         assert_eq!(other.trees[0].path, repo, "the last shared checkout stays navigable");
         assert!(exclusive_contexts(&a, &folders, &listings).is_empty());
         listings.get_mut(&b).unwrap().finish(Some(Vec::new()));
-        assert_eq!(exclusive_contexts(&a, &folders, &listings), HashSet::from([a, repo]));
+        assert_eq!(exclusive_contexts(&a, &folders, &listings), HashSet::from([a]));
     }
 
     #[test]
