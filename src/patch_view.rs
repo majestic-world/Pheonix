@@ -4,10 +4,11 @@ use crate::{
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
+    ActiveTheme,
     diff::{Diff, DiffFile, DiffFileStatus, DiffHunkSeparator, DiffLinePosition, DiffMode, DiffSide, DiffState},
     tooltip::Tooltip,
 };
-use std::{path::PathBuf, sync::Arc};
+use std::{cell::Cell, path::PathBuf, rc::Rc, sync::Arc};
 
 /// What a group of consecutive changed lines does.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -214,6 +215,10 @@ pub struct PatchView {
     bytes: Option<Arc<Vec<u8>>>,
     overview: Overview,
     generation: u64,
+    /// A newly shown comparison still has to scroll to its first change.
+    reveal_first: bool,
+    /// Height of the code area at the last paint; the first change is centered in it.
+    height: Rc<Cell<Option<Pixels>>>,
 }
 
 impl PatchView {
@@ -226,6 +231,8 @@ impl PatchView {
             bytes: None,
             overview: Overview::default(),
             generation: 0,
+            reveal_first: false,
+            height: Rc::default(),
         };
         view.reload(Some(change), cx);
         view
@@ -293,6 +300,7 @@ impl PatchView {
         } else if let Body::Code(state) = &self.body {
             state.update(cx, |diff, cx| diff.set_files(files, cx));
         } else {
+            self.reveal_first = true;
             let split = matches!(self.columns, Some(Columns::Two(..)));
             self.body = Body::Code(cx.new(|cx| {
                 let diff = DiffState::new(files, cx).with_context_lines(None);
@@ -303,6 +311,38 @@ impl PatchView {
                 }
             }));
         }
+    }
+
+    /// Scroll a newly shown comparison to its first change, with as many lines above it
+    /// as keep it centered in the code area. Waits a frame when the area is not laid out yet.
+    fn reveal_first_change(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        let Body::Code(state) = &self.body else { return };
+        if !self.reveal_first {
+            return;
+        }
+        let Some(height) = self.height.get() else {
+            let this = cx.weak_entity();
+            w.on_next_frame(move |_, cx| {
+                let _ = this.update(cx, |_, cx| cx.notify());
+            });
+            return;
+        };
+        self.reveal_first = false;
+        let Some(group) = self.overview.groups.first() else { return };
+        // Diff rows are 1.6 times the code font, as the diff element lays them out.
+        let row = f32::from(w.rem_size()) * f32::from(cx.theme().mono_font_size) / 16. * 1.6;
+        let visible = (f32::from(height) / row) as usize;
+        let margin = visible.saturating_sub(group.rows) / 2;
+        let position = &group.position;
+        let above = DiffLinePosition::new(
+            position.path().clone(),
+            position.side(),
+            position.line().saturating_sub(margin).max(1),
+        );
+        state.update(cx, |diff, cx| {
+            let target = if diff.has_line(&above) { above } else { position.clone() };
+            diff.scroll_to_line(target, cx);
+        });
     }
 }
 
@@ -409,7 +449,8 @@ impl PatchView {
 }
 
 impl Render for PatchView {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.reveal_first_change(w, cx);
         let state = match &self.body {
             Body::Code(state) if !self.overview.groups.is_empty() => Some(state),
             _ => None,
@@ -442,11 +483,18 @@ impl Render for PatchView {
             ),
             Body::Code(diff) => panel.child(
                 div()
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
                     .overflow_hidden()
                     .flex()
+                    .child({
+                        let height = self.height.clone();
+                        canvas(move |bounds, _, _| height.set(Some(bounds.size.height)), |_, _, _, _| {})
+                            .absolute()
+                            .size_full()
+                    })
                     .child(
                         div().flex_1().min_w_0().h_full().child(
                             Diff::new(diff)

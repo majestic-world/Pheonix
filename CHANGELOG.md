@@ -7,6 +7,9 @@
 - Ao remover todos os projetos, a pasta que ficava aberta (como a pasta do usuário) não aparece mais presa na lista. Pastas fora dos projetos só aparecem enquanto têm abas abertas, e o menu de contexto delas ganhou **Fechar pasta**.
 - Sem projetos, os painéis **Arquivos** e **Git** não leem mais a pasta do usuário: mostram “Nenhum projeto aberto” até que um projeto seja adicionado.
 
+### Git
+- Ao abrir a comparação de um arquivo, a visualização rola até a primeira diferença e a deixa centralizada, com linhas de contexto acima, em vez de começar no topo do arquivo.
+
 ## 0.9
 
 ### Projetos e workspaces
