@@ -11,6 +11,7 @@
 - A árvore de arquivos, as abas de documentos e a lista de alterações do Git usam ícones por nome e extensão. Pastas abertas e fechadas têm ícones distintos; arquivos desconhecidos mantêm um ícone genérico.
 - As pastas de código-fonte (`src`) e desenvolvimento (`dev`) mantêm suas cores e não exibem mais o símbolo `</>`, tanto abertas quanto fechadas.
 - Em **Preferências → Ícones de arquivos e pastas**, agora é possível voltar ao estilo clássico. Os ícones por tipo continuam sendo o padrão; a escolha é aplicada na hora e mantida ao reabrir o Phoenix.
+- No cabeçalho de **Arquivos**, o ícone da pasta do projeto aparece sem a caixa de fundo, mantendo a cor e o alinhamento.
 
 ## 0.7
 

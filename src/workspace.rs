@@ -406,17 +406,14 @@ pub(crate) fn menu_entry(
     .disabled(entry == Entry::Disabled)
 }
 
-/// The Files panel heading's glyph on a tinted plate.
+/// Reserve a fixed slot for the folder icon in the Files heading.
 pub(crate) fn icon_tile(glyph: impl IntoElement) -> Div {
-    let p = palette();
     div()
         .flex_none()
         .size(px(28.))
         .flex()
         .items_center()
         .justify_center()
-        .rounded(px(8.))
-        .bg(rgb(p.accent_soft))
         .child(glyph)
 }
 
