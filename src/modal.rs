@@ -15,7 +15,8 @@ struct Pending {
 
 enum Content {
     Confirm(Question),
-    Form { title: SharedString, width: Pixels, view: AnyView },
+    /// `top` anchors the form under the header, like a command palette, instead of centering it.
+    Form { title: SharedString, width: Pixels, view: AnyView, top: bool },
 }
 
 struct Question {
@@ -57,7 +58,15 @@ pub(crate) fn form(
     title: &'static str, width: Pixels, view: AnyView, initial: &FocusHandle, return_to: &FocusHandle,
     window: &mut Window, cx: &mut App,
 ) {
-    open(Content::Form { title: title.into(), width, view }, Some(return_to.clone()), Some(initial), window, cx);
+    open(Content::Form { title: title.into(), width, view, top: false }, Some(return_to.clone()), Some(initial), window, cx);
+}
+
+/// A form anchored near the top of the window, as a command palette opens.
+pub(crate) fn anchored_form(
+    title: &'static str, width: Pixels, view: AnyView, initial: &FocusHandle, return_to: &FocusHandle,
+    window: &mut Window, cx: &mut App,
+) {
+    open(Content::Form { title: title.into(), width, view, top: true }, Some(return_to.clone()), Some(initial), window, cx);
 }
 
 fn open(content: Content, previous: Option<FocusHandle>, initial: Option<&FocusHandle>, window: &mut Window, cx: &mut App) {
@@ -158,9 +167,10 @@ fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
 
 pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
     let pending = cx.global::<Modal>().0.as_ref()?;
+    let top = matches!(pending.content, Content::Form { top: true, .. });
     let dialog = match &pending.content {
         Content::Confirm(question) => confirmation(question, &pending.focus).into_any_element(),
-        Content::Form { title, width, view } => div()
+        Content::Form { title, width, view, .. } => div()
             .id("modal-form").role(Role::Dialog).aria_label(title.clone())
             .tab_group()
             .on_key_down(|event: &KeyDownEvent, w, cx| {
@@ -181,9 +191,11 @@ pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
             .inset_0()
             .occlude()
             .flex()
-            .items_center()
             .justify_center()
-            .p_4()
+            .map(|d| if top { d.items_start().pt(px(56.)) } else { d.items_center() })
+            .px_4()
+            .pb_4()
+            .when(!top, |d| d.pt_4())
             .bg(rgba(palette().scrim))
             .child(dialog),
     )

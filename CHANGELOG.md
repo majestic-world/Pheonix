@@ -1,5 +1,11 @@
 # Changelog
 
+## 0.10
+
+### Projetos e workspaces
+- Nova pesquisa de projetos, inspirada no Search Everywhere do IntelliJ: abra com **F3** ou com a lupa no cabeçalho, ao lado do navegador. Ela procura entre os projetos e worktrees da lista pelo nome, branch, workspace ou pasta, inclusive os ocultos pelo filtro de favoritos. As abas **Tudo**, **Projetos** e **Worktrees** alternam com Tab; ↑↓ navegam e Enter abre a pasta, expandindo o projeto e o workspace na lista.
+- Ao remover todos os projetos, a pasta que ficava aberta (como a pasta do usuário) não aparece mais presa na lista. Pastas fora dos projetos só aparecem enquanto têm abas abertas, e o menu de contexto delas ganhou **Fechar pasta**.
+
 ## 0.9
 
 ### Projetos e workspaces

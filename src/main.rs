@@ -22,6 +22,7 @@ mod repository;
 mod resource_panel;
 mod resources;
 mod review;
+mod search;
 mod session;
 mod settings;
 mod shell;
@@ -115,6 +116,8 @@ struct Phoenix {
     removing: Option<PathBuf>,
     /// The last run of a project's run configuration, by the folder it ran in.
     runs: HashMap<PathBuf, run::Run>,
+    /// The project search tab used last; the search opens on it again.
+    search_scope: search::Scope,
 }
 impl Phoenix {
     fn launch(&mut self, index: usize, w: &mut Window, cx: &mut Context<Self>) {
@@ -346,6 +349,10 @@ impl Render for Phoenix {
                 }
                 cx.stop_propagation();
             }))
+            .capture_action(cx.listener(|v, _: &search::OpenSearch, w, cx| {
+                v.open_search(w, cx);
+                cx.stop_propagation();
+            }))
             .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {
                 if modal::is_open(cx) || v.creator.is_some() || v.resources.is_some() {
                     cx.stop_propagation();
@@ -380,6 +387,7 @@ fn main() {
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
                 KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),
             ]);
+            search::bind_keys(cx);
             cx.on_window_closed(|cx, _| {
                 if cx.windows().is_empty() {
                     cx.quit();
@@ -431,6 +439,7 @@ fn main() {
                         workspace_focus,
                         removing: None,
                         runs: HashMap::new(),
+                        search_scope: search::Scope::default(),
                         directory: prefs
                             .current
                             .clone()

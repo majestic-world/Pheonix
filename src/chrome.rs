@@ -633,6 +633,9 @@ impl Phoenix {
                     .child(self.new_tab_menu(cx))
                     .child(self.run_button(cx))
                     .child(toolbar_divider())
+                    .child(tool_button("project-search", "Pesquisar no projeto (F3)", "icons/search.svg", false)
+                        .aria_description("Atalho: F3")
+                        .on_click(cx.listener(|v, _, w, cx| v.open_search(w, cx))))
                     .child(tool_button("browser", "Navegador do projeto", "icons/globe.svg",
                         self.browser_tab().is_some() && !launchpad && !self.settings)
                         .on_click(cx.listener(|v, _, w, cx| v.open_browser(w, cx))))

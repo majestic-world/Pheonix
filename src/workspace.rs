@@ -1,4 +1,4 @@
-use crate::{Phoenix, TOOLS, modal::confirm, theme::*, worktrees::ProjectListing};
+use crate::{Phoenix, TOOLS, modal::confirm, search::{self, PlaceKind}, theme::*, worktrees::ProjectListing};
 use anyhow::{Context as _, Result};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -692,16 +692,7 @@ impl Phoenix {
     /// Running sessions and unsaved files in its folders are confirmed first.
     fn remove_project(&mut self, root: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         let folders = exclusive_contexts(&root, &self.prefs.folders, &self.project_trees);
-        let mut losses: Vec<String> = self
-            .sessions_to_stop(cx, |dir| folders.contains(dir))
-            .map(|(dir, name)| format!("{name} · {}", dir.display()))
-            .collect();
-        losses.extend(
-            self.tab_groups()
-                .filter(|(dir, _)| folders.contains(*dir))
-                .flat_map(|(_, tabs)| tabs.iter().filter_map(|t| t.unsaved_path(cx)))
-                .map(|p| format!("{} (não salvo)", p.display())),
-        );
+        let losses = self.losses(cx, |dir| folders.contains(dir));
         if losses.is_empty() {
             return self.forget_project(&root, &folders, w, cx);
         }
@@ -717,6 +708,54 @@ impl Phoenix {
             cx,
             move |v, w, cx| v.forget_project(&root, &folders, w, cx),
         );
+    }
+
+    /// Running sessions and unsaved files in the folders `includes` accepts, as a confirmation lists them.
+    fn losses(&self, cx: &App, includes: impl Fn(&Path) -> bool) -> Vec<String> {
+        let mut losses: Vec<String> = self
+            .sessions_to_stop(cx, &includes)
+            .map(|(dir, name)| format!("{name} · {}", dir.display()))
+            .collect();
+        losses.extend(
+            self.tab_groups()
+                .filter(|(dir, _)| includes(dir))
+                .flat_map(|(_, tabs)| tabs.iter().filter_map(|t| t.unsaved_path(cx)))
+                .map(|p| format!("{} (não salvo)", p.display())),
+        );
+        losses
+    }
+
+    /// Close an open folder outside every project, which the rail lists while it has tabs.
+    /// Running sessions and unsaved files are confirmed first.
+    fn close_folder(&mut self, folder: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        let losses = self.losses(cx, |dir| dir == folder);
+        if losses.is_empty() {
+            return self.forget_folder(&folder, w, cx);
+        }
+        confirm(
+            &format!("Fechar {}?", folder_name(&folder)),
+            &format!("Os arquivos da pasta não serão apagados. Isto será perdido:\n{}", losses.join("\n")),
+            "Fechar",
+            true,
+            w,
+            cx,
+            move |v, w, cx| v.forget_folder(&folder, w, cx),
+        );
+    }
+
+    fn forget_folder(&mut self, folder: &Path, w: &mut Window, cx: &mut Context<Self>) {
+        self.git_results.remove(folder);
+        if self.directory != folder {
+            self.parked.remove(folder);
+            return cx.notify();
+        }
+        self.tabs.clear();
+        self.active = 0;
+        match self.prefs.folders.first().cloned() {
+            Some(project) => self.choose(project, w, cx),
+            // Nothing else to show: the folder stays current, off the rail, on the launcher.
+            None => self.activate_tab(0, w, cx),
+        }
     }
 
     fn forget_project(&mut self, root: &Path, folders: &HashSet<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
@@ -1022,7 +1061,7 @@ impl Phoenix {
                     .child("Nenhum favorito. Marque projetos com a estrela pelo menu de contexto."),
             );
         }
-        // Open folders outside every project's worktrees still get a row.
+        // Open folders outside every project's worktrees get a row while they hold tabs.
         let listed: Vec<&Path> = self
             .prefs
             .folders
@@ -1034,21 +1073,88 @@ impl Phoenix {
         let extra = |path: &&PathBuf| {
             !self.prefs.folders.contains(path) && !listed.contains(&path.as_path())
         };
-        let current_only = Some(&self.directory).filter(extra);
+        let current_only = Some(&self.directory).filter(extra).filter(|_| !self.tabs.is_empty());
         let other_open = self.parked.keys().filter(extra);
         for (j, path) in current_only.into_iter().chain(other_open).enumerate() {
-            projects = projects.child(self.place_row(
-                format!("folder-{j}"),
-                path,
-                folder_name(path),
-                None,
-                Place::Folder,
-                palette().accent,
-                &running,
-                cx,
-            ));
+            let target = path.clone();
+            projects = projects.child(
+                self.place_row(
+                    format!("folder-{j}"),
+                    path,
+                    folder_name(path),
+                    None,
+                    Place::Folder,
+                    palette().accent,
+                    &running,
+                    cx,
+                )
+                .context_menu({
+                    let this = cx.weak_entity();
+                    move |menu: PopupMenu, _, _| {
+                        let (this, target) = (this.clone(), target.clone());
+                        menu.min_w(px(200.)).item(
+                            menu_entry("Fechar pasta", "icons/folder-minus.svg", Entry::Danger).on_click(
+                                move |_, w, cx| {
+                                    let _ = this.update(cx, |v, cx| v.close_folder(target.clone(), w, cx));
+                                },
+                            ),
+                        )
+                    }
+                }),
+            );
         }
         projects
+    }
+
+    /// Every project and worktree in the rail, in its order, for the project search.
+    /// Favorites-only hides nothing here: the search finds what the rail filters out.
+    pub(crate) fn search_places(&self, cx: &App) -> Vec<search::Place> {
+        let mut running: HashMap<&Path, usize> = HashMap::new();
+        for (dir, ..) in self.live_sessions(cx) {
+            *running.entry(dir).or_default() += 1;
+        }
+        let grouped = self.prefs.workspaces.iter().flat_map(|name| {
+            self.prefs.folders.iter().filter(move |root| self.prefs.workspace_of(root) == Some(name))
+        });
+        let loose = self.prefs.folders.iter().filter(|root| self.prefs.workspace_of(root).is_none());
+        let mut places = Vec::new();
+        for root in grouped.chain(loose) {
+            let project = self.prefs.project_name(root);
+            let workspace = self.prefs.workspace_of(root).map(str::to_owned);
+            let tint = self.project_color(root);
+            let mut sessions = 0;
+            let mut trees = Vec::new();
+            for (path, tree) in project_places(root, self.known_trees(root)) {
+                let live = running.get(path).copied().unwrap_or(0);
+                sessions += live;
+                if let Some(tree) = tree {
+                    trees.push(search::Place {
+                        kind: if tree.primary { PlaceKind::Primary } else { PlaceKind::Linked },
+                        name: tree.branch.clone().unwrap_or_else(|| "HEAD destacado".into()),
+                        project: project.clone(),
+                        workspace: workspace.clone(),
+                        root: root.clone(),
+                        path: path.to_owned(),
+                        tint,
+                        ink: tile_ink(tint),
+                        sessions: live,
+                    });
+                }
+            }
+            places.push(search::Place {
+                kind: PlaceKind::Project,
+                name: project.clone(),
+                project,
+                workspace,
+                root: root.clone(),
+                path: root.clone(),
+                tint,
+                ink: tile_ink(tint),
+                sessions,
+            });
+            places.extend(trees);
+        }
+        places
     }
 
     /// The registered project whose rail lists `dir`, else `dir` itself.
