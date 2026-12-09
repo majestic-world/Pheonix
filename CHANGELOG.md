@@ -9,6 +9,7 @@
 
 ### Git
 - Ao abrir a comparação de um arquivo, a visualização rola até a primeira diferença e a deixa centralizada, com linhas de contexto acima, em vez de começar no topo do arquivo.
+- Novo **Gerenciar branches…** no menu `⋯` do Git: lista as branches locais e as que só existem no remoto, com o último commit e etiquetas como “principal”, “aberta”, “worktree” e “não mesclada”. A lixeira exclui a branch local e, se marcado, também no remoto (GitHub), após uma confirmação que avisa quando há commits fora da principal. A branch principal, a aberta e as abertas em outra worktree ficam protegidas.
 
 ## 0.9
 

@@ -15,6 +15,7 @@ use std::{
 use std::env;
 
 mod discard;
+pub mod branches;
 mod merge;
 pub use discard::CheckoutId;
 use discard::DiskVersion;

@@ -32,6 +32,7 @@ use std::{
     time::{Duration, Instant},
 };
 
+mod branches;
 mod history;
 mod merge;
 
@@ -1682,6 +1683,7 @@ impl Review {
             .cursor_pointer()
             .dropdown_menu_with_anchor(Anchor::TopRight, move |menu, _, cx| {
                 let can_merge = this.upgrade().is_some_and(|review| review.read(cx).can_open_merge(cx));
+                let can_manage = this.upgrade().is_some_and(|review| review.read(cx).can_manage_branches(cx));
                 let item = |label: &'static str,
                             glyph: &'static str,
                             entry: Entry,
@@ -1697,6 +1699,12 @@ impl Review {
                         v.start_new_branch(w, cx)
                     }))
                     .item(item("Merge local…", "icons/git-merge.svg", enabled(can_merge), Review::open_merge))
+                    .item(item(
+                        "Gerenciar branches…",
+                        "icons/git-branch.svg",
+                        enabled(can_manage),
+                        Review::open_branch_manager,
+                    ))
                     .separator()
                     .item(item("Guardar alterações", "icons/archive.svg", enabled(changed), |v, _, cx| {
                         v.stash(cx)
