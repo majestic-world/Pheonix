@@ -755,7 +755,7 @@ impl Explorer {
             .child(div().flex_1().min_w_0().child(Input::new(&edit.input).small()))
     }
 
-    fn row(&self, index: usize, row: &Row, cx: &Context<Self>) -> AnyElement {
+    fn row(&self, index: usize, row: &Row, scale: f32, cx: &Context<Self>) -> AnyElement {
         let line = div()
             .h(px(30.))
             .w_full()
@@ -776,8 +776,8 @@ impl Explorer {
             Row::Create(depth) => {
                 let Some(edit) = &self.edit else { return line.into_any_element() };
                 let icon = match edit.kind {
-                    EditKind::Folder => file_icons::folder("", false, false, cx),
-                    _ => file_icons::file("", file_icons::FilePlace::Tree { selected: false, ignored: false }, cx),
+                    EditKind::Folder => file_icons::folder(Path::new(""), false, false, scale, cx),
+                    _ => file_icons::file(Path::new(""), file_icons::FilePlace::Tree { selected: false, ignored: false }, scale, cx),
                 };
                 return Self::name_field(edit, *depth, icon).into_any_element();
             }
@@ -791,8 +791,8 @@ impl Explorer {
             && entry.path.ancestors().any(|path| self.ignored.contains(path));
         let selected = self.selected.as_ref() == Some(&entry.path);
         let icon = match entry.kind {
-            Kind::File => file_icons::file(&entry.search, file_icons::FilePlace::Tree { selected, ignored }, cx),
-            Kind::Folder => file_icons::folder(&entry.search, open, ignored, cx),
+            Kind::File => file_icons::file(&entry.path, file_icons::FilePlace::Tree { selected, ignored }, scale, cx),
+            Kind::Folder => file_icons::folder(&entry.path, open, ignored, scale, cx),
             _ => Icon::new(if entry.kind == Kind::Link { IconName::ExternalLink } else { IconName::Ban })
                 .size(px(15.))
                 .text_color(rgb(if ignored { palette().faint } else { palette().muted }))
@@ -906,7 +906,7 @@ impl Explorer {
 }
 
 impl Render for Explorer {
-    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let header = div()
             .flex_none()
             .flex()
@@ -915,7 +915,7 @@ impl Render for Explorer {
             .px(px(12.))
             .pt(px(12.))
             .pb(px(10.))
-            .child(icon_tile(file_icons::folder(&self.root_name, true, false, cx)))
+            .child(icon_tile(file_icons::folder(&self.root, true, false, window.scale_factor(), cx)))
             .child({
                 // A branch name is what a merge request needs; a folder without Git copies its name.
                 let (copy, what) = match &self.branch {
@@ -973,9 +973,9 @@ impl Render for Explorer {
         let list = uniform_list(
             "explorer-files",
             self.rows.len(),
-            cx.processor(|view, range: Range<usize>, _, cx| {
+            cx.processor(|view, range: Range<usize>, window, cx| {
                 range
-                    .filter_map(|i| view.rows.get(i).map(|row| view.row(i, row, cx)))
+                    .filter_map(|i| view.rows.get(i).map(|row| view.row(i, row, window.scale_factor(), cx)))
                     .collect()
             }),
         )

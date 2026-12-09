@@ -95,7 +95,7 @@ impl Review {
         cx.notify();
     }
 
-    fn history_list_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn history_list_rows(&self, range: Range<usize>, scale: f32, cx: &Context<Self>) -> Vec<AnyElement> {
         let Some(repo) = &self.repo else {
             return Vec::new();
         };
@@ -106,7 +106,7 @@ impl Review {
                 HistoryRow::File(i, j) => {
                     let commit = repo.history.get(i)?;
                     let change = self.commit_files.get(&commit.sha)?.as_ref().ok()?.get(j)?;
-                    Some(self.change_row(FILE_IDS + n, Section::History, change, cx))
+                    Some(self.change_row(FILE_IDS + n, Section::History, change, scale, cx))
                 }
                 HistoryRow::Note(text) => Some(
                     div()
@@ -344,7 +344,7 @@ impl Review {
                         uniform_list(
                             "git-history-list",
                             count,
-                            cx.processor(|v, range, _, cx| v.history_list_rows(range, cx)),
+                            cx.processor(|v, range, window, cx| v.history_list_rows(range, window.scale_factor(), cx)),
                         )
                         .track_scroll(&self.history_scroll)
                         .size_full(),

@@ -22,6 +22,7 @@ use gpui_kit::component::{
 use notify::{EventKind, RecommendedWatcher, RecursiveMode, Watcher};
 use rfd::AsyncFileDialog;
 use std::{
+    cell::OnceCell,
     fmt::Write as _,
     fs,
     io::{self, Read},
@@ -81,9 +82,13 @@ impl DocumentBody {
     /// Large file previews cache resolved spans. Refresh only when their syntax scheme
     /// changes, including if a background read completed after a theme switch.
     fn recolor(&mut self, path: &Path, theme: &HighlightTheme) {
-        if let Self::Text { text, highlights, syntax_mode, .. } = self
-            && *syntax_mode != theme.appearance
-        {
+        if matches!(self, Self::Text { syntax_mode, .. } if *syntax_mode != theme.appearance) {
+            self.highlight(path, theme);
+        }
+    }
+
+    fn highlight(&mut self, path: &Path, theme: &HighlightTheme) {
+        if let Self::Text { text, highlights, syntax_mode, .. } = self {
             *highlights = document_highlights(path, text, theme);
             *syntax_mode = theme.appearance;
         }
@@ -260,6 +265,7 @@ enum Body {
     Edit {
         state: Entity<EditorState>,
         format: Format,
+        preview_text: OnceCell<SharedString>,
         _changes: Subscription,
     },
 }
@@ -283,6 +289,7 @@ pub struct Document {
     previewed_recovery: Option<usize>,
     error: Option<SharedString>,
     scroll: ScrollHandle,
+    focus: FocusHandle,
     layout: Layout,
     svg_preview: SvgPreview,
     /// Wakes `_follow` when the file changes on disk; replaced when the file moves.
@@ -292,6 +299,10 @@ pub struct Document {
 }
 
 impl EventEmitter<DocumentChanged> for Document {}
+
+impl Focusable for Document {
+    fn focus_handle(&self, _: &App) -> FocusHandle { self.focus.clone() }
+}
 
 impl Document {
     pub fn new(root: PathBuf, path: PathBuf, window: &mut Window, cx: &mut Context<Self>) -> Self {
@@ -309,6 +320,7 @@ impl Document {
         cx.on_release_in(window, |doc: &mut Self, w, cx| doc.release_images(w, cx)).detach();
         let mut document = Self {
             display: Self::display(&root, &path),
+            focus: cx.focus_handle(),
             layout: Layout::default(),
             svg_preview: SvgPreview::default(),
             _watcher: watch_file(&path, disk_wake.clone()),
@@ -383,17 +395,20 @@ impl Document {
                 document.previewed_recovery = None;
                 let body = match loaded {
                     Ok(Loaded::Edit(text, format)) => {
-                        let language = language(&document.path).name().to_string();
+                        let language = language(&document.path).name();
                         let state = cx.new(|cx| EditorState::new(window, cx).language(language).default_value(text));
                         let _changes = cx.subscribe(&state, |document, _, event, cx| {
                             if matches!(event, InputEvent::Change) {
+                                if let Body::Edit { preview_text, .. } = &mut document.body {
+                                    preview_text.take();
+                                }
                                 let was_dirty = document.dirty();
                                 document.revision += 1;
                                 if !was_dirty { cx.emit(DocumentChanged); }
                                 cx.notify();
                             }
                         });
-                        Body::Edit { state, format, _changes }
+                        Body::Edit { state, format, preview_text: OnceCell::new(), _changes }
                     }
                     Ok(Loaded::Recover(_, _)) if discard && document.dirty() => {
                         document.error = Some("Arquivo ausente; o rascunho não foi descartado. Abra o registro de recuperação no Explorador.".into());
@@ -405,7 +420,12 @@ impl Document {
                         document.recoveries = choices;
                         Body::Read(body)
                     }
-                    Ok(Loaded::Read(body)) => Body::Read(body),
+                    Ok(Loaded::Read(mut body)) => {
+                        if path != document.path {
+                            body.highlight(&document.path, &cx.theme().highlight_theme);
+                        }
+                        Body::Read(body)
+                    }
                     Err(error) if discard => {
                         document.error = Some(format!("Rascunho mantido: {}", reason(error)).into());
                         cx.notify();
@@ -413,8 +433,7 @@ impl Document {
                     }
                     Err(error) => Body::Read(DocumentBody::Notice(reason(error))),
                 };
-                document.release_images(window, cx);
-                document.body = body;
+                document.replace_body(body, window, cx);
                 if discard { document.revision += 1; }
                 document.saved_revision = document.revision;
                 document.error = notice;
@@ -423,6 +442,13 @@ impl Document {
                 cx.notify();
             });
         }).detach();
+    }
+
+    /// A reload or recovery selection can replace the source without an editor change.
+    /// Drop the old SVG task and its image before exposing the new body.
+    fn replace_body(&mut self, body: Body, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_images(window, cx);
+        self.body = body;
     }
 
     fn display(root: &Path, path: &Path) -> SharedString {
@@ -466,6 +492,15 @@ impl Document {
         self.display = Self::display(&self.root, &path);
         if PreviewKind::for_path(&path) != PreviewKind::for_path(&self.path) {
             self.layout = Layout::default();
+        }
+        let new_language = language(&path);
+        if new_language != language(&self.path) {
+            match &mut self.body {
+                Body::Edit { state, .. } => state.update(cx, |editor, cx| {
+                    editor.set_highlighter(new_language.name(), cx);
+                }),
+                Body::Read(body) => body.highlight(&path, &cx.theme().highlight_theme),
+            }
         }
         if self.saving && matches!(self.body, Body::Edit { .. }) {
             self.disk_generation += 1;
@@ -571,7 +606,7 @@ impl Document {
         }).detach();
     }
 
-    fn inspect_recovery(&mut self, index: usize, cx: &mut Context<Self>) {
+    fn inspect_recovery(&mut self, index: usize, window: &mut Window, cx: &mut Context<Self>) {
         if self.saving { return; }
         let Some(choice) = self.recoveries.get(index).cloned() else { return; };
         let theme = cx.theme().highlight_theme.clone();
@@ -580,14 +615,14 @@ impl Document {
         });
         self.saving = true;
         cx.notify();
-        cx.spawn(async move |this, cx| {
+        cx.spawn_in(window, async move |this, cx| {
             let preview = task.await;
-            let _ = this.update(cx, |document, cx| {
+            let _ = this.update_in(cx, |document, window, cx| {
                 document.saving = false;
                 match preview {
                     Ok(body) => {
                         document.previewed_recovery = Some(index);
-                        document.body = Body::Read(body);
+                        document.replace_body(Body::Read(body), window, cx);
                         document.error = None;
                     }
                     Err(e) => document.error = Some(format!("Não foi possível ler a versão: {e}").into()),
@@ -687,11 +722,14 @@ impl Document {
 
 impl Render for Document {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let source_path = self.previewed_recovery
+            .and_then(|index| self.recoveries.get(index))
+            .map_or(self.path.as_path(), |choice| choice.target.as_path());
         if let Body::Read(body) = &mut self.body {
-            body.recolor(&self.path, &cx.theme().highlight_theme);
+            body.recolor(source_path, &cx.theme().highlight_theme);
         }
         let kind = match self.body {
-            Body::Edit { .. } | Body::Read(DocumentBody::Text { .. }) => PreviewKind::for_path(&self.path),
+            Body::Edit { .. } | Body::Read(DocumentBody::Text { .. }) => PreviewKind::for_path(source_path),
             Body::Read(_) => None,
         };
         let status = match &self.body {
@@ -716,7 +754,7 @@ impl Render for Document {
             .bg(rgb(palette().panel))
             .text_size(px(12.))
             .text_color(rgb(palette().muted))
-            .child(crate::file_icons::file(self.path.file_name().and_then(|n| n.to_str()).unwrap_or_default(), crate::file_icons::FilePlace::Document, cx))
+            .child(crate::file_icons::file(&self.path, crate::file_icons::FilePlace::Document, window.scale_factor(), cx))
             .child(crate::chrome::document_title(self.display.clone(), self.dirty()).flex_1())
             .when_some(status, |d, status| d.child(div().flex_none().child(status)))
             .when(kind.is_some(), |d| d.child(self.mode_controls(cx)))
@@ -766,6 +804,7 @@ impl Render for Document {
             } else {
                 "Visualizador de documento"
             })
+            .track_focus(&self.focus)
             .key_context("PhoenixDocument")
             .on_action(cx.listener(|document, _: &SaveDocument, _, cx| document.save(false, cx)))
             .size_full()
@@ -792,7 +831,7 @@ impl Render for Document {
                                 cx.listener(move |document, _, window, cx| document.restore_copy(choice.clone(), window, cx))))
                         } else {
                             row.child(action(format!("preview-{i}"), "Ver versão",
-                                cx.listener(move |document, _, _, cx| document.inspect_recovery(i, cx))))
+                                cx.listener(move |document, _, window, cx| document.inspect_recovery(i, window, cx))))
                         }
                     })
             }))

@@ -1,3 +1,5 @@
+mod conversion;
+
 use std::sync::{Arc, LazyLock};
 
 use gpui::{RenderImage, swap_rgba_pa_to_bgra};
@@ -6,7 +8,7 @@ use resvg::usvg::filter::Kind;
 use resvg::{tiny_skia, usvg};
 use usvg::roxmltree::{Document, ParsingOptions};
 
-const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
+pub(super) const MAX_SOURCE_BYTES: usize = 2 * 1024 * 1024;
 const MAX_SIDE: f32 = 2048.0;
 const MAX_PIXELS: usize = 2 * 1024 * 1024;
 const INVALID: &str = "SVG inválido ou sem dimensões válidas.";
@@ -32,44 +34,74 @@ fn charge(
     if !width.is_finite() || !height.is_finite() || width > 8192.0 || height > 8192.0 {
         return Err(TOO_COMPLEX);
     }
-    let pixels = (width.ceil() as usize + 4) * (height.ceil() as usize + 4);
+    let pixels = (width.ceil() as usize) * (height.ceil() as usize);
     *budget = budget
         .checked_sub(pixels.saturating_mul(surfaces))
         .ok_or(TOO_COMPLEX)?;
     Ok(())
 }
 
+#[derive(Clone, Copy)]
+struct Target {
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    clip: bool,
+}
+
+impl Target {
+    fn canvas(width: f32, height: f32) -> Self {
+        Self { x: 0.0, y: 0.0, width, height, clip: false }
+    }
+
+    fn painted_pixels(self, bounds: tiny_skia::Rect) -> usize {
+        let width = (bounds.right().ceil().min(self.x + self.width)
+            - bounds.left().floor().max(self.x)).max(0.0) as usize;
+        let height = (bounds.bottom().ceil().min(self.y + self.height)
+            - bounds.top().floor().max(self.y)).max(0.0) as usize;
+        width.saturating_mul(height)
+    }
+}
+
+struct Budget {
+    surfaces: usize,
+    paint: usize,
+}
+
 fn bound_layers(
     group: &usvg::Group,
     transform: tiny_skia::Transform,
-    budget: &mut usize,
+    target: Target,
+    budget: &mut Budget,
     depth: usize,
 ) -> Result<(), &'static str> {
     if depth > 64 {
         return Err(TOO_COMPLEX);
     }
     for child in group.children() {
-        *budget = budget.checked_sub(128).ok_or(TOO_COMPLEX)?;
+        budget.surfaces = budget.surfaces.checked_sub(128).ok_or(TOO_COMPLEX)?;
         match child {
             usvg::Node::Path(path) => {
-                for paint in [
-                    path.fill().map(|p| p.paint()),
-                    path.stroke().map(|p| p.paint()),
+                if !path.is_visible() { continue; }
+                for (paint, bounds) in [
+                    path.fill().map(|p| (p.paint(), path.bounding_box())),
+                    path.stroke().filter(|_| !target.clip).map(|p| (p.paint(), path.stroke_bounding_box())),
                 ]
                 .into_iter()
                 .flatten()
                 {
+                    let bounds = bounds.transform(transform).ok_or(TOO_COMPLEX)?;
+                    let work = target.painted_pixels(bounds).saturating_add(path.data().len().saturating_mul(64));
+                    budget.paint = budget.paint.checked_sub(work).ok_or(TOO_COMPLEX)?;
                     if let usvg::Paint::Pattern(pattern) = paint {
                         let (sx, sy) = transform.pre_concat(pattern.transform()).get_scale();
-                        charge(
-                            budget,
-                            pattern.rect().width() * sx,
-                            pattern.rect().height() * sy,
-                            1,
-                        )?;
+                        let tile = Target::canvas((pattern.rect().width() * sx).round(), (pattern.rect().height() * sy).round());
+                        charge(&mut budget.surfaces, tile.width, tile.height, 1)?;
                         bound_layers(
                             pattern.root(),
                             tiny_skia::Transform::from_scale(sx, sy),
+                            tile,
                             budget,
                             depth + 1,
                         )?;
@@ -79,6 +111,7 @@ fn bound_layers(
             usvg::Node::Group(group) => {
                 let mut ts = transform.pre_concat(group.transform());
                 let mut surfaces = 1;
+                let mut layer = target;
                 if !group.filters().is_empty() {
                     // resvg applies rotation/skew after filtering its axis-aligned layer.
                     let sx = ts.sx.hypot(ts.ky);
@@ -113,12 +146,25 @@ fn bound_layers(
                         }
                     }
                 }
+                if !target.clip && group.should_isolate() {
+                    let bounds = group.layer_bounding_box().transform(ts).ok_or(TOO_COMPLEX)?;
+                    // Keep layer bounds in the same coordinate space as the paths.
+                    // resvg rounds layers out and pads unfiltered layers on each side.
+                    let pad = if group.filters().is_empty() { 2.0 } else { 0.0 };
+                    layer = Target {
+                        x: bounds.x().floor() - pad,
+                        y: bounds.y().floor() - pad,
+                        width: bounds.width().ceil().max(1.0) + 2.0 * pad,
+                        height: bounds.height().ceil().max(1.0) + 2.0 * pad,
+                        clip: false,
+                    };
+                }
                 if let Some(mask) = group.mask() {
                     if mask.mask().is_some() {
                         return Err(TOO_COMPLEX);
                     }
                     surfaces += 2;
-                    bound_layers(mask.root(), ts, budget, depth + 1)?;
+                    bound_layers(mask.root(), ts, layer, budget, depth + 1)?;
                 }
                 if let Some(clip) = group.clip_path() {
                     if clip.clip_path().is_some() {
@@ -128,22 +174,22 @@ fn bound_layers(
                     bound_layers(
                         clip.root(),
                         ts.pre_concat(clip.transform()),
+                        Target { clip: true, ..layer },
                         budget,
                         depth + 1,
                     )?;
                 }
-                if group.should_isolate() {
-                    let bounds = group
-                        .layer_bounding_box()
-                        .transform(ts)
-                        .ok_or(TOO_COMPLEX)?;
-                    charge(budget, bounds.width(), bounds.height(), surfaces)?;
+                if (!target.clip && group.should_isolate()) || (target.clip && group.clip_path().is_some()) {
+                    // A clipped child of a clipPath renders onto a copy of the
+                    // enclosing clip canvas, not a layer sized to the child.
+                    charge(&mut budget.surfaces, layer.width, layer.height, surfaces)?;
                 }
-                bound_layers(group, ts, budget, depth + 1)?;
+                bound_layers(group, ts, layer, budget, depth + 1)?;
             }
             usvg::Node::Text(text) => bound_layers(
                 text.flattened(),
                 transform.pre_concat(text.flattened().transform()),
+                target,
                 budget,
                 depth + 1,
             )?,
@@ -169,24 +215,7 @@ pub(super) fn render(source: &str) -> Result<Arc<RenderImage>, &'static str> {
     if !doc.root_element().has_tag_name((SVG_NS, "svg")) {
         return Err(INVALID);
     }
-    let mut needs_fonts = false;
-    let mut marker_nodes = 0usize;
-    for node in doc.descendants().filter(|node| node.is_element()) {
-        if node.ancestors().nth(48).is_some() {
-            return Err(TOO_COMPLEX);
-        }
-        if node.tag_name().namespace() == Some(SVG_NS) {
-            match node.tag_name().name() {
-                "marker" => marker_nodes += node.descendants().take(129).count(),
-                "text" => needs_fonts = true,
-                _ => {}
-            }
-        }
-    }
-    // Markers are expanded during conversion, before layers can be inspected.
-    if marker_nodes > 128 || marker_nodes.saturating_mul(source.len()) > 2 * MAX_SOURCE_BYTES {
-        return Err(TOO_COMPLEX);
-    }
+    let needs_fonts = conversion::preflight(&doc, source.len())?;
     let mut options = usvg::Options {
         image_href_resolver: usvg::ImageHrefResolver {
             resolve_string: Box::new(|_, _| None),
@@ -211,8 +240,9 @@ pub(super) fn render(source: &str) -> Result<Arc<RenderImage>, &'static str> {
         return Err(INVALID);
     }
     let transform = tiny_skia::Transform::from_scale(scale, scale);
-    let mut budget = MAX_PIXELS * 8;
-    bound_layers(tree.root(), transform, &mut budget, 0)?;
+    let mut budget = Budget { surfaces: MAX_PIXELS * 8, paint: MAX_PIXELS * 64 };
+    let target = Target::canvas(width as f32, height as f32);
+    bound_layers(tree.root(), transform, target, &mut budget, 0)?;
     let mut pixmap = tiny_skia::Pixmap::new(width, height).ok_or(INVALID)?;
     resvg::render(&tree, transform, &mut pixmap.as_mut());
     let mut buffer = RgbaImage::from_raw(width, height, pixmap.take()).ok_or(INVALID)?;
@@ -225,6 +255,47 @@ pub(super) fn render(source: &str) -> Result<Arc<RenderImage>, &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn preview_budget(source: &str, surfaces: usize, paint: usize) -> Result<(), &'static str> {
+        let tree = usvg::Tree::from_str(source, &usvg::Options::default()).unwrap();
+        let target = Target::canvas(64.0, 64.0);
+        bound_layers(tree.root(), tiny_skia::Transform::identity(), target, &mut Budget { surfaces, paint }, 0)
+    }
+
+    #[test]
+    fn clipped_child_uses_the_parent_clip_canvas() {
+        // The far corner keeps the outer clip's bounding box at 64x64.
+        // usvg intersects the isolated layer with that box before rendering.
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><defs><clipPath id="inner"><circle cx="4" cy="4" r="4"/></clipPath><clipPath id="outer"><rect width="8" height="8" clip-path="url(#inner)"/><rect x="60" y="60" width="4" height="4"/></clipPath></defs><rect width="64" height="64" clip-path="url(#outer)"/></svg>"#;
+        assert!(preview_budget(source, 40_000, 20_000).is_ok());
+        assert_eq!(preview_budget(source, 20_000, 20_000), Err(TOO_COMPLEX));
+    }
+
+    #[test]
+    fn charges_painted_area_and_geometry_per_pass() {
+        let badge = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><rect width="64" height="64" fill="red" stroke="black"/></svg>"#;
+        assert!(preview_budget(badge, 20_000, 12_000).is_ok());
+        assert_eq!(preview_budget(badge, 20_000, 6_000), Err(TOO_COMPLEX));
+        let spark = r#"<svg xmlns="http://www.w3.org/2000/svg" width="64" height="64"><path d="M1 1L2 2L3 1L4 2L5 1L6 2L7 1Z"/></svg>"#;
+        assert_eq!(preview_budget(spark, 20_000, 300), Err(TOO_COMPLEX));
+    }
+
+    #[test]
+    fn charges_only_the_painted_part_of_the_artboard() {
+        let source = r#"<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 64 64"><rect x="100" width="64" height="64"/><rect x="63" width="64" height="64"/></svg>"#;
+        // Two simple geometries, but only a one-pixel strip reaches this artboard.
+        assert!(preview_budget(source, 20_000, 1_000).is_ok());
+        assert_eq!(preview_budget(source, 20_000, 500), Err(TOO_COMPLEX));
+    }
+
+    #[test]
+    fn renders_css_on_a_reused_symbol() {
+        let source = r##"<svg xmlns="http://www.w3.org/2000/svg" width="16" height="8"><style>.dot { fill: red }</style><defs><g id="dot"><rect class="dot" width="8" height="8"/></g></defs><use href="#dot" x="8"/></svg>"##;
+        let image = render(source).unwrap();
+        let row = &image.as_bytes(0).unwrap()[192 * 768 * 4..];
+        assert_eq!(row[100 * 4 + 3], 0);
+        assert_eq!(&row[600 * 4..601 * 4], &[0, 0, 255, 255]);
+    }
 
     #[test]
     fn rasterizes_large_vectors_proportionally_in_bgra() {

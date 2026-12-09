@@ -1,8 +1,8 @@
-use super::{Body, Document, DocumentBody, svg};
+use super::{Body, Document, DocumentBody, EDIT_BYTES, svg};
 use crate::{chrome::{tool_button, toolbar}, theme::palette};
 use gpui::{prelude::*, *};
-use gpui_kit::component::{input::Editor, text::TextView};
-use std::{path::Path, sync::Arc, time::Duration};
+use gpui_kit::component::{Rope, input::Editor, text::TextView};
+use std::{cell::OnceCell, path::Path, sync::Arc, time::Duration};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PreviewKind {
@@ -19,6 +19,19 @@ impl PreviewKind {
             Some(Self::Svg)
         } else {
             None
+        }
+    }
+
+    fn snapshot(self, text: &Rope, cached: &OnceCell<SharedString>) -> Result<SharedString, &'static str> {
+        let materialize = || SharedString::new(text.to_string());
+        match self {
+            Self::Markdown if text.len() > EDIT_BYTES =>
+                Err("O rascunho excede 1 MiB para a prévia Markdown. O código continua disponível."),
+            Self::Svg if text.len() > svg::MAX_SOURCE_BYTES =>
+                Err("O rascunho excede 2 MiB para a prévia SVG. O código continua disponível."),
+            Self::Markdown => Ok(cached.get_or_init(materialize).clone()),
+            // SVG rasterizes once per revision; it need not retain a second copy of the rope.
+            Self::Svg => Ok(cached.get().cloned().unwrap_or_else(materialize)),
         }
     }
 }
@@ -65,11 +78,11 @@ impl Document {
         }
     }
 
-    fn source(&self, cx: &App) -> Option<SharedString> {
+    fn source(&self, kind: PreviewKind, cx: &App) -> Result<SharedString, &'static str> {
         match &self.body {
-            Body::Edit { state, .. } => Some(state.read(cx).value()),
-            Body::Read(DocumentBody::Text { text, .. }) => Some(text.clone()),
-            Body::Read(_) => None,
+            Body::Edit { state, preview_text, .. } => kind.snapshot(state.read(cx).text(), preview_text),
+            Body::Read(DocumentBody::Text { text, .. }) => Ok(text.clone()),
+            Body::Read(_) => unreachable!("only a text document can request a preview"),
         }
     }
 
@@ -91,13 +104,15 @@ impl Document {
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                let Ok(Some(source)) = this.read_with(cx, |doc, cx| doc.source(cx)) else {
+                let Ok(Some(source)) = this.read_with(cx, |doc, cx| {
+                    (doc.revision == revision).then(|| doc.source(PreviewKind::Svg, cx))
+                }) else {
                     return;
                 };
-                let result = cx
-                    .background_executor()
-                    .spawn(async move { svg::render(&source) })
-                    .await;
+                let result = match source {
+                    Ok(source) => cx.background_executor().spawn(async move { svg::render(&source) }).await,
+                    Err(message) => Err(message),
+                };
                 let _ = this.update_in(cx, |doc, w, cx| {
                     if revision == doc.revision {
                         if let Some(Ok(old)) = doc.svg_preview.result.replace(result) {
@@ -125,7 +140,12 @@ impl Document {
             .map(|(mode, id, label, icon)| {
                 tool_button(id, label, icon, self.layout == mode)
                     .aria_selected(self.layout == mode)
-                    .on_click(cx.listener(move |doc, _, _, cx| {
+                    .on_click(cx.listener(move |doc, _, window, cx| {
+                        if mode == Layout::Preview {
+                            window.focus(&doc.focus, cx);
+                        } else if doc.layout == Layout::Preview && let Body::Edit { state, .. } = &doc.body {
+                            window.focus(&state.focus_handle(cx), cx);
+                        }
                         doc.layout = mode;
                         cx.notify();
                     }))
@@ -170,17 +190,17 @@ impl Document {
         }
         if let Some(kind) = kind.filter(|_| mode != Layout::Code) {
             let preview = match kind {
-                PreviewKind::Markdown => TextView::markdown(
-                    ElementId::Name(format!("markdown:{}", self.path.display()).into()),
-                    self.source(cx).expect("preview requires a text document"),
-                )
-                .scrollable(true)
-                .selectable(true)
-                .size_full()
-                .px(px(28.))
-                .py(px(20.))
-                .text_size(px(14.))
-                .into_any_element(),
+                PreviewKind::Markdown => match self.source(kind, cx) {
+                    Ok(text) => TextView::markdown(ElementId::View(cx.entity_id()), text)
+                        .scrollable(true)
+                        .selectable(true)
+                        .size_full()
+                        .px(px(28.))
+                        .py(px(20.))
+                        .text_size(px(14.))
+                        .into_any_element(),
+                    Err(message) => self.preview(&DocumentBody::Notice(message)),
+                },
                 PreviewKind::Svg => self.svg_view(w, cx),
             };
             row = row.child(
@@ -199,5 +219,24 @@ impl Document {
             );
         }
         row.into_any_element()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{EDIT_BYTES, OnceCell, PreviewKind, Rope};
+
+    #[test]
+    fn markdown_redraws_share_the_source_and_limit_drafts_by_utf8_bytes() {
+        let cached = OnceCell::new();
+        let source = Rope::from_str("# First heading and enough text to require an allocation");
+        let first = PreviewKind::Markdown.snapshot(&source, &cached).unwrap();
+        let next = PreviewKind::Markdown.snapshot(&source, &cached).unwrap();
+        assert_eq!(first.as_ptr(), next.as_ptr());
+
+        let large = Rope::from_str(&"é".repeat(EDIT_BYTES / 2 + 1));
+        let cached = OnceCell::new();
+        assert!(PreviewKind::Markdown.snapshot(&large, &cached).is_err());
+        assert!(cached.get().is_none(), "reject before materializing the rope");
     }
 }

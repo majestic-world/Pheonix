@@ -468,6 +468,8 @@ impl Phoenix {
         }
         if let Some(view) = self.active_chat().cloned() {
             view.update(cx, |chat, cx| chat.focus(w, cx));
+        } else if let Some(document) = self.active_document() {
+            cx.focus_view(&document, w);
         } else if let Some(browser) = &self.browser {
             browser.focus_address(w, cx);
         } else {

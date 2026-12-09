@@ -12,6 +12,10 @@
 - As pastas de código-fonte (`src`) e desenvolvimento (`dev`) mantêm suas cores e não exibem mais o símbolo `</>`, tanto abertas quanto fechadas.
 - Em **Preferências → Ícones de arquivos e pastas**, agora é possível voltar ao estilo clássico. Os ícones por tipo continuam sendo o padrão; a escolha é aplicada na hora e mantida ao reabrir o Phoenix.
 - No cabeçalho de **Arquivos**, o ícone da pasta do projeto aparece sem a caixa de fundo, mantendo a cor e o alinhamento.
+- `Ctrl+S` salva também no modo **Prévia**. Renomear um arquivo aberto atualiza o realce de sintaxe sem perder o rascunho, e a prévia Markdown reutiliza o texto enquanto ele não muda.
+- Ao comparar versões recuperáveis de um SVG, a prévia acompanha a versão selecionada. A IDE limita o trabalho de converter e desenhar SVGs complexos.
+- Textos que começam com uma assinatura de imagem, como `GIF89a`, continuam editáveis quando não têm extensão de imagem e o conteúdo não pode ser decodificado como imagem.
+- Os ícones consideram a pasta pai, reconhecem maiúsculas e minúsculas também em extensões não ASCII e usam resolução adequada à escala da janela.
 
 ## 0.7
 

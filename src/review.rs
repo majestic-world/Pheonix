@@ -1087,6 +1087,7 @@ impl Review {
         row: usize,
         section: Section,
         change: &Change,
+        scale: f32,
         cx: &Context<Self>,
     ) -> AnyElement {
         let (tint, letter) = git_status(change.code);
@@ -1151,7 +1152,9 @@ impl Review {
             .when(!selected, |d| d.hover(|s| s.bg(rgb(palette().raised))))
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |v, _, w, cx| v.open_change(&open, w, cx)))
-            .child(crate::file_icons::file(&name, crate::file_icons::FilePlace::Git(tint), cx))
+            .child(crate::file_icons::file(
+                path, crate::file_icons::FilePlace::Git { tint, root: self.repo.as_ref().map(|r| r.root.as_path()) }, scale, cx,
+            ))
             .child(
                 div()
                     .flex_none()
@@ -1268,14 +1271,14 @@ impl Review {
         }
     }
 
-    fn list_rows(&self, range: Range<usize>, cx: &Context<Self>) -> Vec<AnyElement> {
+    fn list_rows(&self, range: Range<usize>, scale: f32, cx: &Context<Self>) -> Vec<AnyElement> {
         let rows = self.rows();
         range
             .filter_map(|i| match rows.get(i)? {
                 Row::Header(section, count) => Some(self.header_row(section, count, cx)),
                 Row::Change(section, index) => {
                     let change = self.change(section, index)?;
-                    Some(self.change_row(i, section, change, cx))
+                    Some(self.change_row(i, section, change, scale, cx))
                 }
             })
             .collect()
@@ -1847,7 +1850,7 @@ impl Render for Review {
                     uniform_list(
                         "git-changes",
                         count,
-                        cx.processor(|v, range, _, cx| v.list_rows(range, cx)),
+                        cx.processor(|v, range, window, cx| v.list_rows(range, window.scale_factor(), cx)),
                     )
                     .track_scroll(&self.changes_scroll)
                     .size_full(),

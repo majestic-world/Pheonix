@@ -116,21 +116,35 @@ fn is_heif(prefix: &[u8]) -> bool {
                 .any(heif_brand))
 }
 
-fn codec(prefix: &[u8], path: &Path) -> Option<Codec> {
+fn codec(prefix: &[u8]) -> Option<Codec> {
     if is_heif(prefix) {
-        return Some(Codec::Heif);
+        Some(Codec::Heif)
+    } else {
+        signature(prefix).map(Codec::from)
     }
-    signature(prefix).map(Codec::from).or_else(|| {
-        let ext = path.extension()?;
-        if ["heic", "heif", "hif", "heics", "heifs", "avifs"]
-            .iter()
-            .any(|s| ext.eq_ignore_ascii_case(s))
-        {
-            Some(Codec::Heif)
-        } else {
-            ImageFormat::from_extension(ext).map(Codec::from)
+}
+
+fn extension_codec(path: &Path) -> Option<Codec> {
+    let ext = path.extension()?;
+    if ["heic", "heif", "hif", "heics", "heifs", "avifs"]
+        .iter()
+        .any(|s| ext.eq_ignore_ascii_case(s))
+    {
+        Some(Codec::Heif)
+    } else {
+        ImageFormat::from_extension(ext).map(Codec::from)
+    }
+}
+
+fn could_be_text(prefix: &[u8]) -> bool {
+    let text = match std::str::from_utf8(prefix) {
+        Ok(text) => text,
+        Err(e) if e.error_len().is_none() => {
+            std::str::from_utf8(&prefix[..e.valid_up_to()]).expect("valid UTF-8 prefix")
         }
-    })
+        Err(_) => return false,
+    };
+    !super::is_binary(text)
 }
 
 /// Run on the file-loading worker. `None` leaves the handle at its original position.
@@ -145,30 +159,54 @@ pub(super) fn load(file: &mut File, size: u64, path: &Path) -> io::Result<Option
         pos: 0,
     });
     let prefix = reader.fill_buf()?;
-    let Some(format) = codec(prefix, path) else {
-        reader.rewind()?;
-        return Ok(None);
-    };
-    if len > MAX_FILE_BYTES {
-        return Ok(Some(Err(FILE_LIMIT)));
-    }
-    match format {
-        // OpenEXR can decompress layers outside the bounded display window; the image crate's
-        // decoder limits don't constrain those layers.
-        Codec::Raster(ImageFormat::OpenExr) => Ok(Some(Err(UNSUPPORTED))),
-        Codec::Raster(format) => Ok(Some(decode(reader, format))),
-        Codec::Heif => {
-            #[cfg(windows)]
-            {
-                let mut bytes = Vec::with_capacity(len as usize);
-                reader.read_to_end(&mut bytes)?;
-                Ok(Some(wic::decode(&bytes)))
+    let (format, text_fallback) = match codec(prefix) {
+        Some(format) => {
+            let fallback = could_be_text(prefix) && extension_codec(path).is_none();
+            (format, fallback)
+        }
+        None => match extension_codec(path) {
+            Some(format) => (format, false),
+            None => {
+                reader.rewind()?;
+                return Ok(None);
             }
-            #[cfg(not(windows))]
-            {
-                Ok(Some(Err(HEIF_CODEC)))
+        },
+    };
+    // Unlike binary headers that happen to start with printable magic, a PNM
+    // header really can be ordinary text even when its dimensions exceed the cap.
+    let text_dimensions = matches!(format, Codec::Raster(ImageFormat::Pnm));
+    let result = if len > MAX_FILE_BYTES {
+        Err(FILE_LIMIT)
+    } else {
+        match format {
+            // OpenEXR can decompress layers outside the bounded display window; the image crate's
+            // decoder limits don't constrain those layers.
+            Codec::Raster(ImageFormat::OpenExr) => Err(UNSUPPORTED),
+            Codec::Raster(format) => decode(&mut reader, format),
+            Codec::Heif => {
+                #[cfg(windows)]
+                {
+                    let mut bytes = Vec::with_capacity(len as usize);
+                    reader.read_to_end(&mut bytes)?;
+                    wic::decode(&bytes)
+                }
+                #[cfg(not(windows))]
+                {
+                    Err(HEIF_CODEC)
+                }
             }
         }
+    };
+    let ambiguous_header = match result {
+        Err(INVALID | UNSUPPORTED) => true,
+        Err(DECODE_LIMIT) => !text_dimensions,
+        _ => false,
+    };
+    if text_fallback && ambiguous_header {
+        reader.rewind()?;
+        Ok(None)
+    } else {
+        Ok(Some(result))
     }
 }
 
@@ -363,6 +401,8 @@ mod tests {
             "BMX é um esporte",
             "P1: corrigir conteúdo",
             "DDS é uma sigla",
+            "GIF89a é a assinatura do formato GIF",
+            "farbfeld is an image format",
         ] {
             let mut file = file(format!("--{text}").as_bytes());
             file.seek(SeekFrom::Start(2)).unwrap();
@@ -383,18 +423,15 @@ mod tests {
             preview(b"nao e uma imagem", "foto.PNG").unwrap_err(),
             INVALID
         );
-        assert_eq!(preview(b"GIF89a", "sem_extensao").unwrap_err(), INVALID);
+        assert_eq!(preview(b"GIF89a", "foto.gif").unwrap_err(), INVALID);
     }
 
     #[test]
     fn identifies_heif_brands_without_mistaking_video_files_for_images() {
         let image = b"\0\0\0\x18ftypiso8\0\0\0\0iso8heic";
-        assert!(matches!(
-            codec(image, Path::new("sem_extensao")),
-            Some(Codec::Heif)
-        ));
+        assert!(matches!(codec(image), Some(Codec::Heif)));
         let video = b"\0\0\0\x14ftypisom\0\0\0\0mp42avif";
-        assert!(codec(video, Path::new("video.mp4")).is_none());
+        assert!(codec(video).is_none());
     }
 
     #[test]
@@ -406,6 +443,7 @@ mod tests {
             .unwrap()
             .unwrap();
         assert_eq!(result.unwrap_err(), FILE_LIMIT);
+        assert_eq!(preview(b"P2\n8193 1\n255\n", "sem_extensao").unwrap_err(), DECODE_LIMIT);
         for header in ["P6\n8193 1\n255\n", "P6\n5000 5000\n255\n"] {
             assert_eq!(
                 preview(header.as_bytes(), "imagem.ppm").unwrap_err(),

@@ -94,6 +94,8 @@ export async function verifyDocumentPreviews(computer, executable) {
   let app;
   try {
     await Promise.all([mkdir(repo), mkdir(settings)]);
+    const staging = join(repo, '.phoenix-staging');
+    await mkdir(staging);
     const side = 128, bmp = Buffer.alloc(54 + side * side * 3);
     bmp.write('BM'); bmp.writeUInt32LE(bmp.length, 2); bmp.writeUInt32LE(54, 10);
     bmp.writeUInt32LE(40, 14); bmp.writeInt32LE(side, 18); bmp.writeInt32LE(side, 22);
@@ -102,8 +104,9 @@ export async function verifyDocumentPreviews(computer, executable) {
     const svgSource = '<svg fill="lime"\n xmlns="http://www.w3.org/2000/svg" viewBox="0 0 50 50"><circle cx="25" cy="25" r="22"/></svg>';
     await Promise.all([
       writeFile(join(repo, 'red.bmp'), bmp),
-      writeFile(join(repo, 'sample.md'), '# Preview heading\n'),
-      writeFile(join(repo, 'sample.svg'), svgSource),
+      writeFile(join(repo, 'markdown.txt'), '# Preview'),
+      writeFile(join(repo, 'vector.txt'), svgSource.replace('lime', 'pink')),
+      writeFile(join(staging, '.gitignore'), '# Phoenix IDE private save area v1\n*\n'),
       writeFile(join(settings, 'projects.json'), JSON.stringify({ folders: [repo], current: repo, inspector_mode: 'files' })),
     ]);
     app = spawn(executable, [], { cwd: repo, env: gitEnvironment(profile), stdio: 'ignore' });
@@ -113,56 +116,118 @@ export async function verifyDocumentPreviews(computer, executable) {
       const tree = await win.ax();
       return tree.includes('Conteúdo do arquivo') === code && tree.includes('Prévia do documento') === preview;
     }, `Expected code=${code}, preview=${preview}`);
-    // The cached tree is not always exposed through UI Automation. In the reference
-    // window its three rows remain fixed relative to the Files selector throughout.
-    const files = ['red.bmp', 'sample.md', 'sample.svg'];
-    await until(() => win.expect('The file tree on the right shows red.bmp, sample.md and sample.svg in consecutive rows in this order'), 'Fixture tree is not visible');
-    const [treeX, treeY] = await center(await get('Arquivos', 'button'));
-    const rows = new Map(files.map((file, i) => [file, [treeX, treeY + 122 + i * 30]]));
-    const open = name => win.click(...rows.get(name));
+    const fileRow = async name => {
+      if (!(await win.find({ role: 'button', title: name })).some(node => node.title === name)) {
+        // Reattach the cached inspector before querying its tree through UI Automation.
+        await press('Git'); await press('Arquivos');
+      }
+      return get(name, 'button');
+    };
+    const open = async name => (await fileRow(name)).click();
+    const focusSource = async () => {
+      const source = await (await get('Conteúdo do arquivo')).bounds();
+      const shot = await win.screenshot({ silent: true });
+      assert.ok(!shot.covered, 'Uncover the fixture before editing its source');
+      await win.click(Math.round((source.x + source.width * 0.75 - win.bounds.x) * shot.width / win.bounds.width),
+        Math.round((source.y + 18 - win.bounds.y) * shot.height / win.bounds.height));
+    };
+    const fill = async (oldColor, newColor) => {
+      await win.press('ctrl+home'); await win.press('end'); await win.press('left');
+      for (let i = 0; i < oldColor.length; i++) await win.press('backspace');
+      await win.type(newColor);
+    };
+    const closeButtons = async () => (await win.find({ role: 'button', title: 'Fechar aba' })).map(node => node.title);
     await open('red.bmp');
     await get('red.bmp', 'image');
     await until(() => win.expect('The central document shows a solid bright red square, not an error message'), 'BMP pixels are missing');
-    for (const [file, visual] of [
-      ['sample.md', 'A large formatted heading Preview heading appears to the right of its Markdown source'],
-      ['sample.svg', 'A bright green circle appears to the right of the XML source editor'],
+    for (const [plain, file, visual] of [
+      ['markdown.txt', 'sample.md', 'The left editor displays a syntax-colored Markdown heading, and the right pane shows Preview heading as a large formatted heading'],
+      ['vector.txt', 'sample.svg', 'The left editor shows XML tags and quoted attributes in different syntax colors, and the right pane shows a bright green circle'],
     ]) {
-      const closeButtons = async () => (await win.find({ role: 'button', title: 'Fechar aba' })).map(node => node.title);
+      const markdown = file.endsWith('.md');
+      const path = join(repo, file);
+      const original = await readFile(join(repo, plain), 'utf8');
       const before = await closeButtons();
-      await open(file);
+      await open(plain); await layout(true, false);
+      await get('Editor de documento', 'group');
+      await focusSource();
+      if (markdown) { await win.press('ctrl+end'); await win.type(' heading'); }
+      else { await fill('pink', 'lime'); }
+      await get('Salvar', 'button');
+      await win.click(...await center(await fileRow(plain)), { button: 'right' });
+      await (await get('Renomear')).click();
+      await win.type(file); await win.press('enter');
+      await get(`Arquivo: ${file}`, 'button');
       await layout(true, true);
       const left = await (await get('Conteúdo do arquivo')).bounds();
       const right = await (await get('Prévia do documento')).bounds();
       assert.ok(left.width > 0 && right.width > 0 && left.x + left.width <= right.x + 1);
-      await until(() => win.expect(visual), `Missing rendered preview of ${file}`);
-      const markdown = file.endsWith('.md');
-      const original = await readFile(join(repo, file), 'utf8');
-      if (markdown) {
-        await win.click(...await center(await get('Conteúdo do arquivo')));
-        await win.press('ctrl+a'); await win.type('# Unsaved heading');
-      } else {
-        // Click the first line, not the blank area below the wrapped document.
-        const shot = await win.screenshot({silent: true});
-        await win.click(Math.round((left.x + left.width * 0.85 - win.bounds.x) * shot.width / win.bounds.width),
-          Math.round((left.y + 18 - win.bounds.y) * shot.height / win.bounds.height));
-        await win.press('end'); await win.press('left');
-        for (let i = 0; i < 4; i++) await win.press('backspace');
-        await win.type('blue');
-      }
-      await get('Salvar', 'button');
+      await until(() => win.expect(visual), `Renaming ${plain} must update syntax and preview without losing the draft`);
+      assert.equal(await readFile(path, 'utf8'), original);
       await press('Código'); await layout(true, false);
+      await focusSource();
+      if (markdown) { await win.press('ctrl+a'); await win.type('# Unsaved heading'); }
+      else { await fill('lime', 'blue'); }
+      const edited = markdown ? '# Unsaved heading' : svgSource.replace('lime', 'blue');
+      await get('Salvar', 'button');
       await press('Prévia'); await layout(false, true);
       await until(() => win.expect(markdown ? 'Unsaved heading is visible as a formatted heading, without Markdown source' : 'The SVG preview shows a blue circle instead of a green circle'), 'Preview lost the unsaved draft');
-      assert.equal(await readFile(join(repo, file), 'utf8'), original, 'Changing the preview must not write the draft');
+      assert.equal(await readFile(path, 'utf8'), original, 'Changing the preview must not write the draft');
+      if (!markdown) {
+        await press('Arquivo: red.bmp'); await get('red.bmp', 'image');
+        await press(`Arquivo: ${file}`); await layout(false, true);
+      }
+      await win.press('ctrl+s');
+      await until(async () => (await readFile(path, 'utf8').catch(() => null)) === edited,
+        'Ctrl+S in Preview did not save the visible draft');
+      await until(async () => !(await win.find({ title: 'Salvar', role: 'button' })).some(n => n.title === 'Salvar'),
+        'The saved document is still dirty');
       await press('Dividido'); await layout(true, true);
+      await focusSource(); await win.press('ctrl+end'); await win.type(' ');
+      await get('Salvar', 'button');
       await press('Prévia'); await layout(false, true);
       const close = (await closeButtons()).find(title => !before.includes(title));
       assert.ok(close, `Missing close action for ${file}`);
       await press(close); await press('Descartar');
       await until(async () => !(await win.ax()).includes(`Arquivo: ${file}`), `Tab did not close: ${file}`);
       await open(file); await layout(true, true);
+      const reloaded = markdown ? '# Heading from disk' : svgSource.replace('lime', 'orange');
+      await writeFile(path, reloaded);
+      await until(() => win.expect(markdown
+        ? 'The preview on the right displays the formatted heading Heading from disk'
+        : 'The preview shows an orange circle, not a blue or green circle'), 'External reload kept a stale preview');
+
+      // Leave two ordinary versions of the missing file, as after an interrupted save.
+      const draft = markdown ? '# Recovered draft' : svgSource.replace('lime', 'purple');
+      const prior = markdown ? '# Recovered original' : svgSource.replace('lime', 'red');
+      const stem = join(staging, `.phoenix-save-${markdown ? 'Markdown' : 'Vector'}`);
+      await Promise.all([
+        writeFile(`${stem}.target`, Buffer.from(file, 'utf16le')),
+        writeFile(`${stem}.draft`, draft),
+        writeFile(`${stem}.original`, prior),
+      ]);
+      await rm(path);
+      const versions = () => win.find({ title: 'Ver versão', role: 'button' });
+      await until(async () => (await versions()).length === 2, 'Expected both recoverable versions of the missing file');
+      await (await versions())[0].click();
+      await get('Restaurar sem substituir', 'button');
+      const showsVersion = isDraft => win.expect(markdown
+        ? `The right pane shows a formatted heading Recovered ${isDraft ? 'draft' : 'original'}`
+        : `The right pane shows a ${isDraft ? 'purple' : 'red'} circle`);
+      let firstIsDraft;
+      await until(async () => {
+        if (await showsVersion(true)) { firstIsDraft = true; return true; }
+        if (await showsVersion(false)) { firstIsDraft = false; return true; }
+        return false;
+      }, 'The first recovery preview is stale');
+      await press('Ver versão');
+      await until(() => showsVersion(!firstIsDraft), 'Selecting the other recovery kept the first preview');
+      await press('Restaurar sem substituir');
+      await until(async () => (await readFile(path, 'utf8').catch(() => null)) === (firstIsDraft ? prior : draft),
+        'The restored bytes must match the displayed version');
+      await get('Editor de documento', 'group');
     }
-    return 'Imagem aberta pela árvore; Markdown e SVG em três modos, lados e prévias corretos, reabertura em Dividido.';
+    return 'Imagem aberta; renomeações preservam rascunho e realce; Ctrl+S em Prévia, recarga externa e troca entre versões recuperáveis em Markdown e SVG.';
   } finally {
     await closeFixture(app, profile);
   }

@@ -160,7 +160,7 @@ fn workspace_tab(
             title.clone(),
             format!("Arquivo: {title}"),
             path.display().to_string(),
-            crate::file_icons::file(title, crate::file_icons::FilePlace::Tab, cx),
+            crate::file_icons::file(path, crate::file_icons::FilePlace::Tab, scale, cx),
             false,
             false,
         ),
