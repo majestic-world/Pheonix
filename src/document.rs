@@ -716,7 +716,7 @@ impl Render for Document {
             .bg(rgb(palette().panel))
             .text_size(px(12.))
             .text_color(rgb(palette().muted))
-            .child(crate::file_icons::file(self.path.file_name().and_then(|n| n.to_str()).unwrap_or_default(), 16., false))
+            .child(crate::file_icons::file(self.path.file_name().and_then(|n| n.to_str()).unwrap_or_default(), crate::file_icons::FilePlace::Document, cx))
             .child(crate::chrome::document_title(self.display.clone(), self.dirty()).flex_1())
             .when_some(status, |d, status| d.child(div().flex_none().child(status)))
             .when(kind.is_some(), |d| d.child(self.mode_controls(cx)))

@@ -31,6 +31,7 @@ pub struct Preferences {
     pub agent_chat: bool,
     pub(super) inspector_mode: crate::InspectorMode,
     pub theme: AppearanceTheme,
+    pub(crate) file_icon_style: crate::file_icons::Style,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub primary_color: Option<Rgba>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -77,6 +78,7 @@ impl Default for Preferences {
             agent_chat: false,
             inspector_mode: Default::default(),
             theme: Default::default(),
+            file_icon_style: Default::default(),
             primary_color: None,
             primary_button_text: None,
             ui_font: crate::settings::fonts::DEFAULT_FAMILY.into(),
@@ -98,6 +100,7 @@ impl Default for Preferences {
 
 impl Preferences {
     pub fn apply_appearance(&self, cx: &mut App) {
+        cx.set_global(self.file_icon_style);
         // Flatten translucent accents onto the current panel, not the panel of the
         // theme on which the color was originally picked.
         let flatten = |color: Rgba, background: u32| {
@@ -220,6 +223,7 @@ impl Preferences {
             agent_chat,
             inspector_mode,
             theme,
+            file_icon_style,
             primary_color,
             primary_button_text,
             ui_font,
@@ -241,6 +245,7 @@ impl Preferences {
         field(agent_chat, &base.agent_chat, &mut latest.agent_chat);
         field(inspector_mode, &base.inspector_mode, &mut latest.inspector_mode);
         field(theme, &base.theme, &mut latest.theme);
+        field(file_icon_style, &base.file_icon_style, &mut latest.file_icon_style);
         field(primary_color, &base.primary_color, &mut latest.primary_color);
         field(primary_button_text, &base.primary_button_text, &mut latest.primary_button_text);
         field(ui_font, &base.ui_font, &mut latest.ui_font);
@@ -1591,6 +1596,7 @@ mod tests {
         mine.folders.push("c".into());
         mine.programs[3] = Some("omp-c".into());
         mine.agent_chat = true;
+        mine.file_icon_style = crate::file_icons::Style::Classic;
         mine.rebase(&base, &mut latest);
 
         assert_eq!(latest.full_access_agents, ["claude", "omp"].map(String::from).into());
@@ -1600,6 +1606,7 @@ mod tests {
         assert_eq!(latest.programs[1].as_deref(), Some(Path::new("codex-a")));
         assert_eq!(latest.programs[3].as_deref(), Some(Path::new("omp-c")));
         assert!(latest.agent_chat);
+        assert!(latest.file_icon_style == crate::file_icons::Style::Classic);
     }
 
     #[test]
@@ -1649,6 +1656,8 @@ mod tests {
         let mut prefs: Preferences = serde_json::from_str(r#"{"agent_chat":true}"#).unwrap();
         assert_eq!(prefs.theme.name(), "Grafite");
         assert_eq!(prefs.ui_font, "Inter");
+        assert!(prefs.file_icon_style == crate::file_icons::Style::ByType);
+        prefs.file_icon_style = crate::file_icons::Style::Classic;
         assert!(prefs.primary_color.is_none());
         assert!(prefs.primary_button_text.is_none());
         prefs.primary_button_text = Some(gpui::rgb(0xffffff));
@@ -1659,6 +1668,7 @@ mod tests {
             let saved = serde_json::to_vec(&prefs).unwrap();
             let reopened: Preferences = serde_json::from_slice(&saved).unwrap();
             assert_eq!(reopened.theme, theme);
+            assert!(reopened.file_icon_style == crate::file_icons::Style::Classic);
             assert_eq!(reopened.primary_color, prefs.primary_color);
             assert_eq!(reopened.primary_button_text, prefs.primary_button_text);
             assert_eq!(reopened.ui_font, "JetBrains Mono");

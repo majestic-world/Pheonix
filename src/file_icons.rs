@@ -1,6 +1,7 @@
 use crate::theme::palette;
-use gpui::{Image, ImageFormat, Img, ObjectFit, Styled, StyledImage, img, px};
-use serde::Deserialize;
+use gpui::{AnyElement, App, Global, Image, ImageFormat, Img, IntoElement, ObjectFit, Styled, StyledImage, img, px, rgb, svg};
+use gpui_kit::component::{Icon, IconName};
+use serde::{Deserialize, Serialize};
 use std::{
     collections::HashMap,
     hash::{Hash, Hasher},
@@ -8,6 +9,23 @@ use std::{
 };
 
 type Id = usize;
+
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum Style {
+    #[default]
+    ByType,
+    Classic,
+}
+
+impl Global for Style {}
+
+pub(crate) enum FilePlace {
+    Tree { selected: bool, ignored: bool },
+    Tab,
+    Document,
+    Git(u32),
+}
 
 const PACK: &str = include_str!("../assets/file-icons/icons.svgpack");
 static CATALOG: LazyLock<Catalog<'static>> = LazyLock::new(|| {
@@ -106,12 +124,28 @@ fn render(id: Id, size: f32, ignored: bool) -> Img {
         .opacity(if ignored { 0.55 } else { 1.0 })
 }
 
-pub(crate) fn file(name: &str, size: f32, ignored: bool) -> Img {
-    render(CATALOG.file_id(name), size, ignored)
+pub(crate) fn file(name: &str, place: FilePlace, cx: &App) -> AnyElement {
+    if cx.try_global::<Style>() != Some(&Style::Classic) {
+        let ignored = matches!(place, FilePlace::Tree { ignored: true, .. });
+        return render(CATALOG.file_id(name), 16., ignored).into_any_element();
+    }
+    let p = palette();
+    let (size, color) = match place {
+        FilePlace::Tree { selected, ignored } => (15., if ignored { p.faint } else if selected { p.text } else { p.muted }),
+        FilePlace::Tab => return svg().path("icons/file-text.svg").size(px(14.)).text_color(rgb(p.accent)).into_any_element(),
+        FilePlace::Document => (14., p.muted),
+        FilePlace::Git(tint) => (14., tint),
+    };
+    Icon::new(IconName::File).size(px(size)).text_color(rgb(color)).into_any_element()
 }
 
-pub(crate) fn folder(name: &str, open: bool, size: f32, ignored: bool) -> Img {
-    render(CATALOG.folder_id(name, open), size, ignored)
+pub(crate) fn folder(name: &str, open: bool, ignored: bool, cx: &App) -> AnyElement {
+    if cx.try_global::<Style>() != Some(&Style::Classic) {
+        return render(CATALOG.folder_id(name, open), 16., ignored).into_any_element();
+    }
+    Icon::new(if open { IconName::FolderOpen } else { IconName::FolderClosed })
+        .size(px(15.)).text_color(rgb(if ignored { palette().faint } else { palette().accent }))
+        .into_any_element()
 }
 
 #[cfg(test)]

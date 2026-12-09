@@ -4,6 +4,7 @@ mod tools;
 
 use crate::{
     Phoenix, TOOLS,
+    file_icons::Style as FileIconStyle,
     shell::{self, Family},
     theme::*,
     update_notice::Checked,
@@ -519,6 +520,27 @@ impl Phoenix {
             .child(row(AccentPart::Label, &pickers[1], "Escolher cor do texto dos botões primários", "apply-button-text", "Aplicar ao texto", "reset-button-text", "Usar automático"))
     }
 
+    fn file_icons_card(&self, cx: &Context<Self>) -> Div {
+        let mut options = card("Ícones de arquivos e pastas", "Escolha o estilo usado na árvore, nas abas de arquivos e no painel Git.");
+        for (id, title, detail, style) in [
+            ("icons-by-type", "Por tipo (padrão)", "Ícones coloridos conforme o nome ou a extensão.", FileIconStyle::ByType),
+            ("icons-classic", "Clássico", "Um ícone de arquivo e pastas em contorno.", FileIconStyle::Classic),
+        ] {
+            options = options.child(choice(id, title, detail.into(), self.prefs.file_icon_style == style, true)
+                .tab_index(0)
+                .on_click(cx.listener(move |v, _, window, cx| {
+                    if v.prefs.file_icon_style != style {
+                        v.prefs.file_icon_style = style;
+                        cx.set_global(style);
+                        v.persist();
+                        window.refresh();
+                        cx.notify();
+                    }
+                })));
+        }
+        options
+    }
+
     fn theme_card(&self, cx: &Context<Self>) -> Div {
         let tiles = AppearanceTheme::ALL.into_iter().enumerate().map(|(index, theme)| {
             let selected = theme == self.prefs.theme;
@@ -607,6 +629,7 @@ impl Phoenix {
                     .child(self.terminal_history_card(cx))
                     .child(self.worktree_card(cx))
                     .child(self.theme_card(cx))
+                    .child(self.file_icons_card(cx))
                     .when_some(self.accent_pickers.as_ref(), |d, pickers| d.child(self.accent_settings(pickers, cx)))
                     .child(self.font_settings(cx)),
             )

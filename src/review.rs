@@ -1151,7 +1151,7 @@ impl Review {
             .when(!selected, |d| d.hover(|s| s.bg(rgb(palette().raised))))
             .tooltip(move |w, cx| Tooltip::new(tip.clone()).build(w, cx))
             .on_click(cx.listener(move |v, _, w, cx| v.open_change(&open, w, cx)))
-            .child(crate::file_icons::file(&name, 16., false))
+            .child(crate::file_icons::file(&name, crate::file_icons::FilePlace::Git(tint), cx))
             .child(
                 div()
                     .flex_none()

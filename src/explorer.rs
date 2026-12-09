@@ -776,8 +776,8 @@ impl Explorer {
             Row::Create(depth) => {
                 let Some(edit) = &self.edit else { return line.into_any_element() };
                 let icon = match edit.kind {
-                    EditKind::Folder => file_icons::folder("", false, 16., false),
-                    _ => file_icons::file("", 16., false),
+                    EditKind::Folder => file_icons::folder("", false, false, cx),
+                    _ => file_icons::file("", file_icons::FilePlace::Tree { selected: false, ignored: false }, cx),
                 };
                 return Self::name_field(edit, *depth, icon).into_any_element();
             }
@@ -791,8 +791,8 @@ impl Explorer {
             && entry.path.ancestors().any(|path| self.ignored.contains(path));
         let selected = self.selected.as_ref() == Some(&entry.path);
         let icon = match entry.kind {
-            Kind::File => file_icons::file(&entry.search, 16., ignored).into_any_element(),
-            Kind::Folder => file_icons::folder(&entry.search, open, 16., ignored).into_any_element(),
+            Kind::File => file_icons::file(&entry.search, file_icons::FilePlace::Tree { selected, ignored }, cx),
+            Kind::Folder => file_icons::folder(&entry.search, open, ignored, cx),
             _ => Icon::new(if entry.kind == Kind::Link { IconName::ExternalLink } else { IconName::Ban })
                 .size(px(15.))
                 .text_color(rgb(if ignored { palette().faint } else { palette().muted }))
@@ -915,7 +915,7 @@ impl Render for Explorer {
             .px(px(12.))
             .pt(px(12.))
             .pb(px(10.))
-            .child(icon_tile(file_icons::folder(&self.root_name, true, 16., false)))
+            .child(icon_tile(file_icons::folder(&self.root_name, true, false, cx)))
             .child({
                 // A branch name is what a merge request needs; a folder without Git copies its name.
                 let (copy, what) = match &self.branch {
