@@ -9,6 +9,7 @@
 - Na aba e no cabeçalho do visualizador, arquivos com alterações não salvas aparecem em negrito com `*` após o nome. Ao salvar, o nome volta ao normal, sem o texto “Salvo”.
 - No editor, o botão **Salvar** tem a mesma altura dos botões de visualização (28 px) e cantos com raio de 4 px.
 - A árvore de arquivos, as abas de documentos e a lista de alterações do Git usam ícones por nome e extensão. Pastas abertas e fechadas têm ícones distintos; arquivos desconhecidos mantêm um ícone genérico.
+- As pastas de código-fonte (`src`) e desenvolvimento (`dev`) mantêm suas cores e não exibem mais o símbolo `</>`, tanto abertas quanto fechadas.
 
 ## 0.7
 

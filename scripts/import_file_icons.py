@@ -13,6 +13,7 @@ import hashlib
 import io
 import json
 from pathlib import Path
+import re
 import tarfile
 from urllib.request import urlopen
 
@@ -111,6 +112,9 @@ def import_theme(archive):
             | set(closed.values()) | set(opened.values()))
     light = {base: variant for base, variant in light.items() if base in used}
     used.update(light.values())
+    # Keep the source and development folder silhouettes and colors, without the code badge.
+    plain_folders = {group[key] for group in (closed, opened) for key in ("src", "dev")}
+    plain_folders |= {light[name] for name in plain_folders if name in light}
 
     notice = (f"Material Icon Theme (material-icon-theme@{VERSION})\n"
               "Source: https://github.com/material-extensions/vscode-material-icon-theme\n"
@@ -124,6 +128,9 @@ def import_theme(archive):
         basename = source.rsplit("/", 1)[-1]
         check(source == f"./../icons/{basename}" and basename.endswith(".svg"), f"Unexpected icon path: {source}")
         svg = read_member(archive, f"package/icons/{basename}")
+        if name in plain_folders:
+            svg, removed = re.subn(br'<path id="motive"[^>]*/>', b"", svg)
+            check(removed == 1, f"Expected one code badge in {basename}")
         if svg not in ranges:
             ranges[svg] = len(icons)
             icons.append([len(pack), len(svg)])
