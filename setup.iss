@@ -35,6 +35,10 @@ ArchitecturesInstallIn64BitMode=x64compatible
 DisableProgramGroupPage=yes
 ; Remove the following line to run in administrative install mode (install for all users).
 PrivilegesRequired=lowest
+; Per-user install outside publicly writable paths, so the mitigation protects nothing here,
+; but the postinstall launch would inherit it: every shell Phoenix opens would then fail to
+; traverse user-created junctions (error 448), hiding CLIs such as Codex from PATH.
+RedirectionGuard=no
 OutputDir={#SourcePath}dist
 OutputBaseFilename=Phoenix Installer
 SetupIconFile={#SourcePath}assets\phoenix.ico

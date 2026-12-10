@@ -10,6 +10,7 @@
 
 ### Terminal
 - As abas de terminal podem ser divididas em painéis, como no Orca: `Ctrl+\` abre um PowerShell à direita e `Ctrl+Shift+\` abaixo, também pelo botão direito na aba. Cada painel tem o próprio shell, um cabeçalho com os botões de dividir e fechar, e as divisões podem ser aninhadas e redimensionadas arrastando a faixa entre os painéis. As divisões não são restauradas ao reabrir o Phoenix.
+- Quando o Phoenix era aberto pelo instalador (opção “Executar o Phoenix IDE” ao final da instalação ou da atualização), os terminais, agentes e limites de uso não encontravam programas instalados por junções do usuário, como o Codex CLI (`codex` não reconhecido, “Codex não encontrado”). O instalador não repassa mais essa restrição ao Phoenix.
 
 ### Preferências
 - A página de Preferências agora é dividida nas abas **Geral**, **Agentes**, **Terminal** e **Aparência**, em vez de uma lista longa. A última aba usada volta ao reabrir a página, e cada aba guarda a própria rolagem.
