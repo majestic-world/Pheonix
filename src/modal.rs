@@ -24,13 +24,34 @@ struct Question {
     detail: SharedString,
     action: SharedString,
     destructive: bool,
-    accept: Box<dyn FnOnce(&mut Window, &mut App)>,
+    accept: Answer,
+    /// A second answer, shown as a danger button between Cancel and `action`.
+    alternate: Option<(SharedString, Answer)>,
+}
+
+type Answer = Box<dyn FnOnce(&mut Window, &mut App)>;
+
+#[derive(Clone, Copy)]
+enum Choice {
+    Cancel,
+    Accept,
+    Alternate,
 }
 
 #[derive(Default)]
 pub struct Modal(Option<Pending>);
 
 impl Global for Modal {}
+
+fn answer<T: 'static>(
+    cx: &mut Context<T>,
+    run: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
+) -> Answer {
+    let this = cx.weak_entity();
+    Box::new(move |w, cx| {
+        let _ = this.update(cx, |v, cx| run(v, w, cx));
+    })
+}
 
 /// Ask before `accepted` runs on the entity that asked. A new question replaces an unanswered one.
 pub fn confirm<T: 'static>(
@@ -42,15 +63,35 @@ pub fn confirm<T: 'static>(
     cx: &mut Context<T>,
     accepted: impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static,
 ) {
-    let this = cx.weak_entity();
+    let accept = answer(cx, accepted);
     open(Content::Confirm(Question {
         title: title.to_owned().into(),
         detail: detail.to_owned().into(),
         action: action.to_owned().into(),
         destructive,
-        accept: Box::new(move |w, cx| {
-            let _ = this.update(cx, |v, cx| accepted(v, w, cx));
-        }),
+        accept,
+        alternate: None,
+    }), window.focused(cx), None, window, cx);
+}
+
+/// Ask between two answers: `action`, which Enter also picks, and the destructive `alternate`.
+pub fn choose<T: 'static>(
+    title: &str,
+    detail: &str,
+    (action, accepted): (&str, impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static),
+    (alternate, alternated): (&str, impl FnOnce(&mut T, &mut Window, &mut Context<T>) + 'static),
+    window: &mut Window,
+    cx: &mut Context<T>,
+) {
+    let accept = answer(cx, accepted);
+    let alternate = Some((alternate.to_owned().into(), answer(cx, alternated)));
+    open(Content::Confirm(Question {
+        title: title.to_owned().into(),
+        detail: detail.to_owned().into(),
+        action: action.to_owned().into(),
+        destructive: false,
+        accept,
+        alternate,
     }), window.focused(cx), None, window, cx);
 }
 
@@ -81,10 +122,10 @@ pub fn is_open(cx: &App) -> bool {
 }
 
 pub(crate) fn cancel(window: &mut Window, cx: &mut App) {
-    close(false, window, cx);
+    close(Choice::Cancel, window, cx);
 }
 
-fn close(accept: bool, window: &mut Window, cx: &mut App) {
+fn close(choice: Choice, window: &mut Window, cx: &mut App) {
     let Some(pending) = cx.global_mut::<Modal>().0.take() else {
         return;
     };
@@ -92,8 +133,14 @@ fn close(accept: bool, window: &mut Window, cx: &mut App) {
         window.focus(previous, cx);
     }
     window.refresh();
-    if accept && let Content::Confirm(question) = pending.content {
-        (question.accept)(window, cx);
+    let Content::Confirm(question) = pending.content else { return };
+    let run = match choice {
+        Choice::Cancel => None,
+        Choice::Accept => Some(question.accept),
+        Choice::Alternate => question.alternate.map(|(_, run)| run),
+    };
+    if let Some(run) = run {
+        run(window, cx);
     }
 }
 
@@ -121,7 +168,7 @@ fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
         ("icons/info.svg", Tone::Accent)
     };
     let confirm = button("modal-confirm", pending.action.clone())
-        .on_click(|_, w, cx| close(true, w, cx))
+        .on_click(|_, w, cx| close(Choice::Accept, w, cx))
         .map(|b| {
             if pending.destructive {
                 b.bg(rgb(p.danger_fill))
@@ -136,8 +183,15 @@ fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
     let cancel = button("modal-cancel", "Cancelar".into())
         .text_color(rgb(p.text))
         .hover(|s| s.bg(rgb(palette().raised)))
-        .on_click(|_, w, cx| close(false, w, cx));
-    let close_button: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Box::new(|_, w, cx| close(false, w, cx));
+        .on_click(|_, w, cx| close(Choice::Cancel, w, cx));
+    let alternate = pending.alternate.as_ref().map(|(label, _)| {
+        button("modal-alternate", label.clone())
+            .bg(rgb(p.danger_fill))
+            .text_color(rgb(0xffffff))
+            .hover(|s| s.bg(rgb(palette().danger_hover)))
+            .on_click(|_, w, cx| close(Choice::Alternate, w, cx))
+    });
+    let close_button: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Box::new(|_, w, cx| close(Choice::Cancel, w, cx));
     div()
         .id("modal")
         .role(Role::AlertDialog)
@@ -150,8 +204,8 @@ fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
                 return;
             }
             match k.key.as_str() {
-                "escape" => close(false, w, cx),
-                "enter" => close(true, w, cx),
+                "escape" => close(Choice::Cancel, w, cx),
+                "enter" => close(Choice::Accept, w, cx),
                 _ => return,
             }
             cx.stop_propagation();
@@ -161,7 +215,7 @@ fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
         .child(
             dialog::surface(px(440.))
                 .child(dialog::header(glyph, tone, pending.title.clone(), pending.detail.clone(), Some(close_button)))
-                .child(dialog::footer().child(cancel).child(confirm)),
+                .child(dialog::footer().child(cancel).children(alternate).child(confirm)),
         )
 }
 

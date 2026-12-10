@@ -274,25 +274,55 @@ impl Phoenix {
         }, w, cx);
     }
 
+    /// Its projects return to the rail's root or leave the rail with it; nothing on disk changes.
     fn remove_workspace(&mut self, name: String, w: &mut Window, cx: &mut Context<Self>) {
-        let forget = |v: &mut Self, name: &str, cx: &mut Context<Self>| {
-            v.prefs.remove_workspace(name);
-            v.collapsed_workspaces.remove(name);
-            v.persist();
-            cx.notify();
-        };
-        if !self.prefs.folders.iter().any(|root| self.prefs.workspace_of(root) == Some(name.as_str())) {
-            return forget(self, &name, cx);
+        let members: Vec<PathBuf> = self
+            .prefs
+            .folders
+            .iter()
+            .filter(|root| self.prefs.workspace_of(root) == Some(name.as_str()))
+            .cloned()
+            .collect();
+        if members.is_empty() {
+            self.forget_workspace(&name);
+            self.persist();
+            return cx.notify();
         }
-        modal::confirm(
+        let (detail, remove, title) = match members.as_slice() {
+            [root] => (
+                "O projeto dele pode voltar para a raiz da lista ou sair da lista junto com o workspace. Nada é apagado do disco.".to_owned(),
+                "Remover projeto",
+                format!("Remover {} da lista?", self.prefs.project_name(root)),
+            ),
+            _ => (
+                format!(
+                    "Os {} projetos dele podem voltar para a raiz da lista ou sair da lista junto com o workspace. Nada é apagado do disco.",
+                    members.len()
+                ),
+                "Remover projetos",
+                format!("Remover os projetos de {name} da lista?"),
+            ),
+        };
+        let removed = name.clone();
+        modal::choose(
             &format!("Excluir o workspace {name}?"),
-            "Os projetos dele voltam para a raiz da lista. Nada no disco muda.",
-            "Excluir",
-            true,
+            &detail,
+            ("Mover para a raiz", move |v: &mut Self, _: &mut Window, cx: &mut Context<Self>| {
+                v.forget_workspace(&name);
+                v.persist();
+                cx.notify();
+            }),
+            (remove, move |v: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+                v.remove_projects(members, &title, move |v| v.forget_workspace(&removed), w, cx)
+            }),
             w,
             cx,
-            move |v, _, cx| forget(v, &name, cx),
         );
+    }
+
+    fn forget_workspace(&mut self, name: &str) {
+        self.prefs.remove_workspace(name);
+        self.collapsed_workspaces.remove(name);
     }
 
     /// Put a project in a workspace, opened so the project stays in view, or at the root.

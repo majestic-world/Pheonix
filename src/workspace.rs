@@ -694,14 +694,18 @@ fn project_places<'a>(
         .chain(trees.iter().map(|t| (t.folder.as_path(), Some(t))))
 }
 
+/// The folders only `roots` list, so removing them all may close their tabs.
 fn exclusive_contexts(
-    root: &Path,
+    roots: &[PathBuf],
     projects: &[PathBuf],
     listings: &HashMap<PathBuf, ProjectListing>,
 ) -> HashSet<PathBuf> {
-    let known = listings.get(root).filter(|list| list.current).map(|list| list.trees.as_slice());
-    let mut owned: HashSet<_> = project_places(root, known).map(|(p, _)| p.to_owned()).collect();
-    for other in projects.iter().filter(|folder| *folder != root) {
+    let mut owned = HashSet::new();
+    for root in roots {
+        let known = listings.get(root).filter(|list| list.current).map(|list| list.trees.as_slice());
+        owned.extend(project_places(root, known).map(|(p, _)| p.to_owned()));
+    }
+    for other in projects.iter().filter(|folder| !roots.contains(folder)) {
         // A failed, pending or not-yet-started listing cannot disprove shared ownership,
         // even of the exact registered root. Unlist the project but keep its contexts.
         let Some(known) = listings.get(other).filter(|list| list.current) else { return HashSet::new(); };
@@ -713,25 +717,40 @@ fn exclusive_contexts(
 }
 
 impl Phoenix {
-    /// Take a project and its worktrees off the rail; nothing on disk changes.
-    /// Running sessions and unsaved files in its folders are confirmed first.
     fn remove_project(&mut self, root: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
-        let folders = exclusive_contexts(&root, &self.prefs.folders, &self.project_trees);
+        let title = format!("Remover {} da lista?", self.prefs.project_name(&root));
+        self.remove_projects(vec![root], &title, |_| {}, w, cx);
+    }
+
+    /// Take projects and their worktrees off the rail; nothing on disk changes.
+    /// Running sessions and unsaved files in their folders are confirmed first under `title`;
+    /// `before` runs only once the removal goes ahead.
+    fn remove_projects(
+        &mut self,
+        roots: Vec<PathBuf>,
+        title: &str,
+        before: impl FnOnce(&mut Self) + 'static,
+        w: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let folders = exclusive_contexts(&roots, &self.prefs.folders, &self.project_trees);
         let losses = self.losses(cx, |dir| folders.contains(dir));
+        let whose = if roots.len() == 1 { "do projeto" } else { "dos projetos" };
+        let remove = move |v: &mut Self, w: &mut Window, cx: &mut Context<Self>| {
+            before(v);
+            v.forget_projects(&roots, &folders, w, cx);
+        };
         if losses.is_empty() {
-            return self.forget_project(&root, &folders, w, cx);
+            return remove(self, w, cx);
         }
         confirm(
-            &format!("Remover {} da lista?", self.prefs.project_name(&root)),
-            &format!(
-                "Os arquivos do projeto não serão apagados. Isto será perdido:\n{}",
-                losses.join("\n")
-            ),
+            title,
+            &format!("Os arquivos {whose} não serão apagados. Isto será perdido:\n{}", losses.join("\n")),
             "Remover",
             true,
             w,
             cx,
-            move |v, w, cx| v.forget_project(&root, &folders, w, cx),
+            remove,
         );
     }
 
@@ -783,18 +802,20 @@ impl Phoenix {
         }
     }
 
-    fn forget_project(&mut self, root: &Path, folders: &HashSet<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
-        let still_owned = exclusive_contexts(root, &self.prefs.folders, &self.project_trees);
+    fn forget_projects(&mut self, roots: &[PathBuf], folders: &HashSet<PathBuf>, w: &mut Window, cx: &mut Context<Self>) {
+        let still_owned = exclusive_contexts(roots, &self.prefs.folders, &self.project_trees);
         let inside = |dir: &Path| folders.contains(dir) && still_owned.contains(dir);
-        self.prefs.folders.retain(|f| f != root);
-        self.project_trees.remove(root);
-        self.collapsed_projects.remove(root);
-        self.prefs.project_colors.remove(root);
-        self.prefs.project_names.remove(root);
-        self.prefs.favorites.remove(root);
-        self.prefs.project_workspaces.remove(root);
-        self.prefs.run_configs.remove(root);
-        self.project_pickers.remove(root);
+        self.prefs.folders.retain(|f| !roots.contains(f));
+        for root in roots {
+            self.project_trees.remove(root);
+            self.collapsed_projects.remove(root);
+            self.prefs.project_colors.remove(root);
+            self.prefs.project_names.remove(root);
+            self.prefs.favorites.remove(root);
+            self.prefs.project_workspaces.remove(root);
+            self.prefs.run_configs.remove(root);
+            self.project_pickers.remove(root);
+        }
         self.parked.retain(|dir, _| !inside(dir));
         self.git_results.retain(|dir, _| !inside(dir));
         if inside(&self.directory) {
@@ -1742,7 +1763,7 @@ mod tests {
         let listings = HashMap::from([
             (a.clone(), listing(vec![tree(&a)])), (child.clone(), listing(vec![tree(&child)])), (b.clone(), listing(vec![tree(&b)])),
         ]);
-        assert_eq!(exclusive_contexts(&a, &folders, &listings), HashSet::from([a.clone()]));
+        assert_eq!(exclusive_contexts(std::slice::from_ref(&a), &folders, &listings), HashSet::from([a.clone()]));
     }
 
     #[test]
@@ -1754,14 +1775,19 @@ mod tests {
         let tree = Tree { path: repo.clone(), folder: a.clone(), branch: None, primary: true, lock: None };
         let mut listings = HashMap::<_, ProjectListing>::new();
         listings.entry(a.clone()).or_default().finish(Some(vec![tree.clone()]));
-        assert!(exclusive_contexts(&a, &folders, &listings).is_empty());
+        assert!(exclusive_contexts(std::slice::from_ref(&a), &folders, &listings).is_empty());
+        assert_eq!(
+            exclusive_contexts(&folders, &folders, &listings),
+            HashSet::from([a.clone(), b.clone()]),
+            "removing every project that lists a folder owns it",
+        );
         let other = listings.entry(b.clone()).or_default();
         other.finish(Some(vec![tree]));
         other.finish(None);
         assert_eq!(other.trees[0].path, repo, "the last shared checkout stays navigable");
-        assert!(exclusive_contexts(&a, &folders, &listings).is_empty());
+        assert!(exclusive_contexts(std::slice::from_ref(&a), &folders, &listings).is_empty());
         listings.get_mut(&b).unwrap().finish(Some(Vec::new()));
-        assert_eq!(exclusive_contexts(&a, &folders, &listings), HashSet::from([a]));
+        assert_eq!(exclusive_contexts(std::slice::from_ref(&a), &folders, &listings), HashSet::from([a]));
     }
 
     #[test]

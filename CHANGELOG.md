@@ -8,6 +8,9 @@
 - Os limites do Claude continuam aparecendo depois que o login do Claude Code vence: o Phoenix usa o login da Anthropic do Oh My Pi, que ele mantém em dia. Quem usa o Claude pelo Oh My Pi não precisa mais abrir o Claude Code para os números voltarem.
 - Em **Preferências → Agentes → Limites de uso**, desligue a consulta de cada provedor; o Phoenix deixa de consultá-lo e apaga os dados guardados.
 
+### Projetos e workspaces
+- **Excluir workspace** agora pergunta o que fazer com os projetos dele: **Mover para a raiz** os mantém na lista, fora do workspace, e **Remover projetos** os tira da lista junto com o workspace. Nada é apagado do disco; se houver terminais em execução ou arquivos não salvos nesses projetos, o Phoenix lista o que será perdido e pede confirmação antes de remover.
+
 ### Terminal
 - As abas de terminal podem ser divididas em painéis, como no Orca: `Ctrl+\` abre um PowerShell à direita e `Ctrl+Shift+\` abaixo, também pelo botão direito na aba. Cada painel tem o próprio shell, um cabeçalho com os botões de dividir e fechar, e as divisões podem ser aninhadas e redimensionadas arrastando a faixa entre os painéis. As divisões não são restauradas ao reabrir o Phoenix.
 - Quando o Phoenix era aberto pelo instalador (opção “Executar o Phoenix IDE” ao final da instalação ou da atualização), os terminais, agentes e limites de uso não encontravam programas instalados por junções do usuário, como o Codex CLI (`codex` não reconhecido, “Codex não encontrado”). O instalador não repassa mais essa restrição ao Phoenix.
