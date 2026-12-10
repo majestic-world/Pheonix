@@ -14,6 +14,9 @@
 ### Interface
 - O fundo escurecido das janelas de diálogo agora cobre também a barra de título. Arrastar a janela e os botões de minimizar, maximizar e fechar continuam funcionando com um diálogo aberto.
 
+### Skills
+- `phoenix-code-review` gasta menos tempo e tokens sem perder rigor: o coordenador mapeia o escopo uma vez e os revisores partem desse mapa, o número de revisores acompanha o tamanho da mudança (um só para commits e funcionalidades pequenas), cada um investiga com profundidade limitada e eles trocam pistas entre si por um registro compartilhado, que também confirma achados em consenso. O coordenador confere as linhas citadas antes de cada achado entrar na tabela, e o relatório continua na mesma tabela P0–P3.
+
 ## 0.9
 
 ### Projetos e workspaces
