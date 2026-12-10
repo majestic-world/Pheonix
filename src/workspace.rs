@@ -22,6 +22,38 @@ use std::{
 mod batch;
 mod groups;
 
+/// Cache expensive workspace regions independently of sibling views such as the limits popover.
+pub(crate) struct WorkspacePart {
+    owner: WeakEntity<Phoenix>,
+    render: fn(&mut Phoenix, &mut Window, &mut Context<Phoenix>) -> Div,
+}
+
+impl WorkspacePart {
+    pub(crate) fn new(
+        owner: &Entity<Phoenix>,
+        render: fn(&mut Phoenix, &mut Window, &mut Context<Phoenix>) -> Div,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        cx.observe(owner, |_, _, cx| cx.notify()).detach();
+        Self { owner: owner.downgrade(), render }
+    }
+
+    pub(crate) fn element(view: &Entity<Self>, w: &Window) -> impl IntoElement {
+        // GPUI's paint cache does not reconstruct accessibility nodes for this frame.
+        if w.is_a11y_active() {
+            view.clone().into_element()
+        } else {
+            view.clone().cached(StyleRefinement::default().size_full())
+        }
+    }
+}
+
+impl Render for WorkspacePart {
+    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.owner.update(cx, |owner, cx| (self.render)(owner, w, cx)).unwrap_or_else(|_| div())
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Preferences {
@@ -904,6 +936,7 @@ impl Phoenix {
             self.tabs = restored.items;
             self.active = restored.active;
             self.prefs.current = Some(self.directory.clone());
+            self.limits_workspace_changed(w, cx);
         }
         self.activate_tab(self.active, w, cx);
         self.persist();
@@ -1606,7 +1639,8 @@ impl Phoenix {
         }
     }
 
-    pub fn workspace_bar(&self, cx: &Context<Self>) -> Div {
+    pub(crate) fn workspace_bar(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
+        self.sync_project_pickers(w, cx);
         let open = self.settings;
         let settings = button("settings", "Preferências", rgb(palette().raised))
             .aria_selected(open)

@@ -1,21 +1,18 @@
 //! The footer popovers: the resource monitor samples only while its popover is open.
-use crate::{Phoenix, theme::*, usage::{Sampler, Snapshot, TerminalRoot}};
+use crate::{Phoenix, quota::LimitsPanel, theme::*, usage::{Sampler, Snapshot, TerminalRoot}};
 use gpui::{prelude::*, *};
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
 /// The panel a footer button opens over the window.
 pub(crate) enum FooterPanel {
     Resources(Entity<ResourceManager>),
-    /// Subscription limits; drawn from the app's own state.
-    Limits,
+    Limits(Entity<LimitsPanel>),
 }
 
 pub(crate) struct FooterPopover {
     pub(crate) panel: FooterPanel,
     focus: FocusHandle,
     previous: Option<FocusHandle>,
-    /// Repaints while open, for panels that count time down.
-    _ticker: Option<Task<()>>,
 }
 
 pub(crate) struct ResourceManager {
@@ -89,16 +86,16 @@ impl Phoenix {
     pub(crate) fn open_resources(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.weak_entity();
         let view = cx.new(|cx| ResourceManager::new(owner, cx));
-        self.open_footer_popover(FooterPanel::Resources(view), None, w, cx);
+        self.open_footer_popover(FooterPanel::Resources(view), w, cx);
     }
 
     pub(crate) fn open_footer_popover(
-        &mut self, panel: FooterPanel, ticker: Option<Task<()>>, w: &mut Window, cx: &mut Context<Self>,
+        &mut self, panel: FooterPanel, w: &mut Window, cx: &mut Context<Self>,
     ) {
         let focus = cx.focus_handle();
         let previous = w.focused(cx);
         w.focus(&focus, cx);
-        self.footer_popover = Some(FooterPopover { panel, focus, previous, _ticker: ticker });
+        self.footer_popover = Some(FooterPopover { panel, focus, previous });
         cx.notify();
     }
 
@@ -109,11 +106,11 @@ impl Phoenix {
         }
     }
 
-    pub(crate) fn footer_overlay(&self, w: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
+    pub(crate) fn footer_overlay(&self, _w: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
         let popover = self.footer_popover.as_ref()?;
         let (label, content) = match &popover.panel {
             FooterPanel::Resources(view) => ("Gerenciador de recursos", view.clone().into_any_element()),
-            FooterPanel::Limits => ("Limites de uso", self.limits_panel(w, cx).into_any_element()),
+            FooterPanel::Limits(view) => ("Limites de uso", view.clone().into_any_element()),
         };
         let outside = div().id("resources-outside").absolute().inset_0()
             .on_click(cx.listener(|app, _, w, cx| app.close_footer_popover(w, cx)));

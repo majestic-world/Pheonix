@@ -3,6 +3,7 @@
 //! CPU and memory sampler of the resource monitor.
 use std::{
     cmp::Ordering,
+    sync::{Arc, atomic::{AtomicBool, Ordering as AtomicOrdering}},
     time::{Duration, Instant, SystemTime},
 };
 #[cfg(windows)]
@@ -17,6 +18,7 @@ mod tests;
 pub(crate) mod claude;
 pub(crate) mod codex;
 mod panel;
+pub(crate) use panel::LimitsPanel;
 
 /// Between two scheduled queries while the window stays active.
 const PERIOD: Duration = Duration::from_secs(15 * 60);
@@ -80,15 +82,25 @@ pub(crate) struct Window {
 }
 
 impl Window {
+    fn normalized(&self) -> f32 {
+        if self.used > 0. { self.used.min(100.) } else { 0. }
+    }
+
     /// The share shown to the user: whole percent within 0–100.
     pub(crate) fn percent(&self) -> u8 {
-        if self.used.is_nan() { 0 } else { self.used.round().clamp(0., 100.) as u8 }
+        self.normalized().round() as u8
     }
+}
+
+const MINUTES_PER_DAY: u64 = 24 * 60;
+
+fn span_precision(minutes: u64) -> u64 {
+    if minutes < MINUTES_PER_DAY { 1 } else { 60 }
 }
 
 /// "1 h 40 min", "1 dia e 4 h": coarse enough to read at a glance.
 fn span(minutes: u64) -> String {
-    let (days, hours, minutes) = (minutes / 1440, minutes / 60 % 24, minutes % 60);
+    let (days, hours, minutes) = (minutes / MINUTES_PER_DAY, minutes / 60 % 24, minutes % 60);
     match (days, hours, minutes) {
         (0, 0, m) => format!("{m} min"),
         (0, h, 0) => format!("{h} h"),
@@ -100,19 +112,50 @@ fn span(minutes: u64) -> String {
     }
 }
 
-/// How long until `resets_at`, as the panel words it.
-pub(crate) fn renewal(resets_at: SystemTime, now: SystemTime) -> String {
-    let minutes = resets_at.duration_since(now).map_or(0, |left| left.as_secs() / 60);
-    if minutes == 0 { "renova em instantes".into() } else { format!("renova em {}", span(minutes)) }
+struct TimedLabel {
+    text: String,
+    changes_in: Option<Duration>,
 }
 
-/// How old a reading is.
-pub(crate) fn age(elapsed: Duration) -> String {
-    match elapsed.as_secs() / 60 {
-        0 => "Atualizado agora".into(),
-        m @ 1..60 => format!("Atualizado há {m} min"),
-        m => format!("Atualizado há {} h", m / 60),
+fn below(left: Duration, seconds: u64) -> Duration {
+    // The label changes just after crossing an inclusive boundary.
+    left - Duration::from_secs(seconds) + Duration::from_millis(1)
+}
+
+fn renewal(resets_at: SystemTime, now: SystemTime) -> TimedLabel {
+    let left = resets_at.duration_since(now).unwrap_or_default();
+    let minutes = left.as_secs() / 60;
+    if minutes == 0 {
+        return TimedLabel { text: "renova em instantes".into(), changes_in: None };
     }
+    let step = span_precision(minutes);
+    TimedLabel {
+        text: format!("renova em {}", span(minutes)),
+        changes_in: Some(below(left, minutes / step * step * 60)),
+    }
+}
+
+fn age(elapsed: Duration) -> TimedLabel {
+    let (text, step) = match elapsed.as_secs() / 60 {
+        0 => ("Atualizado agora".into(), 60),
+        m @ 1..60 => (format!("Atualizado há {m} min"), 60),
+        m => (format!("Atualizado há {} h", m / 60), 3600),
+    };
+    let into_step = Duration::new(elapsed.as_secs() % step, elapsed.subsec_nanos());
+    TimedLabel { text, changes_in: Some(Duration::from_secs(step) - into_step) }
+}
+
+fn wait_label(left: Duration) -> TimedLabel {
+    let seconds = left.as_secs();
+    let (text, changes_in) = if seconds < 60 {
+        (format!("{} s", seconds.max(1)), if seconds < 2 { left } else { below(left, seconds) })
+    } else {
+        let minutes = seconds.div_ceil(60);
+        let step = span_precision(minutes);
+        let displayed = minutes / step * step;
+        (span(minutes), below(left, ((displayed - 1) * 60 + 1).max(60)))
+    };
+    TimedLabel { text, changes_in: Some(changes_in) }
 }
 
 /// A wall-clock moment in the user's time zone.
@@ -134,7 +177,8 @@ pub(crate) fn local_time(at: SystemTime) -> Option<LocalTime> {
     // FILETIME counts 100 ns ticks since 1601-01-01.
     const EPOCH_GAP: u64 = 11_644_473_600;
     let since = at.duration_since(SystemTime::UNIX_EPOCH).ok()?;
-    let ticks = (since.as_secs() + EPOCH_GAP) * 10_000_000 + u64::from(since.subsec_nanos() / 100);
+    let ticks = since.as_secs().checked_add(EPOCH_GAP)?.checked_mul(10_000_000)?
+        .checked_add(u64::from(since.subsec_nanos() / 100))?;
     let file = FILETIME { dwLowDateTime: ticks as u32, dwHighDateTime: (ticks >> 32) as u32 };
     let (mut utc, mut local) = (SYSTEMTIME::default(), SYSTEMTIME::default());
     // SAFETY: both calls only read and write the local structures passed in.
@@ -169,7 +213,7 @@ impl Reading {
 
     /// The window closest to its cap.
     pub(crate) fn tightest(&self) -> Option<&Window> {
-        self.windows.iter().max_by(|a, b| a.used.total_cmp(&b.used))
+        self.windows.iter().max_by(|a, b| a.normalized().total_cmp(&b.normalized()))
     }
 }
 
@@ -177,6 +221,9 @@ impl Reading {
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Outcome {
     Ready(Reading),
+    /// Obtained with the OMP login, which may not be the chat's account.
+    ReadyClaudeFallback(Reading),
+    Cancelled,
     /// No usable login; the hint says how to fix it.
     SignedOut(Option<String>),
     /// The provider cannot report limits for this setup (no CLI, API-key login…).
@@ -191,37 +238,44 @@ pub(crate) enum State {
     Disabled,
     /// Enabled but not measured yet.
     Pending,
-    Ready { reading: Reading, at: Instant },
+    Ready { reading: Reading, at: Instant, claude_fallback: bool },
     SignedOut(Option<String>),
     Unavailable(String),
     Failed { message: String },
 }
 
-/// One query in flight. Its answer counts only while the provider has not been turned
-/// off since it started.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// One query in flight. Its token is also its identity, even across preference changes.
+#[derive(Debug)]
 pub(crate) struct Query {
     pub provider: Provider,
-    generation: u64,
+    pub cancelled: Arc<AtomicBool>,
 }
 
+#[cfg(test)]
 impl PartialEq<Provider> for Query {
     fn eq(&self, provider: &Provider) -> bool {
         self.provider == *provider
     }
 }
 
+struct Flight {
+    cancelled: Arc<AtomicBool>,
+    /// Only fields reported by chat since this query started.
+    live: Option<Reading>,
+}
+
+struct Cooldown {
+    since: Instant,
+    wait: Duration,
+}
+
 struct Slot {
     enabled: bool,
     state: State,
-    fetching: bool,
+    flight: Option<Flight>,
     requested: Option<Instant>,
-    /// The provider asked not to be queried before this.
-    retry_at: Option<Instant>,
-    /// The last reading a running chat passed on.
+    retry: Option<Cooldown>,
     live_at: Option<Instant>,
-    /// Bumped whenever the provider is turned off or on: older answers are stale.
-    generation: u64,
 }
 
 impl Slot {
@@ -229,16 +283,44 @@ impl Slot {
         Self {
             enabled,
             state: if enabled { State::Pending } else { State::Disabled },
-            fetching: false,
+            flight: None,
             requested: None,
-            retry_at: None,
+            retry: None,
             live_at: None,
-            generation: 0,
         }
     }
 
     fn idle_for(&self, now: Instant, gap: Duration) -> bool {
         self.requested.is_none_or(|at| now.saturating_duration_since(at) >= gap)
+    }
+
+    fn live_recent(&self, now: Instant, gap: Duration) -> bool {
+        self.live_at.is_some_and(|at| now.saturating_duration_since(at) < gap)
+    }
+
+    fn retry_wait(&self, now: Instant) -> Option<Duration> {
+        self.retry.as_ref()
+            .map(|retry| retry.wait.saturating_sub(now.saturating_duration_since(retry.since)))
+            .filter(|wait| !wait.is_zero())
+    }
+
+    fn forget_reading(&mut self) {
+        self.state = if self.enabled { State::Pending } else { State::Disabled };
+        self.requested = None;
+        self.live_at = None;
+        // Keep the slot occupied until the worker returns: it may already have received a 429.
+        if let Some(flight) = &mut self.flight {
+            flight.cancelled.store(true, AtomicOrdering::Relaxed);
+            flight.live = None;
+        }
+    }
+}
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        if let Some(flight) = &self.flight {
+            flight.cancelled.store(true, AtomicOrdering::Relaxed);
+        }
     }
 }
 
@@ -262,17 +344,22 @@ impl Quotas {
     }
 
     pub(crate) fn fetching(&self, provider: Provider) -> bool {
-        self.slots[provider.index()].fetching
+        self.slots[provider.index()].flight.is_some()
     }
 
     /// Enabled providers, the one closest to a cap first; unmeasured ones last.
     pub(crate) fn rows(&self) -> Vec<Provider> {
         let tightest = |provider: Provider| match self.state(provider) {
-            State::Ready { reading, .. } => reading.tightest().map_or(-1., |w| w.used),
-            _ => -2.,
+            State::Ready { reading, .. } => reading.tightest().map(Window::normalized),
+            _ => None,
         };
         let mut rows: Vec<_> = Provider::ALL.into_iter().filter(|&p| self.slots[p.index()].enabled).collect();
-        rows.sort_by(|&a, &b| tightest(b).total_cmp(&tightest(a)));
+        rows.sort_by(|&a, &b| match (tightest(a), tightest(b)) {
+            (Some(a), Some(b)) => b.total_cmp(&a),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => Ordering::Equal,
+        });
         rows
     }
 
@@ -280,10 +367,16 @@ impl Quotas {
     /// wait the provider asked for still holds.
     pub(crate) fn set_enabled(&mut self, provider: Provider, enabled: bool) {
         let slot = self.slot(provider);
-        if slot.enabled != enabled {
-            let (generation, retry_at) = (slot.generation + 1, slot.retry_at);
-            *slot = Slot { generation, retry_at, ..Slot::new(enabled) };
+        if slot.enabled == enabled {
+            return;
         }
+        slot.enabled = enabled;
+        slot.forget_reading();
+    }
+
+    /// A relative CLI login path is resolved in the current project.
+    pub(super) fn invalidate_login(&mut self, provider: Provider) {
+        self.slot(provider).forget_reading();
     }
 
     /// A running chat reported this provider's limits; partial updates are merged.
@@ -292,15 +385,18 @@ impl Quotas {
         if !slot.enabled {
             return;
         }
+        if let Some(flight) = slot.flight.as_mut().filter(|f| !f.cancelled.load(AtomicOrdering::Relaxed)) {
+            flight.live.get_or_insert_with(Reading::default).merge(update.clone());
+        }
         match &mut slot.state {
-            State::Ready { reading, at } => {
+            State::Ready { reading, at, claude_fallback: false } => {
                 reading.merge(update);
                 *at = now;
             }
             state => {
                 let mut reading = Reading::default();
                 reading.merge(update);
-                *state = State::Ready { reading, at: now };
+                *state = State::Ready { reading, at: now, claude_fallback: false };
             }
         }
         slot.live_at = Some(now);
@@ -313,15 +409,16 @@ impl Quotas {
         }
         self.start(now, |provider, slot| {
             // Codex chats report every change of its limits; a recent one makes a query moot.
-            let live = provider == Provider::Codex
-                && slot.live_at.is_some_and(|at| now.saturating_duration_since(at) < PERIOD);
+            let live = provider == Provider::Codex && slot.live_recent(now, PERIOD);
             !live && slot.idle_for(now, PERIOD)
         })
     }
 
     /// The window came back to the front: refresh what is getting old.
     pub(crate) fn activated(&mut self, now: Instant) -> Vec<Query> {
-        self.start(now, |_, slot| slot.idle_for(now, STALE))
+        self.start(now, |provider, slot| {
+            slot.idle_for(now, STALE) && !(provider == Provider::Codex && slot.live_recent(now, STALE))
+        })
     }
 
     /// The user asked to refresh: every provider past its minimum interval.
@@ -335,43 +432,52 @@ impl Quotas {
         let interval = slot.requested.map_or(Duration::ZERO, |at| {
             provider.manual_interval().saturating_sub(now.saturating_duration_since(at))
         });
-        let retry = slot.retry_at.map_or(Duration::ZERO, |at| at.saturating_duration_since(now));
-        interval.max(retry)
+        interval.max(slot.retry_wait(now).unwrap_or_default())
     }
 
     /// How long until the query the provider postponed, if it asked for a wait.
     pub(crate) fn retry_wait(&self, provider: Provider, now: Instant) -> Option<Duration> {
-        self.slots[provider.index()].retry_at.filter(|&at| at > now).map(|at| at - now)
+        self.slots[provider.index()].retry_wait(now)
     }
 
     fn start(&mut self, now: Instant, wanted: impl Fn(Provider, &Slot) -> bool) -> Vec<Query> {
         Provider::ALL.into_iter().filter_map(|provider| {
             let slot = self.slot(provider);
-            let ready = slot.retry_at.is_none_or(|at| now >= at);
-            let go = slot.enabled && !slot.fetching && ready && wanted(provider, slot);
+            let go = slot.enabled && slot.flight.is_none() && slot.retry_wait(now).is_none() && wanted(provider, slot);
             go.then(|| {
-                slot.fetching = true;
+                let cancelled = Arc::new(AtomicBool::new(false));
+                slot.flight = Some(Flight { cancelled: cancelled.clone(), live: None });
                 slot.requested = Some(now);
-                Query { provider, generation: slot.generation }
+                slot.retry = None;
+                Query { provider, cancelled }
             })
         }).collect()
     }
 
     pub(crate) fn complete(&mut self, query: Query, outcome: Outcome, now: Instant) {
         let slot = self.slot(query.provider);
-        if !slot.enabled || slot.generation != query.generation {
+        let Some(flight) = slot.flight.take_if(|flight| Arc::ptr_eq(&flight.cancelled, &query.cancelled)) else {
+            return;
+        };
+        if let Outcome::Failed { retry_after: Some(wait), .. } = &outcome {
+            slot.retry = Some(Cooldown { since: now, wait: *wait });
+        }
+        if flight.cancelled.load(AtomicOrdering::Relaxed) {
             return;
         }
-        slot.fetching = false;
-        slot.retry_at = None;
-        slot.state = match outcome {
-            Outcome::Ready(reading) => State::Ready { reading, at: now },
-            Outcome::SignedOut(hint) => State::SignedOut(hint),
-            Outcome::Unavailable(reason) => State::Unavailable(reason),
-            Outcome::Failed { message, retry_after } => {
-                slot.retry_at = retry_after.map(|wait| now + wait);
-                State::Failed { message }
+        slot.state = match (outcome, flight.live) {
+            (Outcome::Ready(mut reading), live) => {
+                // A query supplies the baseline; any newer chat fields win independently.
+                if let Some(live) = live {
+                    reading.merge(live);
+                }
+                State::Ready { reading, at: now, claude_fallback: false }
             }
+            (Outcome::Cancelled, _) | (_, Some(_)) => return,
+            (Outcome::ReadyClaudeFallback(reading), None) => State::Ready { reading, at: now, claude_fallback: true },
+            (Outcome::SignedOut(hint), None) => State::SignedOut(hint),
+            (Outcome::Unavailable(reason), None) => State::Unavailable(reason),
+            (Outcome::Failed { message, .. }, None) => State::Failed { message },
         };
     }
 }

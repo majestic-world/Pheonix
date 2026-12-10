@@ -321,11 +321,18 @@ impl Phoenix {
         // The last run's app may hold the files this build rewrites.
         let tab = self.runs.remove(&dir).map(|run| run.tab)
             .filter(|&id| self.tabs.iter().filter_map(Tab::as_terminal).any(|t| t.pane(id).is_some()));
-        if let Some(session) = tab.and_then(|id| self.run_session(id)) {
-            session.job.stop();
+        let previous = tab.and_then(|id| self.find_pane(id));
+        let size = previous.map_or(self.size, |pane| pane.size);
+        if let Some(pane) = previous {
+            pane.session.job.stop();
+        }
+        if tab.is_some() && tab == self.focused_terminal {
+            self.composing.cancel(w, cx);
+        }
+        if tab.is_some() && tab == self.terminal_drag.map(|drag| drag.pane()) {
+            self.terminal_drag = None;
         }
         let args = [OsStr::new("-NoLogo"), OsStr::new("-NoProfile"), OsStr::new("-Command"), OsStr::new(&line)];
-        let size = self.size;
         let session = match Session::run(shell.as_os_str(), &args, &dir, size, self.prefs.terminal_history) {
             Ok(session) => session,
             Err(error) => {

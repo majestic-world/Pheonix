@@ -4,8 +4,8 @@ use crate::{
     theme::*,
 };
 use gpui::{prelude::*, *};
-use gpui_kit::component::FocusTrapElement;
-
+use gpui_kit::base::InteractiveElementExt as _;
+use gpui_kit::component::{FocusTrapElement, scroll::ScrollableElement};
 
 struct Pending {
     focus: FocusHandle,
@@ -22,6 +22,7 @@ enum Content {
 struct Question {
     title: SharedString,
     detail: SharedString,
+    detail_scroll: ScrollHandle,
     action: SharedString,
     destructive: bool,
     accept: Answer,
@@ -67,6 +68,7 @@ pub fn confirm<T: 'static>(
     open(Content::Confirm(Question {
         title: title.to_owned().into(),
         detail: detail.to_owned().into(),
+        detail_scroll: ScrollHandle::new(),
         action: action.to_owned().into(),
         destructive,
         accept,
@@ -74,7 +76,7 @@ pub fn confirm<T: 'static>(
     }), window.focused(cx), None, window, cx);
 }
 
-/// Ask between two answers: `action`, which Enter also picks, and the destructive `alternate`.
+/// Ask between two answers: the default `action` and the destructive `alternate`.
 pub fn choose<T: 'static>(
     title: &str,
     detail: &str,
@@ -88,6 +90,7 @@ pub fn choose<T: 'static>(
     open(Content::Confirm(Question {
         title: title.to_owned().into(),
         detail: detail.to_owned().into(),
+        detail_scroll: ScrollHandle::new(),
         action: action.to_owned().into(),
         destructive: false,
         accept,
@@ -144,13 +147,38 @@ fn close(choice: Choice, window: &mut Window, cx: &mut App) {
     }
 }
 
+const DETAIL_LINE_HEIGHT: f32 = 18.;
+
+fn scroll_details(scroll: &ScrollHandle, key: &str, window: &mut Window) -> bool {
+    let mut offset = scroll.offset();
+    let bottom = -scroll.max_offset().y;
+    let page = (scroll.bounds().size.height - px(DETAIL_LINE_HEIGHT)).max(px(DETAIL_LINE_HEIGHT));
+    offset.y = match key {
+        "up" => offset.y + px(DETAIL_LINE_HEIGHT),
+        "down" => offset.y - px(DETAIL_LINE_HEIGHT),
+        "pageup" => offset.y + page,
+        "pagedown" => offset.y - page,
+        "home" => px(0.),
+        "end" => bottom,
+        _ => return false,
+    }.clamp(bottom, px(0.));
+    scroll.set_offset(offset);
+    window.refresh();
+    true
+}
+
 fn button(id: &'static str, label: SharedString) -> Stateful<Div> {
     div()
         .id(id)
         .role(Role::Button)
         .aria_label(label.clone())
+        .tab_index(0)
+        .border_1()
+        .border_color(transparent_black())
+        .focus_visible(|s| s.border_color(rgb(palette().ring)))
         .h(px(34.))
         .px(px(14.))
+        .flex_none()
         .flex()
         .items_center()
         .rounded(px(8.))
@@ -192,38 +220,52 @@ fn confirmation(pending: &Question, focus: &FocusHandle) -> Stateful<Div> {
             .on_click(|_, w, cx| close(Choice::Alternate, w, cx))
     });
     let close_button: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Box::new(|_, w, cx| close(Choice::Cancel, w, cx));
-    div()
+    let detail_scroll = &pending.detail_scroll;
+    dialog::surface(px(440.))
         .id("modal")
         .role(Role::AlertDialog)
         .aria_label(pending.title.clone())
         .aria_description(pending.detail.clone())
-        .track_focus(focus)
-        .on_key_down(|event: &KeyDownEvent, w, cx| {
-            let k = &event.keystroke;
-            if k.modifiers.control || k.modifiers.alt || k.modifiers.shift {
-                return;
+        .tab_group()
+        .on_key_down({
+            let focus = focus.clone();
+            let scroll = detail_scroll.clone();
+            move |event: &KeyDownEvent, w, cx| {
+                let k = &event.keystroke;
+                if k.modifiers.control || k.modifiers.alt || k.modifiers.shift {
+                    return;
+                }
+                match k.key.as_str() {
+                    "escape" => close(Choice::Cancel, w, cx),
+                    // A focused button handles Enter or Space through GPUI's native click path.
+                    "enter" if focus.is_focused(w) => close(Choice::Accept, w, cx),
+                    _ if scroll_details(&scroll, k.key.as_str(), w) => {}
+                    _ => return,
+                }
+                cx.stop_propagation();
             }
-            match k.key.as_str() {
-                "escape" => close(Choice::Cancel, w, cx),
-                "enter" => close(Choice::Accept, w, cx),
-                _ => return,
-            }
-            cx.stop_propagation();
         })
-        .w_full()
-        .max_w(px(440.))
+        .max_h_full()
+        .child(dialog::header(glyph, tone, pending.title.clone(), "", Some(close_button)).flex_none().pb(px(10.)))
         .child(
-            dialog::surface(px(440.))
-                .child(dialog::header(glyph, tone, pending.title.clone(), pending.detail.clone(), Some(close_button)))
-                .child(dialog::footer().child(cancel).children(alternate).child(confirm)),
+            div().relative().flex().flex_col().min_h_0()
+                .child(div().id("modal-confirm-detail").min_h_0().flex().flex_col()
+                    .overflow_y_scroll().lock_scroll_axis().track_scroll(detail_scroll)
+                    .child(div().flex_none().px(px(20.)).pb(px(18.))
+                        .text_size(px(12.5)).line_height(px(DETAIL_LINE_HEIGHT)).text_color(rgb(p.muted))
+                        .child(pending.detail.clone())))
+                .vertical_scrollbar(detail_scroll),
         )
+        .child(dialog::footer().flex_none().flex_wrap().child(cancel).children(alternate).child(confirm))
 }
 
 pub fn overlay(cx: &App) -> Option<Stateful<Div>> {
     let pending = cx.global::<Modal>().0.as_ref()?;
     let top = matches!(pending.content, Content::Form { top: true, .. });
     let dialog = match &pending.content {
-        Content::Confirm(question) => confirmation(question, &pending.focus).into_any_element(),
+        Content::Confirm(question) => confirmation(question, &pending.focus)
+            .focus_trap("modal-confirm-scope", &pending.focus)
+            .into_any_element(),
         Content::Form { title, width, view, .. } => div()
             .id("modal-form").role(Role::Dialog).aria_label(title.clone())
             .tab_group()

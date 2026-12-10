@@ -150,6 +150,7 @@ fn workspace_tab(
     cx: &Context<Phoenix>,
 ) -> impl IntoElement {
     let id = tab.id;
+    let display_id = tab.as_terminal().map_or(id, |terminal| terminal.primary().id);
     let (title, label, tip, glyph, terminal, exited) = match &tab.content {
         Content::Browser(tab) => {
             let title = tab.0.as_ref().map_or_else(|_| "Navegador".into(), |browser| browser.title());
@@ -183,13 +184,18 @@ fn workspace_tab(
         Content::Terminal(terminal) => {
             let primary = terminal.primary();
             let tool = &primary.tool;
-            let exit = primary.session.exit.lock().unwrap();
-            let exited = exit.is_some();
-            let state = exit.as_deref().unwrap_or("Em execução");
+            let (exited, state) = if terminal.split_count() == 1 {
+                let exit = primary.session.exit.lock().unwrap();
+                (exit.is_some(), exit.as_deref().unwrap_or("Em execução").to_owned())
+            } else if terminal.panes().iter().any(|pane| pane.session.running()) {
+                (false, "Em execução".into())
+            } else {
+                (true, "Todas as sessões encerradas".into())
+            };
             (
                 SharedString::from(*tool),
-                format!("Sessão {id}: {tool}"),
-                format!("{tool} #{id} · {state}"),
+                format!("Sessão {display_id}: {tool}"),
+                format!("{tool} #{display_id} · {state}"),
                 if *tool == crate::run::TAB {
                     icon("icons/play.svg", palette().muted, 14.).into_any_element()
                 } else {
@@ -251,7 +257,7 @@ fn workspace_tab(
                             .flex_none()
                             .text_size(px(11.))
                             .text_color(rgb(palette().faint))
-                            .child(format!("#{id}")),
+                            .child(format!("#{display_id}")),
                     )
                 }),
         )
@@ -540,8 +546,13 @@ impl Phoenix {
 
     pub(crate) fn render_workspace(&mut self, w: &mut Window, cx: &mut Context<Self>) -> Div {
         let width = f32::from(w.viewport_size().width);
-        let nav = self.show_nav.unwrap_or(width >= 780.);
         let compact = width < 780.;
+        // A split terminal needs a usable viewport even if both rails were pinned
+        // while the window was wider. Do not overwrite either visibility preference.
+        let split_terminal = !self.settings && !self.launcher_open
+            && self.current_terminal().is_some_and(|terminal| terminal.split_count() > 1);
+        let room_for_rail = !split_terminal || width >= 480.;
+        let nav = self.show_nav.unwrap_or(!compact) && room_for_rail;
         if self.context_folder.as_ref() != Some(&self.directory) {
             let previous = self.context_folder.replace(self.directory.clone());
             if let (Some(previous), Some(review)) = (previous, self.review.take()) {
@@ -553,7 +564,8 @@ impl Phoenix {
             self.review = self.parked_reviews.remove(&self.directory);
             self.explorer = None;
         }
-        let inspect = self.show_inspector.unwrap_or(width >= 1000.);
+        let inspect = self.show_inspector.unwrap_or(width >= 1000.) && room_for_rail
+            && (!split_terminal || !compact || !nav);
         // Without projects the open folder is only a fallback, such as the user's home, and
         // nothing in it is the user's to browse. A folder in the rail (a project's, or one
         // open outside them with tabs, while projects exist) is.
@@ -761,7 +773,7 @@ impl Phoenix {
             body.role(Role::Group)
                 .aria_label("Área do terminal")
                 .p_2()
-                .child(self.surface(w.scale_factor(), cx))
+                .child(crate::workspace::WorkspacePart::element(&self.terminal_surface, w))
         };
         let center = div()
             .h_full()
@@ -790,8 +802,8 @@ impl Phoenix {
                         .child(self.notice.clone()),
                 )
             })
-            .when(showing_terminal && !self.composing.is_empty(), |d| {
-                d.child(div().px_3().child(self.composing.clone()))
+            .when(showing_terminal && !self.composing.text.is_empty(), |d| {
+                d.child(div().px_3().child(self.composing.text.clone()))
             })
             .child(body)
             .child(self.workspace_status(cx));
@@ -812,7 +824,7 @@ impl Phoenix {
                     .flex_none()
                     .h_full()
                     .overflow_hidden()
-                    .child(self.workspace_bar(cx)),
+                    .child(crate::workspace::WorkspacePart::element(&self.workspace_rail, w)),
             );
         }
         layout = layout.child(center);

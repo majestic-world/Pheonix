@@ -4,8 +4,9 @@ mod wheel;
 pub(super) use scrollbar::TerminalScrollbar;
 pub(super) use wheel::WheelAccumulator;
 use crate::{
-    Phoenix, Size,
-    panes::{DividerDrag, DividerGhost, Layout, Pane, Terminal},
+    Phoenix, Size, input::PaneInput,
+    chat::process::Job,
+    panes::{DIVIDER, PANE_BORDER, PANE_HEADER, PANE_PADDING, DividerDrag, DividerGhost, Layout, Pane, Terminal, divider_ratio, split_minimum},
     tabs::Tab,
     theme::{Palette, palette},
 };
@@ -16,7 +17,7 @@ use alacritty_terminal::term::{TermMode, cell::Cell, cell::Flags, color::Colors}
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use alacritty_terminal::Term;
 use gpui::{prelude::*, *};
-use gpui_kit::component::tooltip::Tooltip;
+use gpui_kit::component::{scroll::{Scrollbar, ScrollbarAxis, ScrollbarMode}, tooltip::Tooltip};
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -25,7 +26,7 @@ use std::mem::size_of_val;
 use std::ops::Range;
 use std::os::windows::{ffi::OsStrExt, fs::OpenOptionsExt, io::{AsRawHandle, FromRawHandle}};
 use std::path::{Component, Path, PathBuf, Prefix};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, Weak};
 use windows::{
     Wdk::{Foundation::OBJECT_ATTRIBUTES, Storage::FileSystem::{FILE_OPEN_REPARSE_POINT, FILE_SYNCHRONOUS_IO_NONALERT, NtOpenFile}},
     Win32::{
@@ -87,6 +88,44 @@ fn cell_colors(fg: Color, bg: Color, p: &Palette, overrides: &Colors) -> (u32, u
     (ink, color(bg, p, overrides))
 }
 const HEIGHT: f32 = 20.;
+
+const LAYOUT_SCROLLBAR: Pixels = Scrollbar::width();
+const FONT_SIZE: f32 = 15.;
+pub(super) const ROW_HEIGHT: f32 = HEIGHT;
+pub(super) const GRID_GUTTER: f32 = scrollbar::GUTTER;
+
+const PANE_TOOL_SIZE: f32 = 20.;
+const PANE_LOGO_SIZE: f32 = 13.;
+const PANE_HEADER_GAP: f32 = 6.;
+const PANE_HEADER_LEFT: f32 = 8.;
+const PANE_HEADER_RIGHT: f32 = 3.;
+const PANE_TITLE_SIZE: f32 = 12.;
+
+fn pane_header_minimum(id: u64, id_advance: Pixels) -> Pixels {
+    // Frame, padding, three tools, logo and the gaps in both header groups.
+    let chrome = 2. * PANE_BORDER + PANE_HEADER_LEFT + PANE_HEADER_RIGHT
+        + 3. * PANE_TOOL_SIZE + PANE_LOGO_SIZE + 5. * PANE_HEADER_GAP;
+    let id_chars = id.checked_ilog10().unwrap_or_default() + 2; // Digits and '#'.
+    px(chrome) + id_advance * id_chars as f32
+}
+
+fn grid_minimum(advance: f32) -> gpui::Size<Pixels> {
+    size(px((2. * advance + GRID_GUTTER).ceil()), px(2. * HEIGHT))
+}
+
+pub(super) fn pane_minimum(advance: f32) -> gpui::Size<Pixels> {
+    let grid = grid_minimum(advance);
+    let frame = px(2. * (PANE_PADDING + PANE_BORDER));
+    // Keep room for the toolbar even before the pane or its ID exists.
+    size((grid.width + frame).max(px(145.)), grid.height + frame + px(PANE_HEADER))
+}
+
+pub(super) fn grid_size(bounds: gpui::Size<Pixels>, advance: f32) -> Size {
+    Size(
+        (f32::from(bounds.width - px(GRID_GUTTER)) / advance).floor() as usize,
+        (f32::from(bounds.height) / HEIGHT).floor() as usize,
+    )
+}
 
 /// Faint text (SGR 2) drawn halfway to its background, as Windows Terminal does. PowerShell
 /// shows its inline suggestions this way.
@@ -343,31 +382,49 @@ impl LinkRow {
 struct LinkCell {
     /// The terminal pane the cell was read from.
     pane: u64,
+    /// A project run can replace its job without changing the pane ID.
+    job: Weak<Job>,
     point: CellPoint,
     row: Arc<LinkRow>,
-    group: usize,
+    group: Range<usize>,
 }
 
 impl LinkCell {
-    fn new(pane: u64, point: CellPoint, row: Arc<LinkRow>) -> Self {
+    fn new(pane: u64, job: Weak<Job>, point: CellPoint, row: Arc<LinkRow>) -> Self {
         // Within an unbroken word all cells have the same candidates. Location suffixes
         // and trailing punctuation can shrink a candidate, so split at those too.
-        let mut group = point.column.0;
+        let column = point.column.0;
+        let mut group = column..column + 1;
         let inside = |c| !delimiter(c) && !matches!(c, '.' | ':' | '\0');
-        if inside(row.chars[group]) {
-            while group > 0 && inside(row.chars[group - 1]) {
-                group -= 1;
+        if inside(row.chars[column]) {
+            while group.start > 0 && inside(row.chars[group.start - 1]) {
+                group.start -= 1;
+            }
+            while group.end < row.chars.len() && inside(row.chars[group.end]) {
+                group.end += 1;
             }
         }
-        Self { pane, point, row, group }
+        Self { pane, job, point, row, group }
+    }
+
+    fn at(&self, point: CellPoint) -> Self {
+        if self.group.contains(&point.column.0) {
+            Self { point, ..self.clone() }
+        } else {
+            Self::new(self.pane, self.job.clone(), point, self.row.clone())
+        }
     }
 
     fn same_probe(&self, other: &Self) -> bool {
         self.group == other.group && Arc::ptr_eq(&self.row, &other.row)
     }
 
-    fn matches<T>(&self, pane: u64, line: Line, t: &Term<T>) -> bool {
-        self.pane == pane && self.point.line == line && self.row.chars.len() == t.columns()
+    fn belongs_to(&self, pane: u64, job: &Arc<Job>) -> bool {
+        self.pane == pane && std::ptr::eq(self.job.as_ptr(), Arc::as_ptr(job))
+    }
+
+    fn matches<T>(&self, pane: u64, job: &Arc<Job>, line: Line, t: &Term<T>) -> bool {
+        self.belongs_to(pane, job) && self.point.line == line && self.row.chars.len() == t.columns()
             && (t.topmost_line()..=t.bottommost_line()).contains(&line)
             && self.row.chars.iter().zip(&t.grid()[line][..]).all(|(a, b)| *a == b.c)
     }
@@ -380,13 +437,43 @@ struct Resolution {
     deferred: bool,
 }
 
+enum ClickOutcome<'a> {
+    Link(&'a Link),
+    Selection,
+}
+
 impl Resolution {
-    fn apply_click<T>(&self, cell: &LinkCell, pane: u64, t: &mut Term<T>) -> Option<&Link> {
-        if !cell.matches(pane, cell.point.line, t) { return None; }
-        if self.link.is_none() {
-            t.selection = Some(Selection::new(SelectionType::Simple, cell.point, Side::Left));
+    fn apply_click<T>(
+        &self, cell: &LinkCell, pane: u64, job: &Arc<Job>, t: &mut Term<T>, edge: Option<CellPoint>,
+    ) -> Option<ClickOutcome<'_>> {
+        if !cell.matches(pane, job, cell.point.line, t) { return None; }
+        if let Some(link) = &self.link {
+            return Some(ClickOutcome::Link(link));
         }
-        self.link.as_ref()
+        let mut selection = Selection::new(SelectionType::Simple, cell.point, Side::Left);
+        if let Some(edge) = edge {
+            selection.update(edge, Side::Right);
+        }
+        t.selection = Some(selection);
+        Some(ClickOutcome::Selection)
+    }
+}
+
+struct LinkClick {
+    cell: LinkCell,
+    down: Point<Pixels>,
+    edge: Option<CellPoint>,
+}
+
+impl LinkClick {
+    fn new(cell: LinkCell, down: Point<Pixels>) -> Self {
+        Self { cell, down, edge: None }
+    }
+
+    fn move_to(&mut self, position: Point<Pixels>, cell_at: impl FnOnce(&LinkCell) -> Option<CellPoint>) {
+        if self.edge.is_some() || position != self.down {
+            self.edge = cell_at(&self.cell).or(self.edge);
+        }
     }
 }
 
@@ -395,7 +482,8 @@ impl Resolution {
 pub(super) struct TerminalLinks {
     hover: Option<LinkCell>,
     pointer: Point<Pixels>,
-    click: Option<LinkCell>,
+    tracking: bool,
+    click: Option<LinkClick>,
     cache: Option<(LinkCell, Resolution)>,
     busy: bool,
 }
@@ -411,33 +499,44 @@ impl TerminalLinks {
     }
 
     /// The highlighted link, when it lies in `pane`.
-    fn highlighted_in(&self, pane: u64) -> Option<(Line, &Link)> {
-        self.highlighted().filter(|_| self.hover.as_ref().is_some_and(|cell| cell.pane == pane))
+    fn highlighted_in(&self, pane: &Pane) -> Option<(Line, &Link)> {
+        self.highlighted()
+            .filter(|_| self.hover.as_ref().is_some_and(|cell| cell.belongs_to(pane.id, &pane.session.job)))
+    }
+
+    fn highlight_key(&self) -> Option<(u64, Line, usize, usize)> {
+        let (line, link) = self.highlighted()?;
+        Some((self.hover.as_ref()?.pane, line, link.columns.start, link.columns.end))
+    }
+
+    fn snapshot<T>(pane: &Pane, point: CellPoint, t: &Term<T>) -> LinkCell {
+        let grid_row = &t.grid()[point.line];
+        LinkCell::new(pane.id, Arc::downgrade(&pane.session.job), point, LinkRow::new(grid_row[..].iter().map(|cell| cell.c)))
     }
 
     fn next(&self) -> Option<(LinkCell, bool)> {
         if self.busy { return None; }
         if let Some(cell) = &self.click {
-            return Some((cell.clone(), true));
+            return Some((cell.cell.clone(), true));
         }
         let cell = self.hover.as_ref()?;
         self.cached(cell).is_none().then(|| (cell.clone(), false))
     }
 
-    fn resolved_click(&mut self) -> Option<LinkCell> {
-        if self.cached(self.click.as_ref()?)?.deferred { return None; }
+    fn resolved_click(&mut self) -> Option<LinkClick> {
+        if self.cached(&self.click.as_ref()?.cell)?.deferred { return None; }
         self.click.take()
     }
 
-    fn finish(&mut self, cell: LinkCell, result: Resolution, current: bool, under_pointer: Option<CellPoint>) {
+    fn finish(&mut self, cell: LinkCell, result: Resolution, current: bool, under_pointer: Option<(u64, CellPoint)>) {
         self.busy = false;
         // Scrolling can leave this logical line intact in history but move a different
         // cell under the stationary mouse. Only hover follows the viewport.
-        if self.hover.as_ref().is_some_and(|h| Some(h.point) != under_pointer) {
+        if self.hover.as_ref().is_some_and(|h| Some((h.pane, h.point)) != under_pointer) {
             self.hover = None;
         }
         let hover = self.hover.as_ref().is_some_and(|h| h.same_probe(&cell));
-        let click = self.click.as_ref().is_some_and(|c| c.same_probe(&cell));
+        let click = self.click.as_ref().is_some_and(|c| c.cell.same_probe(&cell));
         if current && (hover || click) {
             self.cache = Some((cell, result));
         } else if !current {
@@ -645,68 +744,138 @@ fn pane_in(tabs: &mut [Tab], active: u64, id: u64) -> Option<&mut Pane> {
     tabs.iter_mut().find(|t| t.id == active)?.as_terminal_mut()?.pane_mut(id)
 }
 
-impl Phoenix {
-    /// The active terminal's focused pane, and where its grid was last painted.
-    fn focused_grid(&self) -> Option<(u64, Point<Pixels>)> {
-        let pane = self.current_terminal()?.focused();
-        Some((pane.id, pane.origin))
-    }
+/// The pane owns the complete gesture even if the pointer or keyboard focus moves away.
+#[derive(Clone, Copy)]
+pub(super) enum TerminalDrag {
+    LinkPending { pane: u64 },
+    Selection { pane: u64, edge: Option<CellPoint> },
+    Scrollbar { pane: u64, grab: f32 },
+}
 
-    fn cell_at(&self, p: Point<Pixels>, t: &Term<crate::session::Replies>) -> CellPoint {
-        let origin = self.focused_grid().map_or_else(Point::default, |(_, origin)| origin);
+impl TerminalDrag {
+    pub(super) fn pane(self) -> u64 {
+        match self {
+            Self::LinkPending { pane } | Self::Selection { pane, .. } | Self::Scrollbar { pane, .. } => pane,
+        }
+    }
+}
+
+fn term_point<T>(p: Point<Pixels>, origin: Point<Pixels>, advance: f32, t: &Term<T>) -> CellPoint {
+    alacritty_terminal::term::viewport_to_point(
+        t.grid().display_offset(),
+        viewport_cell(p, origin, advance, t.columns(), t.screen_lines()),
+    )
+}
+
+fn link_point(pane: &Pane, p: Point<Pixels>, advance: f32) -> Option<CellPoint> {
+    let x = f32::from(p.x - pane.grid.origin.x);
+    let y = f32::from(p.y - pane.grid.origin.y);
+    let Size(columns, rows) = pane.size;
+    (pane.visible_grid.contains(&p) && x >= 0. && y >= 0.
+        && x < advance * columns as f32 && y < HEIGHT * rows as f32).then(|| {
         alacritty_terminal::term::viewport_to_point(
-            t.grid().display_offset(),
-            viewport_cell(p, origin, self.advance, t.columns(), t.screen_lines()),
+            pane.display_offset, viewport_cell(p, pane.grid.origin, advance, columns, rows),
         )
+    })
+}
+
+impl Phoenix {
+    fn link_pane_at(&self, p: Point<Pixels>) -> Option<(&Pane, CellPoint)> {
+        self.current_terminal()?.panes().iter()
+            .find_map(|pane| link_point(pane, p, self.advance).map(|point| (pane, point)))
     }
 
-    fn link_point(&self, p: Point<Pixels>, t: &Term<crate::session::Replies>) -> Option<CellPoint> {
-        let (_, origin) = self.focused_grid()?;
-        let x = f32::from(p.x - origin.x);
-        let y = f32::from(p.y - origin.y);
-        (x >= 0. && y >= 0. && x < self.advance * t.columns() as f32 && y < HEIGHT * t.screen_lines() as f32)
-            .then(|| self.cell_at(p, t))
+    fn clicked_link(&self, id: u64, p: Point<Pixels>) -> Option<LinkCell> {
+        let pane = self.current_terminal()?.pane(id)?;
+        link_point(pane, p, self.advance)?;
+        let t = pane.session.grid.lock().unwrap();
+        let point = term_point(p, pane.grid.origin, self.advance, &t);
+        let known = [
+            self.terminal_links.hover.as_ref(),
+            self.terminal_links.click.as_ref().map(|click| &click.cell),
+            self.terminal_links.cache.as_ref().map(|(key, _)| key),
+        ].into_iter().flatten().find(|cell| cell.matches(id, &pane.session.job, point.line, &t));
+        Some(known.map_or_else(|| TerminalLinks::snapshot(pane, point, &t), |cell| cell.at(point)))
     }
 
-    fn link_cell(&self, p: Point<Pixels>) -> Option<LinkCell> {
-        let (pane, _) = self.focused_grid()?;
-        let t = self.session()?.grid.lock().unwrap();
-        let point = self.link_point(p, &t)?;
-        let links = &self.terminal_links;
-        let known = [links.hover.as_ref(), links.click.as_ref(), links.cache.as_ref().map(|(key, _)| key)]
-            .into_iter().flatten().find(|cell| cell.matches(pane, point.line, &t));
-        if let Some(cell) = known && cell.point == point { return Some(cell.clone()); }
-        let row = known.map_or_else(|| {
-            let grid_row = &t.grid()[point.line];
-            LinkRow::new((0..t.columns()).map(|i| grid_row[Column(i)].c))
-        }, |cell| cell.row.clone());
-        Some(LinkCell::new(pane, point, row))
+    fn terminal_links_visible(&self, cx: &App) -> bool {
+        !self.settings && !self.launcher_open && self.creator.is_none() && !crate::modal::is_open(cx)
+    }
+
+    fn link_owner(&self, cell: &LinkCell) -> Option<&Pane> {
+        self.current_terminal()?.pane(cell.pane)
+            .filter(|pane| cell.belongs_to(pane.id, &pane.session.job))
+    }
+
+    fn move_link_click(&mut self, pane: u64, position: Point<Pixels>) {
+        if let Some(click) = &mut self.terminal_links.click
+            && click.cell.pane == pane
+        {
+            click.move_to(position, |cell| {
+                let pane = pane_in(&mut self.tabs, self.active, pane)?;
+                if !cell.belongs_to(pane.id, &pane.session.job) { return None; }
+                let t = pane.session.grid.lock().unwrap();
+                Some(term_point(position, pane.grid.origin, self.advance, &t))
+            });
+        }
     }
 
     pub(super) fn hover_link(&mut self, p: Point<Pixels>, held: bool, cx: &mut Context<Self>) {
-        let before = self.terminal_links.highlighted().map(|(line, link)| (line, link.columns.start));
+        let before = self.terminal_links.highlight_key();
+        let visible = self.terminal_links_visible(cx);
+        let tracking = held && visible && self.terminal_drag.is_none() && !cx.has_active_drag();
         self.terminal_links.pointer = p;
-        let visible = !self.settings && !self.launcher_open;
-        let pane = self.focused_grid().map(|(id, _)| id);
-        if !visible || self.terminal_links.click.as_ref().is_some_and(|c| Some(c.pane) != pane) {
+        self.terminal_links.tracking = tracking;
+        if !visible || self.terminal_links.click.as_ref().is_some_and(|click| self.link_owner(&click.cell).is_none())
+        {
             self.terminal_links.click = None;
+            if matches!(self.terminal_drag, Some(TerminalDrag::LinkPending { .. })) {
+                self.terminal_drag = None;
+            }
         }
-        self.terminal_links.hover = (held && visible).then(|| self.link_cell(p)).flatten();
+        let target = tracking.then(|| self.link_pane_at(p)).flatten();
+        if let (Some((pane, point)), Some(previous)) = (target, self.terminal_links.hover.as_ref())
+            && previous.belongs_to(pane.id, &pane.session.job) && previous.point == point
+        {
+            return;
+        }
+        self.terminal_links.hover = target.map(|(pane, point)| {
+            if let Some(previous) = self.terminal_links.hover.as_ref().filter(|cell|
+                cell.belongs_to(pane.id, &pane.session.job) && cell.point.line == point.line)
+            {
+                // Moving within this row uses the snapshot last checked while painting it.
+                return previous.at(point);
+            }
+            let t = pane.session.grid.lock().unwrap();
+            let point = term_point(p, pane.grid.origin, self.advance, &t);
+            TerminalLinks::snapshot(pane, point, &t)
+        });
         if self.terminal_links.hover.is_none() && self.terminal_links.click.is_none() {
             self.terminal_links.cache = None;
         }
         self.resolve_terminal_links(cx);
-        let after = self.terminal_links.highlighted().map(|(line, link)| (line, link.columns.start));
+        let after = self.terminal_links.highlight_key();
         if before != after {
             cx.notify();
         }
     }
 
     fn resolve_terminal_links(&mut self, cx: &mut Context<Self>) {
-        if let Some(cell) = self.terminal_links.resolved_click() {
-            self.apply_link_click(&cell, cx);
+        let visible = self.terminal_links_visible(cx);
+        if self.terminal_links.click.as_ref().is_some_and(|click| !visible || self.link_owner(&click.cell).is_none()) {
+            self.terminal_links.click = None;
+        }
+        if let Some(click) = self.terminal_links.resolved_click() {
+            self.apply_link_click(&click, cx);
+        }
+        if self.terminal_links.click.is_none()
+            && matches!(self.terminal_drag, Some(TerminalDrag::LinkPending { .. }))
+        {
+            self.terminal_drag = None;
         }
         let Some((cell, click)) = self.terminal_links.next() else { return };
+        // A queued probe may have been waiting while the active project or session changed.
+        if !visible || self.link_owner(&cell).is_none() { return; }
         self.terminal_links.busy = true;
         let base = self.directory.clone();
         let task = cx.background_spawn(async move {
@@ -716,16 +885,16 @@ impl Phoenix {
         cx.spawn(async move |this, cx| {
             let (cell, result) = task.await;
             let _ = this.update(cx, |v, cx| {
-                let pane = v.focused_grid().map_or(0, |(id, _)| id);
-                let (current, under_pointer) = if let Some(session) = v.session().filter(|_| !v.settings && !v.launcher_open) {
-                    let t = session.grid.lock().unwrap();
-                    (cell.matches(pane, cell.point.line, &t), v.link_point(v.terminal_links.pointer, &t))
-                } else {
-                    (false, None)
-                };
-                let had_hover = v.terminal_links.hover.is_some();
+                let current = v.terminal_links_visible(cx)
+                    && v.link_owner(&cell).is_some_and(|pane| {
+                        let t = pane.session.grid.lock().unwrap();
+                        cell.matches(pane.id, &pane.session.job, cell.point.line, &t)
+                    });
+                let under_pointer = v.terminal_links.tracking.then(|| v.link_pane_at(v.terminal_links.pointer))
+                    .flatten().map(|(pane, point)| (pane.id, point));
+                let before = v.terminal_links.highlight_key();
                 v.terminal_links.finish(cell, result, current, under_pointer);
-                if (had_hover && v.terminal_links.hover.is_none()) || v.terminal_links.highlighted().is_some() {
+                if before != v.terminal_links.highlight_key() {
                     cx.notify();
                 }
                 v.resolve_terminal_links(cx);
@@ -733,43 +902,85 @@ impl Phoenix {
         }).detach();
     }
 
-    fn apply_link_click(&mut self, cell: &LinkCell, cx: &mut Context<Self>) {
-        if self.settings || self.launcher_open { return; }
-        let Some((pane, _)) = self.focused_grid() else { return };
-        let Some(s) = self.session() else { return };
-        let mut t = s.grid.lock().unwrap();
+    fn apply_link_click(&mut self, click: &LinkClick, cx: &mut Context<Self>) {
+        // The caller checked visibility before consuming the click.
+        let cell = &click.cell;
+        let Some(pane) = self.link_owner(cell) else { return };
+        let mut t = pane.session.grid.lock().unwrap();
         let result = self.terminal_links.cached(cell).expect("resolved click");
-        let Some(link) = result.apply_click(cell, pane, &mut t) else {
-            cx.notify();
-            return;
-        };
+        let edge = click.edge;
+        let outcome = result.apply_click(cell, pane.id, &pane.session.job, &mut t, edge);
         drop(t);
+        let link = match outcome {
+            Some(ClickOutcome::Link(link)) => link,
+            Some(ClickOutcome::Selection) => {
+                // A released gesture still gets its recorded selection, but never rearms a drag.
+                if matches!(self.terminal_drag, Some(TerminalDrag::LinkPending { pane }) if pane == cell.pane) {
+                    self.terminal_drag = Some(TerminalDrag::Selection { pane: cell.pane, edge });
+                    self.terminal_links.hover = None;
+                    self.terminal_links.tracking = false;
+                }
+                cx.notify();
+                return;
+            }
+            None => return,
+        };
         if let Err(error) = crate::files::reveal(&link.path, !link.directory) {
             self.notice = format!("Não foi possível abrir {}: {error}", link.path.display());
             cx.notify();
         }
     }
 
-    fn select_at(&mut self, p: Point<Pixels>, start: bool, cx: &mut Context<Self>) {
-        let Some(s) = self.session() else { return };
-        let mut t = s.grid.lock().unwrap();
-        let point = self.cell_at(p, &t);
-        if start {
+    fn select_at(&mut self, id: u64, p: Point<Pixels>, start: bool, cx: &mut Context<Self>) {
+        let Some(pane) = self.current_terminal().and_then(|terminal| terminal.pane(id)) else { return };
+        let mut t = pane.session.grid.lock().unwrap();
+        let point = term_point(p, pane.grid.origin, self.advance, &t);
+        let edge = if start {
             t.selection = Some(Selection::new(SelectionType::Simple, point, Side::Left));
-        } else if let Some(sel) = &mut t.selection {
-            sel.update(point, Side::Right);
-        }
+            None
+        } else {
+            let Some(selection) = &mut t.selection else { return };
+            if matches!(self.terminal_drag, Some(TerminalDrag::Selection { edge: Some(edge), .. }) if edge == point) {
+                return;
+            }
+            selection.update(point, Side::Right);
+            Some(point)
+        };
+        drop(t);
+        self.terminal_drag = Some(TerminalDrag::Selection { pane: id, edge });
         cx.notify();
     }
 
     /// The terminal area of the active tab: its only pane, or its panes split side by side and
     /// stacked. Keys go to the focused pane.
-    pub fn surface(&self, scale: f32, cx: &mut Context<Self>) -> Div {
-        let content = match self.current_terminal() {
-            Some(terminal) if terminal.split_count() > 1 => self.split_element(terminal, terminal.layout(), scale, cx),
-            Some(terminal) => self.grid(terminal.focused().id, true, true, cx).into_any_element(),
-            None => Empty.into_any_element(),
-        };
+    pub fn surface(&mut self, w: &Window, cx: &mut Context<Self>) -> Div {
+        let scale = w.scale_factor();
+        let text = w.text_system();
+        let terminal_font = text.resolve_font(&font(FACE));
+        self.advance = text.layout_width(terminal_font, px(FONT_SIZE), 'M').into();
+        let content = self.current_terminal().map(|terminal| {
+            let split = terminal.split_count() > 1;
+            let (content, minimum) = if split {
+                let id_advance = px(f32::from(text.layout_width(terminal_font, px(PANE_TITLE_SIZE), '#')).ceil());
+                self.split_element(terminal, terminal.layout(), scale, id_advance, cx)
+            } else {
+                (self.grid(terminal.focused(), true, true, cx).into_any_element(), grid_minimum(self.advance))
+            };
+            // The end gutters make the last pane's grid, thumb and controls reachable
+            // past the overlay tracks, even when both axes need to scroll.
+            let gutter = if split { LAYOUT_SCROLLBAR } else { px(0.) };
+            let sheet = div().flex_none().size_full().pr(gutter).pb(gutter)
+                .min_w(minimum.width + gutter).min_h(minimum.height + gutter).child(content);
+            div().size_full().relative()
+                .child(div().id(("panes-viewport", self.active)).size_full().overflow_scroll()
+                    .track_scroll(&terminal.layout_scroll).child(sheet))
+                .child(div().absolute().inset_0().child(
+                    Scrollbar::new(&terminal.layout_scroll).id(("panes-scrollbar", self.active))
+                        .axis(ScrollbarAxis::Both).mode(ScrollbarMode::Always).viewport_from_layout()
+                        .styles(|styles| styles.track(|track| track.width(LAYOUT_SCROLLBAR))),
+                ))
+        });
+        let view = cx.entity();
         div()
             .track_focus(&self.focus)
             .key_context("PhoenixTerminal")
@@ -795,88 +1006,112 @@ impl Phoenix {
                 cx.stop_propagation();
             }))
             .flex_1()
+            .min_w_0()
             .min_h_0()
             .flex()
             .overflow_hidden()
-            .when(self.terminal_links.highlighted().is_some(), |d| d.cursor(CursorStyle::PointingHand))
-            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
-                if cx.has_active_drag() || v.scrollbar_dragging() {
-                    // A divider drag resizes panes; the window-wide listener drives the thumb.
-                } else if e.pressed_button == Some(MouseButton::Left) {
-                    v.terminal_links.pointer = e.position;
-                    v.select_at(e.position, false, cx)
-                } else {
-                    v.hover_link(e.position, e.modifiers.control, cx);
-                }
-            }))
+            .relative()
+            .children(content)
+            .child(canvas(|_, _, _| (), move |_, _, w, _| {
+                let motion = view.clone();
+                w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                    if phase != DispatchPhase::Capture { return; }
+                    motion.update(cx, |v, cx| {
+                        if e.pressed_button != Some(MouseButton::Left) {
+                            v.terminal_drag = None;
+                        }
+                        match v.terminal_drag {
+                            Some(TerminalDrag::LinkPending { pane }) => {
+                                v.move_link_click(pane, e.position);
+                                v.hover_link(e.position, e.modifiers.control, cx);
+                            }
+                            Some(TerminalDrag::Selection { pane, .. }) => v.select_at(pane, e.position, false, cx),
+                            Some(TerminalDrag::Scrollbar { pane, grab }) => {
+                                if v.current_terminal().and_then(|t| t.pane(pane))
+                                    .is_some_and(|pane| scrollbar::drag(pane, e.position, grab))
+                                {
+                                    cx.notify();
+                                }
+                            }
+                            None => v.hover_link(e.position, e.modifiers.control, cx),
+                        }
+                    });
+                });
+                let release = view.clone();
+                w.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                    if phase == DispatchPhase::Capture && e.button == MouseButton::Left {
+                        release.update(cx, |v, cx| {
+                            if let Some(TerminalDrag::LinkPending { pane }) = v.terminal_drag {
+                                v.move_link_click(pane, e.position);
+                            }
+                            v.terminal_drag = None;
+                            v.hover_link(e.position, e.modifiers.control, cx);
+                        });
+                    }
+                });
+            }).absolute().size_full())
             .on_modifiers_changed(cx.listener(|v, e: &ModifiersChangedEvent, w, cx| {
                 v.hover_link(w.mouse_position(), e.modifiers.control, cx);
             }))
-            .child(content)
     }
 
-    fn split_element(&self, terminal: &Terminal, layout: &Layout, scale: f32, cx: &mut Context<Self>) -> AnyElement {
+    fn split_element(
+        &self, terminal: &Terminal, layout: &Layout, scale: f32, id_advance: Pixels, cx: &mut Context<Self>,
+    ) -> (AnyElement, gpui::Size<Pixels>) {
         match layout {
-            Layout::Pane(id) => match terminal.pane(*id) {
-                Some(pane) => self.pane_frame(pane, *id == terminal.focused().id, scale, cx).into_any_element(),
-                None => Empty.into_any_element(),
-            },
+            Layout::Pane(id) => {
+                let pane = terminal.pane(*id).expect("a pane in the layout is open");
+                let mut minimum = pane_minimum(self.advance);
+                minimum.width = minimum.width.max(pane_header_minimum(*id, id_advance));
+                (self.pane_frame(pane, *id == terminal.focused().id, scale, cx).into_any_element(), minimum)
+            }
             Layout::Split { id, axis, ratio, first, second } => {
-                let split = *id;
-                let horizontal = *axis == Axis::Horizontal;
-                let leading = div()
-                    .flex_none()
-                    .flex()
-                    .min_w_0()
-                    .min_h_0()
-                    .when(horizontal, |d| d.h_full().w(relative(*ratio)))
-                    .when(!horizontal, |d| d.w_full().h(relative(*ratio)))
-                    .child(self.split_element(terminal, first, scale, cx));
-                let trailing = div()
-                    .flex_1()
-                    .flex()
-                    .min_w_0()
-                    .min_h_0()
-                    .child(self.split_element(terminal, second, scale, cx));
+                let (split, axis, tab) = (*id, *axis, self.active);
+                let horizontal = axis == Axis::Horizontal;
+                let (first, first_min) = self.split_element(terminal, first, scale, id_advance, cx);
+                let (second, second_min) = self.split_element(terminal, second, scale, id_advance, cx);
+                let child = |element: AnyElement, minimum: gpui::Size<Pixels>, share| {
+                    div().flex_shrink(0.).flex_grow(share)
+                        .flex_basis(if horizontal { minimum.width } else { minimum.height })
+                        .min_w(minimum.width).min_h(minimum.height)
+                        .child(element)
+                };
                 let divider = div()
                     .id(("pane-divider", split as usize))
                     .flex_none()
-                    .when(horizontal, |d| d.w(px(6.)).h_full().cursor(CursorStyle::ResizeLeftRight))
-                    .when(!horizontal, |d| d.h(px(6.)).w_full().cursor(CursorStyle::ResizeUpDown))
-                    .on_drag(DividerDrag { split }, |_, _, _, cx| cx.new(|_| DividerGhost));
-                div()
+                    .when(horizontal, |d| d.w(px(DIVIDER)).h_full().cursor(CursorStyle::ResizeLeftRight))
+                    .when(!horizontal, |d| d.h(px(DIVIDER)).w_full().cursor(CursorStyle::ResizeUpDown))
+                    .on_drag(DividerDrag { split, tab }, |_, _, _, cx| cx.new(|_| DividerGhost));
+                let element = div()
                     .size_full()
                     .flex()
                     .when(!horizontal, |d| d.flex_col())
-                    .min_w_0()
-                    .min_h_0()
                     .on_drag_move(cx.listener(move |v, e: &DragMoveEvent<DividerDrag>, _, cx| {
-                        if e.drag(cx).split != split { return; }
-                        let (b, p) = (e.bounds, e.event.position);
-                        let ratio = if horizontal {
-                            (p.x - b.origin.x) / b.size.width
-                        } else {
-                            (p.y - b.origin.y) / b.size.height
-                        };
-                        v.resize_split(split, ratio, cx);
+                        let drag = e.drag(cx);
+                        if drag.tab == tab && drag.split == split
+                            && let Some(ratio) = divider_ratio(axis, e.bounds, e.event.position, first_min, second_min)
+                        {
+                            v.resize_split(split, ratio, cx);
+                        }
                     }))
-                    .child(leading)
+                    .child(child(first, first_min, *ratio))
                     .child(divider)
-                    .child(trailing)
-                    .into_any_element()
+                    .child(child(second, second_min, 1. - *ratio))
+                    .into_any_element();
+                (element, split_minimum(axis, first_min, second_min))
             }
         }
     }
 
     /// A pane among others: a header naming its program, with its split and close buttons,
-    /// over its grid. The focused pane is outlined in the accent color.
+    /// over its grid. The highlighted header identifies the pane that receives the keyboard.
     fn pane_frame(&self, pane: &Pane, focused: bool, scale: f32, cx: &mut Context<Self>) -> Stateful<Div> {
         let id = pane.id;
         let p = palette();
         let logo = if pane.tool == crate::run::TAB {
-            svg().path("icons/play.svg").size(px(13.)).flex_none().text_color(rgb(p.muted)).into_any_element()
+            svg().path("icons/play.svg").size(px(PANE_LOGO_SIZE)).flex_none().text_color(rgb(p.muted)).into_any_element()
         } else {
-            crate::chrome::agent_logo(pane.tool, 13., scale).into_any_element()
+            crate::chrome::agent_logo(pane.tool, PANE_LOGO_SIZE, scale).into_any_element()
         };
         let button = |name: &'static str, label: &'static str, path: &'static str| {
             div()
@@ -884,13 +1119,14 @@ impl Phoenix {
                 .role(Role::Button)
                 .aria_label(label)
                 .tab_index(0)
-                .size(px(20.))
+                .size(px(PANE_TOOL_SIZE))
                 .flex_none()
                 .flex()
                 .items_center()
                 .justify_center()
                 .rounded(px(4.))
                 .cursor_pointer()
+                .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                 .hover(|d| d.bg(rgb(p.line)))
                 .focus_visible(|d| d.bg(rgb(p.focus)))
                 .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
@@ -899,23 +1135,25 @@ impl Phoenix {
         // Focus reads in the header alone, like the selected tab: a lit header and title,
         // while the other panes fade their header back into the panel.
         let header = div()
-            .h(px(26.))
+            .h(px(PANE_HEADER))
             .flex_none()
             .flex()
             .items_center()
-            .gap(px(6.))
-            .pl(px(8.))
-            .pr(px(3.))
-            .text_size(px(12.))
+            .gap(px(PANE_HEADER_GAP))
+            .pl(px(PANE_HEADER_LEFT))
+            .pr(px(PANE_HEADER_RIGHT))
+            .text_size(px(PANE_TITLE_SIZE))
+            .text_color(rgb(if focused { p.text } else { p.faint }))
             .border_b_1()
             .border_color(rgb(p.line))
             .bg(rgb(if focused { p.selected } else { p.panel }))
-            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| v.focus_pane(id, w, cx)))
-            .child(div().flex_none().flex().when(!focused, |d| d.opacity(0.5)).child(logo))
-            .child(div().min_w_0().truncate().text_color(rgb(if focused { p.text } else { p.faint })).child(pane.tool))
-            .child(div().flex_none().text_color(rgb(p.faint)).child(format!("#{id}")))
-            .when(!pane.session.running(), |d| d.child(div().flex_none().text_color(rgb(p.faint)).child("encerrada")))
-            .child(div().flex_1())
+            .child(div().h_full().min_w_0().flex_1().flex().items_center().gap(px(PANE_HEADER_GAP))
+                .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| v.focus_pane(id, w, cx)))
+                .child(div().flex_none().flex().when(!focused, |d| d.opacity(0.5)).child(logo))
+                .child(div().flex_none().whitespace_nowrap().font_family(FACE).child(format!("#{id}")))
+                .child(div().min_w_0().truncate().child(
+                    if pane.session.running() { SharedString::from(pane.tool) }
+                    else { format!("{} · encerrada", pane.tool).into() })))
             .child(button("pane-split-right", "Dividir à direita (Ctrl+\\)", "icons/columns-2.svg")
                 .on_click(cx.listener(move |v, _, w, cx| {
                     v.focus_pane(id, w, cx);
@@ -942,60 +1180,53 @@ impl Phoenix {
             .border_1()
             .border_color(rgb(p.line))
             .child(header)
-            .child(div().flex_1().min_h_0().flex().p(px(4.)).child(self.grid(id, focused, false, cx)))
+            .on_scroll(cx.listener(move |v, e: &ScrollEvent, _, cx| v.scroll_terminal(id, e, cx)))
+            .child(div().flex_1().min_h_0().flex().p(px(PANE_PADDING)).child(self.grid(pane, focused, false, cx)))
     }
 
-    /// The cells of pane `id`. `single` when it fills the tab, so new tabs open at its size.
-    fn grid(&self, id: u64, focused: bool, single: bool, cx: &mut Context<Self>) -> Div {
+    /// The cells of `pane`. `single` when it fills the tab, so new tabs open at its size.
+    fn grid(&self, pane: &Pane, focused: bool, single: bool, cx: &mut Context<Self>) -> Div {
+        let id = pane.id;
         let view = cx.entity();
         let focus = self.focus.clone();
         div()
             .size_full()
-            .on_scroll(cx.listener(move |v, e: &ScrollEvent, w, cx| v.scroll_terminal(id, e, w, cx)))
+            .when(single, |d| d.on_scroll(cx.listener(move |v, e: &ScrollEvent, _, cx| v.scroll_terminal(id, e, cx))))
+            .when(self.terminal_links.highlighted_in(pane).is_some(), |d| d.cursor(CursorStyle::PointingHand))
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(move |v, e: &MouseDownEvent, w, cx| {
                     v.focus_pane(id, w, cx);
-                    if v.press_scrollbar(e.position, cx) {
+                    v.terminal_drag = None;
+                    v.terminal_links.click = None;
+                    if let Some(pane) = v.current_terminal().and_then(|t| t.pane(id))
+                        && let Some(grab) = pane.scrollbar.grab(e.position)
+                    {
+                        let changed = scrollbar::drag(pane, e.position, grab);
+                        v.terminal_drag = Some(TerminalDrag::Scrollbar { pane: id, grab });
+                        v.hover_link(e.position, false, cx);
+                        if changed { cx.notify(); }
                         return;
                     }
-                    // Ctrl+click opens a path in File Explorer, as Windows Terminal opens links.
-                    v.terminal_links.click = None;
+                    // Only an explicit Ctrl+click can look up a deferred network path.
                     v.terminal_links.pointer = e.position;
-                    if e.modifiers.control && let Some(cell) = v.link_cell(e.position) {
+                    if e.modifiers.control && let Some(cell) = v.clicked_link(id, e.position) {
                         v.terminal_links.hover = Some(cell.clone());
-                        v.terminal_links.click = Some(cell);
+                        v.terminal_links.click = Some(LinkClick::new(cell, e.position));
+                        v.terminal_drag = Some(TerminalDrag::LinkPending { pane: id });
                         v.resolve_terminal_links(cx);
                         return;
                     }
-                    v.select_at(e.position, true, cx)
+                    v.select_at(id, e.position, true, cx);
+                    v.hover_link(e.position, false, cx);
                 }),
             )
             .child(
                 canvas(
                     |_, _, _| (),
                     move |b, _, w, cx| {
-                        if focused {
-                            w.handle_input(&focus, ElementInputHandler::new(b, view.clone()), cx);
-                            // Window-wide, so the thumb follows the pointer outside the terminal too.
-                            let drag = view.clone();
-                            w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                                if phase != DispatchPhase::Bubble { return; }
-                                drag.update(cx, |v, cx| {
-                                    if !v.scrollbar_dragging() { return; }
-                                    if e.pressed_button == Some(MouseButton::Left) {
-                                        v.drag_scrollbar(e.position, cx);
-                                    } else {
-                                        v.release_scrollbar();
-                                    }
-                                });
-                            });
-                            let release = view.clone();
-                            w.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-                                if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                                    release.update(cx, |v, _| v.release_scrollbar());
-                                }
-                            });
+                        if focused && let Some(pane) = view.read(cx).current_terminal().and_then(|t| t.pane(id)) {
+                            w.handle_input(&focus, PaneInput::new(view.clone(), b, id, &pane.session.job), cx);
                         }
                         view.update(cx, |v, cx| v.paint_pane(id, single, b, w, cx));
                     },
@@ -1004,19 +1235,19 @@ impl Phoenix {
             )
     }
 
-    fn paint_pane(&mut self, id: u64, single: bool, b: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
-        let fs = px(15.);
-        let cw = w.text_system().layout_width(w.text_system().resolve_font(&font(FACE)), fs, 'M');
-        self.advance = cw.into();
-        let cols = ((b.size.width - px(scrollbar::GUTTER)) / cw).floor().max(2.) as usize;
-        let rows = (b.size.height / px(HEIGHT)).floor().max(2.) as usize;
-        let size = Size(cols, rows);
+    fn paint_pane(&mut self, id: u64, single: bool, b: Bounds<Pixels>, w: &mut Window, cx: &mut Context<Self>) {
+        let fs = px(FONT_SIZE);
+        let cw = px(self.advance);
+        let size = grid_size(b.size, self.advance);
+        let Size(cols, rows) = size;
+        let Some(pane) = pane_in(&mut self.tabs, self.active, id) else { return };
+        pane.grid = b;
+        pane.visible_grid = b.intersect(&w.content_mask().bounds);
+        pane.scrollbar.hide();
+        if cols < 2 || rows < 2 { return; }
         if single {
             self.size = size;
         }
-        let Some(pane) = pane_in(&mut self.tabs, self.active, id) else { return };
-        pane.origin = b.origin;
-        pane.scrollbar.hide();
         if (cols, rows) != (pane.size.0, pane.size.1) {
             if let Err(e) = pane.session.resize(size) {
                 self.notice = e.to_string();
@@ -1024,13 +1255,29 @@ impl Phoenix {
             }
             pane.size = size;
         }
+        if pane.visible_grid.size.width <= px(0.) || pane.visible_grid.size.height <= px(0.) {
+            return;
+        }
         let mut frame = std::mem::take(&mut self.terminal_frame);
         frame.clear();
         // Copy the visible cells and release the grid at once: the reader
         // thread parses program output under the same lock.
+        let mut hover_changed = false;
+        let links = &mut self.terminal_links;
         let (offset, selection, cursor, term_colors, screen, history) = {
             let t = pane.session.grid.lock().unwrap();
             let content = t.renderable_content();
+            pane.display_offset = content.display_offset;
+            if let Some(point) = links.tracking.then(|| link_point(pane, links.pointer, self.advance)).flatten() {
+                let previous = links.hover.as_ref().filter(|cell| cell.matches(id, &pane.session.job, point.line, &t));
+                if previous.is_none_or(|cell| cell.point != point) {
+                    links.hover = Some(previous.map_or_else(|| TerminalLinks::snapshot(pane, point, &t), |cell| cell.at(point)));
+                    hover_changed = true;
+                }
+            } else if links.hover.as_ref().is_some_and(|cell| cell.pane == id) {
+                links.hover = None;
+                hover_changed = true;
+            }
             let state = (
                 content.display_offset,
                 content.selection,
@@ -1123,7 +1370,7 @@ impl Phoenix {
                 cx,
             )
         };
-        let highlighted = self.terminal_links.highlighted_in(id);
+        let highlighted = self.terminal_links.highlighted_in(pane);
         for it in &frame {
             let cell = &it.cell;
             let col = it.point.column.0;
@@ -1206,15 +1453,21 @@ impl Phoenix {
         }
         self.terminal_frame = frame;
         pane.scrollbar.paint(b, screen, history, offset as usize, p.ring, w);
+        if hover_changed {
+            self.resolve_terminal_links(cx);
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{CellPoint, Color, Colors, Column, Line, Link, LinkCell, LinkRow, NamedColor, Path, Resolution,
-        Rgb, Side, Size, Term, TerminalLinks, cell_colors, color, content_history, local_drive, resolve_at, select_link};
+    use super::{CellPoint, ClickOutcome, Color, Colors, Column, Line, Link, LinkCell, LinkClick, LinkRow, NamedColor,
+        Path, Resolution, Rgb, Size, Term, TerminalLinks, cell_colors, color, content_history, local_drive,
+        resolve_at, select_link, term_point};
+    use crate::{chat::process::Job, theme::AppearanceTheme};
     use alacritty_terminal::{event::VoidListener, grid::{Dimensions, Scroll}, term::{Config, viewport_to_point}};
-    use crate::theme::AppearanceTheme;
+    use gpui::{point as pixel_point, px};
+    use std::sync::Arc;
 
     #[test]
     fn ansi_and_defaults_follow_the_theme_but_explicit_program_colors_survive() {
@@ -1304,32 +1557,44 @@ mod tests {
         let point = |row, col| CellPoint::new(Line(row), Column(col));
         let row = LinkRow::new(['a', 'b', 'c']);
         for (i, c) in row.chars.iter().enumerate() { t.grid_mut()[point(0, i)].c = *c; }
-        let job = LinkCell::new(7, point(0, 0), row.clone());
-        let click = LinkCell::new(7, point(0, 1), row);
-        let moved = LinkCell::new(7, point(1, 2), LinkRow::new([' '; 3]));
+        let owner = Arc::new(Job::new().unwrap());
+        let job = LinkCell::new(7, Arc::downgrade(&owner), point(0, 0), row.clone());
+        let click = LinkCell::new(7, Arc::downgrade(&owner), point(0, 1), row);
+        let moved = LinkCell::new(7, Arc::downgrade(&owner), point(1, 2), LinkRow::new([' '; 3]));
+        let position = |x, y| pixel_point(px(x), px(y));
+        let press = position(10., 0.);
+        let release = position(20., 0.);
         for hit in [true, false] {
+            let mut gesture = LinkClick::new(click.clone(), press);
+            gesture.move_to(release, |_| Some(term_point(release, position(0., 0.), 10., &t)));
             let mut links = TerminalLinks {
-                click: Some(click.clone()), hover: Some(moved.clone()), busy: true, ..Default::default()
+                click: Some(gesture), hover: Some(moved.clone()), busy: true, ..Default::default()
             };
             let result = Resolution { link: hit.then(|| Link {
                 columns: 0..3, path: "abc".into(), directory: false,
             }), deferred: false };
-            links.finish(job.clone(), result, job.matches(7, job.point.line, &t), Some(moved.point));
+            links.finish(job.clone(), result, job.matches(7, &owner, job.point.line, &t), Some((7, moved.point)));
             let clicked = links.resolved_click().unwrap();
-            let open = links.cached(&clicked).unwrap().apply_click(&clicked, 7, &mut t);
-            if hit {
-                assert_eq!(open.unwrap().path, Path::new("abc"));
-                assert!(t.selection.is_none());
-            } else {
-                assert!(open.is_none());
-                let mut selection = t.selection.take().unwrap();
-                selection.update(point(0, 2), Side::Right);
-                assert_eq!(selection.to_range(&t).unwrap().start, point(0, 1));
+            let outcome = links.cached(&clicked.cell).unwrap().apply_click(&clicked.cell, 7, &owner, &mut t, clicked.edge);
+            match outcome.unwrap() {
+                ClickOutcome::Link(link) => {
+                    assert!(hit);
+                    assert_eq!(link.path, Path::new("abc"));
+                    assert!(t.selection.is_none());
+                }
+                ClickOutcome::Selection => {
+                    assert!(!hit);
+                    let selection = t.selection.take().unwrap();
+                    let range = selection.to_range(&t).unwrap();
+                    assert_eq!((range.start, range.end), (point(0, 1), point(0, 2)));
+                }
             }
             assert_eq!(links.next().unwrap().0.point, moved.point);
         }
-        let mut links = TerminalLinks { click: Some(click.clone()), hover: Some(moved.clone()), ..Default::default() };
-        links.finish(job, Resolution { link: None, deferred: true }, true, Some(moved.point));
+        let mut links = TerminalLinks {
+            click: Some(LinkClick::new(click.clone(), press)), hover: Some(moved.clone()), ..Default::default()
+        };
+        links.finish(job, Resolution { link: None, deferred: true }, true, Some((7, moved.point)));
         assert!(links.resolved_click().is_none());
         let (retry, explicit) = links.next().unwrap();
         assert!(explicit);
@@ -1344,16 +1609,19 @@ mod tests {
         t.scroll_display(Scroll::Top);
         let mouse = CellPoint::new(0usize, Column(0));
         let point = viewport_to_point(t.grid().display_offset(), mouse);
-        let cell = LinkCell::new(4, point, LinkRow::new(['a', ' ']));
-        let mut links = TerminalLinks { hover: Some(cell.clone()), click: Some(cell.clone()), ..Default::default() };
+        let owner = Arc::new(Job::new().unwrap());
+        let cell = LinkCell::new(4, Arc::downgrade(&owner), point, LinkRow::new(['a', ' ']));
+        let click = LinkClick::new(cell.clone(), pixel_point(px(0.), px(0.)));
+        let mut links = TerminalLinks { hover: Some(cell.clone()), click: Some(click), ..Default::default() };
         t.scroll_display(Scroll::Bottom);
         let now = viewport_to_point(t.grid().display_offset(), mouse);
         assert_ne!(now, point);
         let result = Resolution { link: Some(Link { columns: 0..1, path: "a".into(), directory: false }), deferred: false };
-        links.finish(cell.clone(), result, cell.matches(4, point.line, &t), Some(now));
+        links.finish(cell.clone(), result, cell.matches(4, &owner, point.line, &t), Some((4, now)));
         assert!(links.highlighted().is_none());
         let click = links.resolved_click().unwrap();
-        let link = links.cached(&click).unwrap().apply_click(&click, 4, &mut t).unwrap();
+        let Some(ClickOutcome::Link(link)) = links.cached(&click.cell).unwrap().apply_click(&click.cell, 4, &owner, &mut t, None)
+        else { panic!("the accepted click must still resolve") };
         assert_eq!(link.path, Path::new("a"));
     }
 
@@ -1361,11 +1629,14 @@ mod tests {
     fn recycled_rows_and_other_sessions_never_apply_a_resolved_click() {
         let mut t = Term::new(Config::default(), &Size(2, 2), VoidListener);
         let point = CellPoint::new(Line(0), Column(1));
-        let cell = LinkCell::new(4, point, LinkRow::new([' '; 2]));
+        let owner = Arc::new(Job::new().unwrap());
+        let replacement = Arc::new(Job::new().unwrap());
+        let cell = LinkCell::new(4, Arc::downgrade(&owner), point, LinkRow::new([' '; 2]));
         let result = Resolution { link: Some(Link { columns: 0..2, path: "old".into(), directory: false }), deferred: false };
-        assert!(result.apply_click(&cell, 5, &mut t).is_none());
+        assert!(result.apply_click(&cell, 5, &owner, &mut t, None).is_none());
+        assert!(result.apply_click(&cell, 4, &replacement, &mut t, None).is_none());
         t.grid_mut()[point].c = 'x';
-        assert!(result.apply_click(&cell, 4, &mut t).is_none());
+        assert!(result.apply_click(&cell, 4, &owner, &mut t, None).is_none());
         assert!(t.selection.is_none());
     }
 

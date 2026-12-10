@@ -7,17 +7,21 @@
 - O Phoenix consulta ao abrir, a cada 15 minutos com a janela ativa e ao voltar para ela; **Atualizar** respeita um intervalo mínimo por provedor e a pausa que o provedor pedir. Sem login, com login por chave de API ou sem o CLI instalado, o painel explica por que não há números.
 - Os limites do Claude continuam aparecendo depois que o login do Claude Code vence: o Phoenix usa o login da Anthropic do Oh My Pi, que ele mantém em dia. Quem usa o Claude pelo Oh My Pi não precisa mais abrir o Claude Code para os números voltarem.
 - Em **Preferências → Agentes → Limites de uso**, desligue a consulta de cada provedor; o Phoenix deixa de consultá-lo e apaga os dados guardados.
+- O painel não mistura janelas de contas diferentes do Claude nem deixa uma consulta antiga apagar dados mais recentes do chat. Desligar um provedor cancela as consultas, preservando a pausa que ele pedir. Respostas inválidas não travam o painel.
 
 ### Projetos e workspaces
 - **Excluir workspace** agora pergunta o que fazer com os projetos dele: **Mover para a raiz** os mantém na lista, fora do workspace, e **Remover projetos** os tira da lista junto com o workspace. Nada é apagado do disco; se houver terminais em execução ou arquivos não salvos nesses projetos, o Phoenix lista o que será perdido e pede confirmação antes de remover.
+- No diálogo **Excluir workspace**, é possível escolher **Remover projetos** pelo teclado.
 
 ### Terminal
 - As abas de terminal podem ser divididas em painéis, como no Orca: `Ctrl+\` abre um PowerShell à direita e `Ctrl+Shift+\` abaixo, também pelo botão direito na aba. Cada painel tem o próprio shell, um cabeçalho com os botões de dividir e fechar, e as divisões podem ser aninhadas e redimensionadas arrastando a faixa entre os painéis. As divisões não são restauradas ao reabrir o Phoenix.
 - Quando o Phoenix era aberto pelo instalador (opção “Executar o Phoenix IDE” ao final da instalação ou da atualização), os terminais, agentes e limites de uso não encontravam programas instalados por junções do usuário, como o Codex CLI (`codex` não reconhecido, “Codex não encontrado”). O instalador não repassa mais essa restrição ao Phoenix.
+- Os painéis mantêm espaço para os controles e o terminal ao redimensionar. O mouse opera no painel sob o ponteiro, o texto em composição fica na sessão de origem e as confirmações listam todos os painéis que serão encerrados. A aba só aparece como encerrada quando todos os painéis terminam. Reexecutar uma tarefa respeita o tamanho do painel **Executar**.
 
 ### Preferências
 - A página de Preferências agora é dividida nas abas **Geral**, **Agentes**, **Terminal** e **Aparência**, em vez de uma lista longa. A última aba usada volta ao reabrir a página, e cada aba guarda a própria rolagem.
 - O topo das Preferências deixou de mostrar o caminho completo do arquivo e ganhou **Abrir pasta**, que abre no Explorador a pasta onde o Phoenix guarda seus dados.
+- A rolagem de cada aba é restaurada mesmo após fechar as Preferências. **Abrir pasta** funciona antes do primeiro salvamento, e o Phoenix só procura as versões instaladas do PowerShell ao visitar a aba **Terminal**.
 
 ## 0.10
 

@@ -74,10 +74,11 @@ struct Phoenix {
     directory: PathBuf,
     workspace_focus: FocusHandle,
     size: Size,
-    composing: String,
+    composing: input::TerminalComposition,
     /// Width of one terminal cell, the same in every pane.
     advance: f32,
     terminal_links: surface::TerminalLinks,
+    terminal_drag: Option<surface::TerminalDrag>,
     /// Wheel motion accumulated per pane.
     wheel: surface::WheelAccumulator,
     /// Visible terminal cells copied each frame, kept to reuse the allocation.
@@ -91,15 +92,19 @@ struct Phoenix {
     settings: bool,
     /// The preferences section shown, kept while the app runs.
     settings_tab: settings::SettingsTab,
+    settings_scroll: [ScrollHandle; 4],
     font_picker: settings::fonts::FontPicker,
     accent_pickers: Option<[Entity<ColorPickerState>; 2]>,
     /// One color picker per listed project, behind its swatch in the rail.
     project_pickers: HashMap<PathBuf, Entity<ColorPickerState>>,
+    workspace_rail: Entity<workspace::WorkspacePart>,
+    terminal_surface: Entity<workspace::WorkspacePart>,
     footer_popover: Option<resources::FooterPopover>,
     /// Subscription limits of the agents, measured in the background.
     quotas: quota::Quotas,
-    /// Installed PowerShell families, read while the preferences page is open.
+    /// Installed PowerShell families, read on demand in Terminal preferences.
     shells: Option<Vec<shell::Installed>>,
+    settings_shell_survey: Option<Task<()>>,
     notice: String,
     update_notice: update_notice::UpdateNotice,
     review: Option<Entity<review::Review>>,
@@ -195,9 +200,9 @@ impl Phoenix {
                             v.change_agent_access(index, event.0, true, w, cx);
                         }
                     });
-                    let limits = cx.subscribe(&view, |v, _, event: &chat_view::LiveLimits, cx| {
-                        v.quotas.live(event.0, event.1.clone(), std::time::Instant::now());
-                        cx.notify();
+                    let cwd = self.directory.clone();
+                    let limits = cx.subscribe(&view, move |v, _, event: &chat_view::LiveLimits, cx| {
+                        v.limits_live(event.0, &event.1, &cwd, cx);
                     });
                     self.next += 1;
                     self.tabs.push(tabs::Tab {
@@ -336,7 +341,6 @@ impl Phoenix {
 impl Render for Phoenix {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.hover_link(window.mouse_position(), window.modifiers().control, cx);
-        self.sync_project_pickers(window, cx);
         self.render_workspace(window, cx)
             .track_focus(&self.workspace_focus)
             .capture_any_mouse_down(cx.listener(|v, _, w, _| {
@@ -437,8 +441,8 @@ fn main() {
                     let focus = cx.focus_handle();
                     let workspace_focus = cx.focus_handle();
                     window.focus(&workspace_focus, cx);
-                    cx.on_focus(&focus, window, |v: &mut Phoenix, w, _| v.sync_terminal_focus(w)).detach();
-                    cx.on_blur(&focus, window, |v: &mut Phoenix, w, _| v.sync_terminal_focus(w)).detach();
+                    cx.on_focus(&focus, window, |v: &mut Phoenix, w, cx| v.sync_terminal_focus(w, cx)).detach();
+                    cx.on_blur(&focus, window, |v: &mut Phoenix, w, cx| v.sync_terminal_focus(w, cx)).detach();
                     cx.observe_window_bounds(window, |v: &mut Phoenix, _, _| {
                         if let Some(browser) = &v.browser { browser.parent_moved(); }
                     }).detach();
@@ -456,10 +460,13 @@ fn main() {
                         } else {
                             v.terminal_focus_on_return = v.focus.is_focused(w);
                         }
-                        v.sync_terminal_focus(w);
+                        v.sync_terminal_focus(w, cx);
                     })
                     .detach();
                     let quotas = quota::Quotas::new([prefs.claude_limits, prefs.codex_limits]);
+                    let owner = cx.entity();
+                    let workspace_rail = cx.new(|cx| workspace::WorkspacePart::new(&owner, Phoenix::workspace_bar, cx));
+                    let terminal_surface = cx.new(|cx| workspace::WorkspacePart::new(&owner, |v, w, cx| v.surface(w, cx), cx));
                     let mut phoenix = Phoenix {
                         browser: None,
                         focus,
@@ -492,18 +499,23 @@ fn main() {
                         next: 0,
                         settings: false,
                         settings_tab: settings::SettingsTab::default(),
+                        settings_scroll: std::array::from_fn(|_| ScrollHandle::new()),
                         font_picker,
                         accent_pickers: None,
+                        workspace_rail,
+                        terminal_surface,
                         footer_popover: None,
                         quotas,
                         shells: None,
+                        settings_shell_survey: None,
                         notice,
                         update_notice: Default::default(),
                         size: Size(80, 24),
-                        composing: String::new(),
+                        composing: Default::default(),
                         project_pickers: HashMap::new(),
                         advance: 8.,
                         terminal_links: surface::TerminalLinks::default(),
+                        terminal_drag: None,
                         wheel: Default::default(),
                         terminal_frame: Vec::new(),
                     };

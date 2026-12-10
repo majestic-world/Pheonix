@@ -310,13 +310,27 @@ pub(crate) fn spawn_agent<'a>(
     job: &process::Job,
 ) -> Result<process::PipedChild> {
     ensure!(cwd.is_dir(), "Pasta indisponível: {}", cwd.display());
-    let executable = which::which(program).with_context(|| {
+    let executable = resolve_agent(program)?;
+    spawn_resolved_agent(args, &executable, cwd, job, || false)
+}
+
+pub(crate) fn resolve_agent(program: &OsStr) -> Result<PathBuf> {
+    which::which(program).with_context(|| {
         format!(
             "Executável não encontrado: {}. Confira Preferências → Agentes → Agentes e ferramentas.",
             program.to_string_lossy()
         )
-    })?;
-    job.spawn_chat(&executable, args, cwd)
+    })
+}
+
+pub(crate) fn spawn_resolved_agent<'a>(
+    args: impl IntoIterator<Item = &'a str>,
+    executable: &Path,
+    cwd: &Path,
+    job: &process::Job,
+    cancelled: impl Fn() -> bool,
+) -> Result<process::PipedChild> {
+    job.spawn_chat(executable, args, cwd, cancelled)
         .with_context(|| format!("Iniciar {}", executable.display()))
 }
 

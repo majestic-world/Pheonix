@@ -219,10 +219,10 @@ impl Tab {
 
     /// Only on a destructive action: the launcher can exit before the last worker in
     /// its job. An unavailable membership count is not permission to stop that tree.
-    fn session_to_stop(&self, cx: &App) -> Option<&'static str> {
+    fn sessions_to_stop<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = String> + 'a {
         self.session_jobs(cx)
-            .find(|(_, _, job, running)| *running || job.has_active_members().unwrap_or(true))
-            .map(|(_, tool, ..)| tool)
+            .filter(|(_, _, job, running)| *running || job.has_active_members().unwrap_or(true))
+            .map(|(id, tool, ..)| format!("{tool} #{id}"))
     }
 
     pub(crate) fn unsaved_path(&self, cx: &App) -> Option<&Path> {
@@ -278,7 +278,7 @@ impl Phoenix {
         let active = self.active;
         self.tabs.iter_mut().find(|t| t.id == active)?.as_terminal_mut()
     }
-    /// The session of the active terminal's focused pane: keys, pastes and links go there.
+    /// The session of the active terminal's focused pane: keys and pastes go there.
     pub(crate) fn session(&self) -> Option<&Session> {
         self.current_terminal().map(|terminal| &terminal.focused().session)
     }
@@ -287,11 +287,17 @@ impl Phoenix {
         self.tab_groups().flat_map(|(_, tabs)| tabs).filter_map(Tab::as_terminal).find_map(|t| t.pane(id))
     }
 
-    pub(crate) fn sync_terminal_focus(&mut self, window: &Window) {
+    pub(crate) fn sync_terminal_focus(&mut self, window: &Window, cx: &mut Context<Self>) {
         let next = (window.is_window_active() && self.focus.is_focused(window) && !self.settings && !self.launcher_open)
             .then(|| self.current_terminal().map(|terminal| terminal.focused().id))
             .flatten();
+        if self.terminal_drag.is_some_and(|drag| next.is_none()
+            || self.current_terminal().is_none_or(|terminal| terminal.pane(drag.pane()).is_none()))
+        {
+            self.terminal_drag = None;
+        }
         if next == self.focused_terminal { return; }
+        self.composing.cancel(window, cx);
         if let Some(old) = std::mem::replace(&mut self.focused_terminal, next)
             && let Some(pane) = self.find_pane(old)
         {
@@ -335,9 +341,9 @@ impl Phoenix {
     }
     pub(crate) fn sessions_to_stop<'a>(
         &'a self, cx: &'a App, includes: impl Fn(&Path) -> bool + 'a,
-    ) -> impl Iterator<Item = (&'a Path, &'static str)> + 'a {
+    ) -> impl Iterator<Item = (&'a Path, String)> + 'a {
         self.tab_groups().filter(move |(dir, _)| includes(dir)).flat_map(move |(dir, tabs)| {
-            tabs.iter().filter_map(move |tab| tab.session_to_stop(cx).map(|name| (dir, name)))
+            tabs.iter().flat_map(move |tab| tab.sessions_to_stop(cx).map(move |name| (dir, name)))
         })
     }
     pub(crate) fn active_chat(&self) -> Option<&Entity<ChatView>> {
@@ -484,7 +490,6 @@ impl Phoenix {
         self.browser = next_browser;
         self.launcher_open = false;
         self.settings = false;
-        self.composing.clear();
         self.notice.clear();
         if let Some(view) = self.active_chat().cloned() {
             view.update(cx, |chat, cx| chat.focus(w, cx));
@@ -495,18 +500,24 @@ impl Phoenix {
         } else {
             w.focus(if self.session().is_some() { &self.focus } else { &self.workspace_focus }, cx);
         }
-        self.sync_terminal_focus(w);
+        self.sync_terminal_focus(w, cx);
         cx.notify();
     }
     pub(crate) fn close_tab(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
         };
-        if let Some(tool) = tab.session_to_stop(cx) {
+        let sessions: Vec<_> = tab.sessions_to_stop(cx).collect();
+        if !sessions.is_empty() {
+            let (title, description, action) = if sessions.len() == 1 {
+                ("Fechar a sessão em execução?", format!("{} será encerrada em {}.", sessions[0], self.directory.display()), "Encerrar sessão")
+            } else {
+                ("Fechar as sessões em execução?", format!("Sessões que serão encerradas em {}:\n{}", self.directory.display(), sessions.join("\n")), "Encerrar sessões")
+            };
             confirm(
-                "Fechar a sessão em execução?",
-                &format!("{tool} #{id} será encerrado em {}.", self.directory.display()),
-                "Encerrar sessão",
+                title,
+                &description,
+                action,
                 true,
                 w,
                 cx,
@@ -552,15 +563,11 @@ impl Phoenix {
         let keep = (!matches!(which, Closing::All)).then_some(id);
         let mut losses = Vec::new();
         for tab in self.tabs.iter().filter(|t| ids.contains(&t.id)) {
-            if let Some(tool) = tab.session_to_stop(cx) {
-                losses.push(format!("{tool} #{} será encerrado", tab.id));
-                continue;
-            }
-            match &tab.content {
-                Content::File { title, view, .. } if view.read(cx).dirty() => {
-                    losses.push(format!("{title} tem alterações não salvas"))
-                }
-                _ => {}
+            losses.extend(tab.sessions_to_stop(cx).map(|session| format!("Sessão {session} será encerrada")));
+            if let Content::File { title, view, .. } = &tab.content
+                && view.read(cx).dirty()
+            {
+                losses.push(format!("{title} tem alterações não salvas"));
             }
         }
         if losses.is_empty() {

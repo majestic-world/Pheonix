@@ -1,6 +1,6 @@
-use super::Phoenix;
+use super::Pane;
 use alacritty_terminal::grid::Scroll;
-use gpui::{Bounds, Context, Pixels, Point, Window, fill, point, px, rgb, size};
+use gpui::{Bounds, Pixels, Point, Window, fill, point, px, rgb, size};
 
 /// Width kept free at the right of the grid for the scrollback thumb.
 pub(super) const GUTTER: f32 = 12.;
@@ -32,21 +32,11 @@ struct Shown {
 pub(crate) struct TerminalScrollbar {
     /// What the last frame painted; absent without scrollback.
     shown: Option<Shown>,
-    /// Pointer distance below the thumb top while the thumb is dragged.
-    grab: Option<f32>,
 }
 
 impl TerminalScrollbar {
     pub(super) fn hide(&mut self) {
         self.shown = None;
-    }
-
-    pub(super) fn dragging(&self) -> bool {
-        self.grab.is_some()
-    }
-
-    pub(super) fn release(&mut self) {
-        self.grab = None;
     }
 
     /// Paint the thumb in the gutter at the right of `bounds`, as Orca's terminal shows it.
@@ -65,47 +55,26 @@ impl TerminalScrollbar {
         let thumb = Bounds::new(point(x, track.origin.y + px(top)), size(px(THUMB_WIDTH), px(height)));
         w.paint_quad(fill(thumb, rgb(color)).corner_radii(px(THUMB_WIDTH / 2.)));
     }
-}
 
-impl Phoenix {
-    pub(super) fn scrollbar_dragging(&self) -> bool {
-        self.current_terminal().is_some_and(|t| t.focused().scrollbar.dragging())
-    }
-
-    pub(super) fn release_scrollbar(&mut self) {
-        if let Some(terminal) = self.current_terminal_mut() {
-            terminal.focused_mut().scrollbar.release();
-        }
-    }
-
-    /// Start dragging the focused pane's thumb when `p` lands in its gutter; a press on the
-    /// bare track first centers the thumb there. Returns whether the scrollbar took the press.
-    pub(super) fn press_scrollbar(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        let Some(terminal) = self.current_terminal_mut() else { return false };
-        let scrollbar = &mut terminal.focused_mut().scrollbar;
-        let Some(shown) = scrollbar.shown else { return false };
-        if !shown.track.contains(&p) {
-            return false;
-        }
+    /// Return the pointer's distance below the thumb top, centering it on track presses.
+    pub(super) fn grab(&self, p: Point<Pixels>) -> Option<f32> {
+        let shown = self.shown.filter(|shown| shown.track.contains(&p))?;
         let y = f32::from(p.y - shown.track.origin.y);
         let on_thumb = (shown.top..shown.top + shown.height).contains(&y);
-        scrollbar.grab = Some(if on_thumb { y - shown.top } else { shown.height / 2. });
-        self.drag_scrollbar(p, cx);
-        true
+        Some(if on_thumb { y - shown.top } else { shown.height / 2. })
     }
+}
 
-    pub(super) fn drag_scrollbar(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
-        let Some(pane) = self.current_terminal().map(|t| t.focused()) else { return };
-        let (Some(shown), Some(grab)) = (pane.scrollbar.shown, pane.scrollbar.grab) else { return };
-        let top = f32::from(p.y - shown.track.origin.y) - grab;
-        let Some(target) = offset_at(f32::from(shown.track.size.height), shown.height, shown.history, top) else { return };
-        let mut t = pane.session.grid.lock().unwrap();
-        let current = t.grid().display_offset();
-        if target != current {
-            t.scroll_display(Scroll::Delta(target as i32 - current as i32));
-            cx.notify();
-        }
-    }
+/// Scroll the pane that captured this pointer, not whichever one now has focus.
+pub(super) fn drag(pane: &Pane, p: Point<Pixels>, grab: f32) -> bool {
+    let Some(shown) = pane.scrollbar.shown else { return false };
+    let top = f32::from(p.y - shown.track.origin.y) - grab;
+    let Some(target) = offset_at(f32::from(shown.track.size.height), shown.height, shown.history, top) else { return false };
+    let mut t = pane.session.grid.lock().unwrap();
+    let current = t.grid().display_offset();
+    if target == current { return false; }
+    t.scroll_display(Scroll::Delta(target as i32 - current as i32));
+    true
 }
 
 #[cfg(test)]

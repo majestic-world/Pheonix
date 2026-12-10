@@ -115,8 +115,10 @@ impl Job {
         HANDLE(self.handle.as_raw_handle())
     }
 
-    fn create_suspended_chat<'a>(&self, exe: &Path, args: impl IntoIterator<Item = &'a str>, cwd: &Path)
-        -> Result<(PipedChild, OwnedHandle)>
+    fn create_suspended_chat<'a>(
+        &self, exe: &Path, args: impl IntoIterator<Item = &'a str>, cwd: &Path,
+        cancelled: &impl Fn() -> bool,
+    ) -> Result<(PipedChild, OwnedHandle)>
     {
         let mut launch = Launch::new(exe, args, cwd, None)?;
         let (input, stdin) = pipe()?;
@@ -131,19 +133,23 @@ impl Job {
             for handle in handles {
                 unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT)? };
             }
+            ensure!(!cancelled(), "A sessão já foi encerrada.");
             launch.create(self, Startup::Pipes(&handles))?
         };
         Ok((PipedChild { child, stdin, stdout, stderr }, thread))
     }
 
-    pub(super) fn spawn_chat<'a>(&self, exe: &Path, args: impl IntoIterator<Item = &'a str>, cwd: &Path) -> Result<PipedChild> {
-        ensure!(!*self.stopped.lock().unwrap(), "A sessão já foi encerrada.");
-        let (child, thread) = self.create_suspended_chat(exe, args, cwd)?;
+    pub(super) fn spawn_chat<'a>(
+        &self, exe: &Path, args: impl IntoIterator<Item = &'a str>, cwd: &Path,
+        cancelled: impl Fn() -> bool,
+    ) -> Result<PipedChild> {
+        ensure!(!cancelled() && !*self.stopped.lock().unwrap(), "A sessão já foi encerrada.");
+        let (child, thread) = self.create_suspended_chat(exe, args, cwd, &cancelled)?;
         // Creation (including on a network filesystem) never holds the tab's stop lock.
         // The child is already in the job even if Phoenix exits before this point.
         let start = || -> Result<()> {
             let stopped = self.stopped.lock().unwrap();
-            ensure!(!*stopped, "A sessão já foi encerrada.");
+            ensure!(!*stopped && !cancelled(), "A sessão já foi encerrada.");
             let previous = unsafe { ResumeThread(HANDLE(thread.as_raw_handle())) };
             if previous == u32::MAX { return Err(io::Error::last_os_error()).context("Retomar o agente"); }
             ensure!(previous == 1, "Não foi possível iniciar o agente.");
@@ -379,7 +385,7 @@ mod tests {
         let folder = tempfile::tempdir().unwrap();
         let job = Job::new().unwrap();
         let (agent, _thread) = job.create_suspended_chat(&env::current_exe().unwrap(),
-            ["--list", "no-matching-tests"], folder.path()).unwrap();
+            ["--list", "no-matching-tests"], folder.path(), &|| false).unwrap();
         assert_eq!(agent.child.wait_for(0).unwrap(), None);
         drop(job);
         let exited = agent.child.wait_for(5000);

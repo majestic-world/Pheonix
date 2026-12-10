@@ -7,7 +7,7 @@ use std::time::{Duration, SystemTime};
 fn talk(replies: Vec<Option<Value>>) -> (Outcome, Vec<Value>) {
     let mut sent = Vec::new();
     let lines = replies.into_iter().map(|reply| reply.map(|v| v.to_string()));
-    let outcome = exchange(lines, &mut sent);
+    let outcome = exchange(lines, |frame| send(&mut sent, frame));
     let frames = String::from_utf8(sent).unwrap().lines().map(|l| serde_json::from_str(l).unwrap()).collect();
     (outcome, frames)
 }
@@ -53,6 +53,33 @@ fn a_weekly_only_plan_is_never_labelled_as_the_five_hour_window() {
 }
 
 #[test]
+fn a_live_update_keeps_valid_windows_beside_a_malformed_slot() {
+    let snapshot = json!({
+        "primary":{"usedPercent":25,"windowDurationMins":"300"},
+        "secondary":{"usedPercent":40,"windowDurationMins":10080}
+    });
+    assert_eq!(reading(&snapshot).windows, [
+        Window { kind: WindowKind::Weekly, used: 40., resets_at: None },
+    ]);
+}
+
+#[test]
+fn an_invalid_renewal_preserves_the_window_without_a_date() {
+    for reset in [json!(u64::MAX), json!("1796917535")] {
+        let (outcome, _) = talk(vec![
+            Some(json!({"id":1,"result":{}})),
+            Some(chatgpt()),
+            Some(json!({"id":3,"result":{"rateLimits":{
+                "primary":{"usedPercent":32,"windowDurationMins":300,"resetsAt":reset}
+            }}})),
+        ]);
+        assert_eq!(outcome, Outcome::Ready(Reading { plan: Some("Plus".into()), windows: vec![
+            Window { kind: WindowKind::FiveHour, used: 32., resets_at: None },
+        ] }));
+    }
+}
+
+#[test]
 fn missing_or_foreign_logins_explain_why_there_are_no_limits() {
     let signed_out = json!({"id":2,"result":{"account":null,"requiresOpenaiAuth":true}});
     assert!(matches!(talk(vec![Some(json!({"id":1,"result":{}})), Some(signed_out)]).0, Outcome::SignedOut(_)));
@@ -63,6 +90,56 @@ fn missing_or_foreign_logins_explain_why_there_are_no_limits() {
     assert!(matches!(talk(vec![Some(json!({"id":1,"result":{}})), Some(chatgpt()), Some(rejected)]).0, Outcome::SignedOut(_)));
     let coded = json!({"id":3,"error":{"code":-32600,"message":"not allowed"}});
     assert!(matches!(talk(vec![Some(json!({"id":1,"result":{}})), Some(chatgpt()), Some(coded)]).0, Outcome::SignedOut(_)));
+}
+
+#[test]
+fn malformed_rpc_replies_are_failures_not_missing_logins_or_empty_readings() {
+    let init = || Some(json!({"id":1,"result":{}}));
+    for replies in [
+        vec![Some(json!({"id":1}))],
+        vec![Some(json!({"id":1,"result":null}))],
+        vec![init(), Some(json!({"id":2}))],
+        vec![init(), Some(json!({"id":2,"result":{}}))],
+        vec![init(), Some(json!({"id":2,"result":{"account":{}}}))],
+        vec![init(), Some(json!({"id":2,"result":{"account":{"type":false}}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"result":[]}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"result":{}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"result":{"rateLimits":null}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"result":{"rateLimits":{"primary":"bad"}}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"result":{"rateLimits":{"secondary":{}}}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"result":{"rateLimits":{
+            "primary":{"usedPercent":25,"windowDurationMins":"300"},
+            "secondary":{"usedPercent":40,"windowDurationMins":10080}
+        }}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"result":{"rateLimits":{
+            "secondary":{"usedPercent":25,"windowDurationMins":0.5}
+        }}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"result":{"rateLimits":{
+            "secondary":{"usedPercent":25,"windowDurationMins":4_294_967_296_u64}
+        }}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"error":{"code":-32600}}))],
+        vec![init(), Some(chatgpt()), Some(json!({"id":3,"error":{"code":-32600,"message":"not allowed"},"result":{}}))],
+    ] {
+        let (outcome, _) = talk(replies);
+        assert!(matches!(&outcome, Outcome::Failed { message, .. } if message.contains("Resposta inesperada")), "{outcome:?}");
+    }
+}
+
+#[test]
+fn a_valid_reply_with_no_windows_still_confirms_the_account_plan() {
+    for rate_limits in [
+        json!({}),
+        json!({"primary":null,"secondary":null}),
+        json!({"primary":{"usedPercent":25},"secondary":{"usedPercent":40,"windowDurationMins":null}}),
+    ] {
+        let (outcome, _) = talk(vec![
+            Some(json!({"id":1,"result":{}})),
+            Some(chatgpt()),
+            Some(json!({"id":3,"result":{"rateLimits":rate_limits}})),
+        ]);
+        assert_eq!(outcome, Outcome::Ready(Reading { plan: Some("Plus".into()), windows: Vec::new() }));
+    }
 }
 
 #[test]

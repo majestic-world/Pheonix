@@ -30,6 +30,24 @@ fn the_usage_reply_reads_percentages_and_only_named_model_windows() {
 }
 
 #[test]
+fn renewal_dates_must_be_real_calendar_instants() {
+    for invalid in ["2026-02-29T00:00:00Z", "2024-04-31T00:00:00Z", "2024-02-29T+0:00:00Z",
+        "2024-02-29T00:00:00+24:00", "2024-02-29T00:00:00+00:60", "2024-02-29T00:00:00.Z"] {
+        let body = json!({
+            "five_hour":{"utilization":12,"resets_at":invalid},
+            "seven_day":{"utilization":31,"resets_at":"2024-02-29T01:00:00+01:00"},
+        }).to_string();
+        let Outcome::Ready(reading) = interpret(200, None, body.as_bytes(), at(NOW).unwrap()) else {
+            panic!("calendar errors must not discard valid utilization");
+        };
+        assert_eq!(reading.windows[0].resets_at, None, "{invalid}");
+        assert_eq!(reading.windows[1].resets_at, at(1_709_164_800));
+    }
+    let reading = live(&json!({"rateLimitType":"five_hour","utilization":0.12,"resetsAt":u64::MAX})).unwrap();
+    assert_eq!(reading.windows[0].resets_at, None);
+}
+
+#[test]
 fn refusals_map_to_states_and_honour_the_requested_wait() {
     let now = at(NOW).unwrap();
     assert!(matches!(interpret(401, None, b"", now), Outcome::SignedOut(Some(_))));
@@ -38,7 +56,19 @@ fn refusals_map_to_states_and_honour_the_requested_wait() {
         (Some("120"), 120),
         (Some("Thu, 10 Dec 2026 11:00:00 GMT"), 30 * 60),
         (Some("Thu, 10 Dec 2026 10:00:00 GMT"), 0),
-        (Some("Thu, 01 Jan 1960 00:00:00 GMT"), 0),
+        (Some("Fri, 01 Jan 1960 00:00:00 GMT"), 0),
+        (Some("Mon, 29 Feb 1960 00:00:00 GMT"), 0),
+        (Some("Tue, 29 Feb 2000 00:00:00 GMT"), 0),
+        (Some("Sat, 31 Dec 2016 23:59:60 GMT"), 0),
+        (Some("Sun, 31 Dec 2016 23:59:60 GMT"), 15 * 60),
+        (Some("Sat, 31 Dec 2016 23:58:60 GMT"), 15 * 60),
+        (Some("Thu, 01 Jan 1960 00:00:00 GMT"), 15 * 60),
+        (Some("Thu, 29 Feb 1900 00:00:00 GMT"), 15 * 60),
+        (Some("Fri, 31 Apr 2026 00:00:00 GMT"), 15 * 60),
+        (Some("Thu 10 Dec 2026 10:00:00 GMT"), 15 * 60),
+        (Some("Thu,  10 Dec 2026 10:00:00 GMT"), 15 * 60),
+        (Some("+120"), 15 * 60),
+        (Some("18446744073709551615"), u64::MAX),
         (Some("Fri, 01 Jan 1960 99:00:00 GMT"), 15 * 60),
         (Some("Thu, 10 Dec 99999999999999999 10:00:00 GMT"), 15 * 60),
         (Some("Thu, 10 Dec 2026 10:00 GMT"), 15 * 60),
@@ -79,25 +109,38 @@ fn the_claude_code_login_is_read_with_its_plan_account_and_expiry() {
     assert!(!format!("{found:?}").contains("secret"), "the token never shows in diagnostics");
 }
 
+#[cfg(windows)]
+#[test]
+fn an_unrepresentable_claude_code_expiry_cannot_be_used_as_a_login_without_expiry() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join(".credentials.json");
+    fs::write(&file, json!({"claudeAiOauth":{"accessToken":"fixture","expiresAt":u64::MAX}}).to_string()).unwrap();
+    assert!(claude_code(dir.path()).is_none());
+    fs::write(file, json!({"claudeAiOauth":{"accessToken":"fixture"}}).to_string()).unwrap();
+    assert!(claude_code(dir.path()).is_some());
+}
+
 #[test]
 fn an_expired_claude_code_login_falls_back_to_the_oh_my_pi_login() {
     let now = at(1_800_000_000).unwrap();
     let fresh = || login("cc", 1_800_000_600, Some("Max"), Some("acc-1"));
-    let chosen = choose(Some(fresh()), || panic!("Oh My Pi is read only when needed"), now).unwrap();
+    let (chosen, fallback) = choose(Some(fresh()), || panic!("Oh My Pi is read only when needed"), now).unwrap();
     assert_eq!(chosen.token.0, "cc");
+    assert!(!fallback);
 
     let expired = || login("cc", 1_799_999_999, Some("Max"), Some("acc-1"));
-    let chosen = choose(Some(expired()), || vec![login("omp", 1_800_003_600, None, Some("acc-1"))], now).unwrap();
+    let (chosen, fallback) = choose(Some(expired()), || Ok(vec![login("omp", 1_800_003_600, None, Some("acc-1"))]), now).unwrap();
     assert_eq!((chosen.token.0.as_str(), chosen.plan.as_deref()), ("omp", Some("Max")), "same account keeps the plan");
-    let chosen = choose(Some(expired()), || vec![login("other", 1_800_003_600, None, Some("acc-2"))], now).unwrap();
+    assert!(fallback);
+    let (chosen, _) = choose(Some(expired()), || Ok(vec![login("other", 1_800_003_600, None, Some("acc-2"))]), now).unwrap();
     assert_eq!((chosen.token.0.as_str(), chosen.plan), ("other", None), "another account's plan is unknown");
-    let chosen = choose(None, || vec![
+    let (chosen, _) = choose(None, || Ok(vec![
         login("stale", 1_799_000_000, None, None), login("live", 1_800_003_600, None, None),
-    ], now).unwrap();
+    ]), now).unwrap();
     assert_eq!(chosen.token.0, "live", "only a login that has not expired");
 
-    assert!(matches!(&choose(Some(expired()), Vec::new, now), Err(Outcome::SignedOut(Some(hint))) if hint.contains("Claude Code")));
-    assert!(matches!(choose(None, Vec::new, now), Err(Outcome::SignedOut(None))));
+    assert!(matches!(&choose(Some(expired()), || Ok(Vec::new()), now), Err(Outcome::SignedOut(Some(hint))) if hint.contains("Claude Code")));
+    assert!(matches!(choose(None, || Ok(Vec::new()), now), Err(Outcome::SignedOut(None))));
 }
 
 #[test]
@@ -120,6 +163,8 @@ fn the_oh_my_pi_logins_are_its_usable_anthropic_oauth_rows_newest_first() {
     row("anthropic", "api_key", json!({"key":"sk"}), None, None, 5);
     row("openai-codex", "oauth", oauth("codex"), None, None, 6);
     row("anthropic", "oauth", json!({"refresh":"r"}), None, None, 7);
+    #[cfg(windows)]
+    row("anthropic", "oauth", json!({"access":"overflow","expires":u64::MAX}), None, None, 8);
     drop(db);
     let logins = omp(dir.path());
     let tokens: Vec<_> = logins.iter().map(|l| l.token.0.as_str()).collect();
@@ -130,10 +175,13 @@ fn the_oh_my_pi_logins_are_its_usable_anthropic_oauth_rows_newest_first() {
 
 #[test]
 fn the_login_folders_follow_their_environment_variables() {
+    let cwd = Path::new("C:\\projetos\\app");
     let profile = || Some("C:\\Users\\Ana".into());
-    assert_eq!(config_dir(Some("D:\\perfis\\claude".into()), profile(), ".claude"),
-        Some(std::path::PathBuf::from("D:\\perfis\\claude")));
-    assert_eq!(config_dir(None, profile(), ".claude"), Some(std::path::PathBuf::from("C:\\Users\\Ana\\.claude")));
-    assert_eq!(config_dir(None, profile(), ".omp\\agent"), Some(std::path::PathBuf::from("C:\\Users\\Ana\\.omp\\agent")));
-    assert_eq!(config_dir(Some("".into()), None, ".claude"), None);
+    assert_eq!(config_dir(cwd, Some("D:\\perfis\\claude".into()), profile(), ".claude"),
+        Some(PathBuf::from("D:\\perfis\\claude")));
+    assert_eq!(config_dir(cwd, Some("login\\claude".into()), profile(), ".claude"), Some(cwd.join("login\\claude")));
+    assert_eq!(config_dir(cwd, Some("login\\omp".into()), profile(), ".omp\\agent"), Some(cwd.join("login\\omp")));
+    assert_eq!(config_dir(cwd, None, profile(), ".claude"), Some(PathBuf::from("C:\\Users\\Ana\\.claude")));
+    assert_eq!(config_dir(cwd, None, profile(), ".omp\\agent"), Some(PathBuf::from("C:\\Users\\Ana\\.omp\\agent")));
+    assert_eq!(config_dir(cwd, Some("".into()), None, ".claude"), None);
 }

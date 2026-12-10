@@ -1,7 +1,7 @@
 use super::{HEIGHT, Phoenix, viewport_cell};
-use crate::tabs::Tab;
+use crate::panes::Pane;
 use alacritty_terminal::{grid::{Dimensions, Scroll}, term::TermMode};
-use gpui::{Context, Modifiers, ScrollDelta, ScrollEvent, Window};
+use gpui::{Context, Modifiers, ScrollDelta, ScrollEvent};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Route {
@@ -92,13 +92,14 @@ impl WheelAccumulator {
 
 impl Phoenix {
     /// The wheel scrolls the pane under the pointer, focused or not.
-    pub(super) fn scroll_terminal(&mut self, id: u64, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let active = self.active;
-        let tab = self.tabs.iter().find(|tab| tab.id == active);
-        let Some(pane) = tab.and_then(Tab::as_terminal).and_then(|t| t.pane(id)) else { return };
-        let session = &pane.session;
+    pub(super) fn scroll_terminal(&mut self, id: u64, event: &ScrollEvent, cx: &mut Context<Self>) {
+        let Some(pane) = self.tabs.iter().find(|tab| tab.id == self.active)
+            .and_then(|tab| tab.as_terminal()).and_then(|terminal| terminal.pane(id)) else { return };
+        let Pane { session, grid, tool, .. } = pane;
+        // Trackpad fragments below one row still belong to this pane, not the outer viewport.
+        cx.stop_propagation();
         let mut term = session.grid.lock().unwrap();
-        let route = Route::for_mode(*term.mode(), event.modifiers.shift, pane.tool == "Oh My Pi");
+        let route = Route::for_mode(*term.mode(), event.modifiers.shift, *tool == "Oh My Pi");
         let lines = self.wheel.lines(id, route, event, term.screen_lines());
         if lines == 0 { return; }
         if route == Route::Local {
@@ -106,11 +107,11 @@ impl Phoenix {
             term.scroll_display(Scroll::Delta(lines));
             if term.grid().display_offset() != offset { cx.notify(); }
         } else {
-            let cell = viewport_cell(event.position, pane.origin, self.advance, term.columns(), term.screen_lines());
+            // A wheel tick over the header or margins reports the nearest actual grid cell.
+            let cell = viewport_cell(event.position, grid.origin, self.advance, term.columns(), term.screen_lines());
             drop(term); // send follows the live cursor and takes the grid lock itself.
             session.send(route.bytes(lines, cell.column.0 + 1, cell.line + 1, event.modifiers));
         }
-        cx.stop_propagation();
     }
 }
 
@@ -130,6 +131,19 @@ mod tests {
             assert_eq!(route.bytes(-1, 1, 1, Default::default()), b"\x1b[<65;1;1M");
             assert_eq!(Route::for_mode(screen | mouse, true, true), Route::Local);
         }
+    }
+
+    #[test]
+    fn wheel_reports_clamp_header_and_margin_to_the_nearest_grid_cell() {
+        let origin = point(px(50.), px(40.));
+        let route = Route::Sgr;
+        let wheel = |position| {
+            let cell = viewport_cell(position, origin, 8., 8, 3);
+            route.bytes(1, cell.column.0 + 1, cell.line + 1, Default::default())
+        };
+        assert_eq!(wheel(point(px(69.), px(10.))), b"\x1b[<64;3;1M");
+        assert_eq!(wheel(point(px(49.), px(65.))), b"\x1b[<64;1;2M");
+        assert_eq!(wheel(point(px(124.), px(102.))), b"\x1b[<64;8;3M");
     }
 
     #[test]

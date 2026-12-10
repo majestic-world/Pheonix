@@ -12,11 +12,13 @@ use crate::{
     quota::Provider,
 };
 use gpui::{prelude::*, *};
+use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::{
     color_picker::{ColorPickerState, ColorSelect},
     scroll::ScrollableElement,
 };
 use rfd::AsyncFileDialog;
+use std::fs;
 
 const INSTALL_URL: &str =
     "https://learn.microsoft.com/powershell/scripting/install/installing-powershell-on-windows";
@@ -137,22 +139,38 @@ fn preference_switch(
 
 impl Phoenix {
     pub fn open_settings(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if !self.settings {
+            // Dropping the UI task prevents an older survey from updating a new opening.
+            self.settings_shell_survey = None;
+            self.shells = None;
+        }
         self.settings = true;
         self.launcher_open = false;
         w.focus(&self.workspace_focus, cx);
         self.prepare_font_picker(w, cx);
         self.sync_accent_picker(w, cx);
-        self.shells = None;
+        self.survey_settings_shells(cx);
+        cx.notify();
+    }
+
+    fn survey_settings_shells(&mut self, cx: &mut Context<Self>) {
+        if self.settings_tab != SettingsTab::Terminal
+            || self.shells.is_some()
+            || self.settings_shell_survey.is_some()
+        {
+            return;
+        }
         let task = cx.background_spawn(async { shell::survey() });
-        cx.spawn(async move |this, cx| {
+        self.settings_shell_survey = Some(cx.spawn(async move |this, cx| {
             let found = task.await;
             let _ = this.update(cx, |v, cx| {
-                v.shells = Some(found);
-                cx.notify();
+                v.settings_shell_survey = None;
+                if v.settings {
+                    v.shells = Some(found);
+                    cx.notify();
+                }
             });
-        })
-        .detach();
-        cx.notify();
+        }));
     }
 
     fn agent_mode_card(&self, cx: &Context<Self>) -> Div {
@@ -626,6 +644,7 @@ impl Phoenix {
                     .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
                     .on_click(cx.listener(move |v, _, _, cx| {
                         v.settings_tab = tab;
+                        v.survey_settings_shells(cx);
                         cx.notify();
                     }))
                     .child(svg().path(tab.icon()).size(px(14.)).flex_none()
@@ -641,11 +660,15 @@ impl Phoenix {
                         .child(div().text_size(px(13.)).text_color(rgb(p.muted))
                             .child("Salvas automaticamente nos dados do Phoenix, em AppData."))
                         .child(action("settings-folder", "Abrir pasta", cx.listener(move |v, _, _, cx| {
-                            let folder = path.parent().unwrap_or(&path);
-                            if let Err(e) = crate::files::reveal(folder, false) {
-                                v.notice = format!("Não foi possível abrir o Explorador: {e}");
-                                cx.notify();
+                            let folder = path.parent().expect("preferences path has a profile directory");
+                            if let Err(error) = fs::create_dir_all(folder) {
+                                v.notice = format!("Não foi possível criar a pasta das preferências: {error}");
+                            } else if let Err(error) = crate::files::reveal(folder, false) {
+                                v.notice = format!("Não foi possível abrir o Explorador: {error}");
+                            } else {
+                                return;
                             }
+                            cx.notify();
                         }))),
                     Err(error) => div().text_size(px(13.)).text_color(rgb(p.muted))
                         .child(format!("Preferências indisponíveis: {error:#}")),
@@ -670,12 +693,15 @@ impl Phoenix {
                 .when_some(self.accent_pickers.as_ref(), |d, pickers| d.child(self.accent_settings(pickers, cx)))
                 .child(self.font_settings(cx)),
         };
+        let scroll = &self.settings_scroll[current as usize];
         div().id("settings-page").role(Role::Group).aria_label("Preferências")
             .flex_1().min_h_0().flex().flex_col()
             .child(header)
-            // Each section keeps its own scroll position.
             .child(div().id(("settings-section", current as usize)).role(Role::TabPanel).aria_label(current.label())
-                .flex_1().min_h_0().overflow_y_scrollbar().child(cards))
+                .relative().flex_1().min_h_0()
+                .child(div().id("settings-section-scroll").size_full()
+                    .overflow_y_scroll().lock_scroll_axis().track_scroll(scroll).child(cards))
+                .vertical_scrollbar(scroll))
     }
 }
 
