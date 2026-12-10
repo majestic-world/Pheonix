@@ -896,6 +896,8 @@ impl Phoenix {
                 .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
                 .child(svg().path(path).size(px(13.)).text_color(rgb(p.muted)))
         };
+        // Focus reads in the header alone, like the selected tab: a lit header and title,
+        // while the other panes fade their header back into the panel.
         let header = div()
             .h(px(26.))
             .flex_none()
@@ -905,10 +907,12 @@ impl Phoenix {
             .pl(px(8.))
             .pr(px(3.))
             .text_size(px(12.))
-            .bg(rgb(if focused { p.selected } else { p.raised }))
+            .border_b_1()
+            .border_color(rgb(p.line))
+            .bg(rgb(if focused { p.selected } else { p.panel }))
             .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| v.focus_pane(id, w, cx)))
-            .child(logo)
-            .child(div().min_w_0().truncate().text_color(rgb(if focused { p.text } else { p.muted })).child(pane.tool))
+            .child(div().flex_none().flex().when(!focused, |d| d.opacity(0.5)).child(logo))
+            .child(div().min_w_0().truncate().text_color(rgb(if focused { p.text } else { p.faint })).child(pane.tool))
             .child(div().flex_none().text_color(rgb(p.faint)).child(format!("#{id}")))
             .when(!pane.session.running(), |d| d.child(div().flex_none().text_color(rgb(p.faint)).child("encerrada")))
             .child(div().flex_1())
@@ -936,7 +940,7 @@ impl Phoenix {
             .overflow_hidden()
             .rounded(px(6.))
             .border_1()
-            .border_color(rgb(if focused { p.accent } else { p.line }))
+            .border_color(rgb(p.line))
             .child(header)
             .child(div().flex_1().min_h_0().flex().p(px(4.)).child(self.grid(id, focused, false, cx)))
     }
