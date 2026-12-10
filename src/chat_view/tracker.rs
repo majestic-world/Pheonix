@@ -1,10 +1,11 @@
 use crate::{chat::{PlanItem, WorkerUpdate, WorkState}, theme::*};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{scroll::Scrollbar, tooltip::Tooltip};
-use std::{collections::HashMap, ops::Range};
+use std::{collections::HashMap, ops::Range, time::{Duration, Instant}};
 
 const HEADER: f32 = 26.;
 const ROW: f32 = 22.;
+const OMP_PLAN_LINGER: Duration = Duration::from_secs(60);
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Section { Plan, Workers }
@@ -37,6 +38,7 @@ fn status(state: WorkState) -> (&'static str, u32) {
 #[derive(Default)]
 pub(super) struct Tracker {
     plan: Vec<Row>,
+    plan_until: Option<Instant>,
     completed: usize,
     workers: Vec<Row>,
     by_id: HashMap<String, usize>,
@@ -50,16 +52,35 @@ pub(super) struct Tracker {
 }
 
 impl Tracker {
-    pub(super) fn is_empty(&self) -> bool { self.plan.is_empty() && self.workers.is_empty() }
+    pub(super) fn is_empty(&self, now: Instant) -> bool {
+        self.plan_len(now) == 0 && self.workers.is_empty()
+    }
 
-    pub(super) fn replace_plan(&mut self, plan: Vec<PlanItem>) {
+    pub(super) fn replace_plan(&mut self, plan: Vec<PlanItem>, is_omp: bool, now: Instant) -> bool {
+        // A repeated snapshot must neither restart the timer nor reveal an expired plan.
+        if self.plan.len() == plan.len()
+            && self.plan.iter().zip(&plan).all(|(row, item)| row.state == item.state && row.title.as_ref() == item.title)
+        {
+            return false;
+        }
         let previous = self.plan.iter().position(|r| r.state == WorkState::Running);
         self.completed = plan.iter().filter(|i| i.state == WorkState::Done).count();
+        // Omp considers both completed and abandoned tasks closed.
+        self.plan_until = (is_omp && !plan.is_empty()
+            && plan.iter().all(|i| matches!(i.state, WorkState::Done | WorkState::Cancelled)))
+            .then(|| now + OMP_PLAN_LINGER);
         self.plan = plan.into_iter().map(|i| Row { title: i.title.into(), detail: None, state: i.state }).collect();
         let current = self.plan.iter().position(|r| r.state == WorkState::Running);
         if current != previous && let Some(i) = current {
             self.plan_scroll.scroll_to_item(i, ScrollStrategy::Nearest);
         }
+        true
+    }
+
+    pub(super) fn plan_until(&self) -> Option<Instant> { self.plan_until }
+
+    fn plan_len(&self, now: Instant) -> usize {
+        if self.plan_until.is_some_and(|until| now >= until) { 0 } else { self.plan.len() }
     }
 
     pub(super) fn update_worker(&mut self, update: WorkerUpdate) {
@@ -99,22 +120,22 @@ impl Tracker {
         self.running = 0;
     }
 
-    fn size(&self, section: Section) -> (usize, bool) {
+    fn size(&self, section: Section, now: Instant) -> (usize, bool) {
         match section {
-            Section::Plan => (self.plan.len(), self.plan_folded),
+            Section::Plan => (self.plan_len(now), self.plan_folded),
             Section::Workers => (self.workers.len(), self.workers_folded),
         }
     }
 
-    fn visible_rows(&self, section: Section, w: &Window) -> usize {
-        let (count, folded) = self.size(section);
+    fn visible_rows(&self, section: Section, now: Instant, w: &Window) -> usize {
+        let (count, folded) = self.size(section, now);
         if folded { return 0; }
         let budget: usize = if w.viewport_size().height < px(480.) { 2 } else { 5 };
         let (other, share) = match section {
             Section::Plan => (Section::Workers, budget / 2),
             Section::Workers => (Section::Plan, budget.div_ceil(2)),
         };
-        let (other_count, other_folded) = self.size(other);
+        let (other_count, other_folded) = self.size(other, now);
         count.min(budget - if other_folded { 0 } else { other_count.min(share) })
     }
 
@@ -144,8 +165,8 @@ impl Tracker {
             .tooltip(move |w, cx| Tooltip::new(full.clone()).build(w, cx))
     }
 
-    fn section(&self, section: Section, w: &Window, cx: &Context<Self>) -> Div {
-        let (count, folded) = self.size(section);
+    fn section(&self, section: Section, now: Instant, w: &Window, cx: &Context<Self>) -> Div {
+        let (count, folded) = self.size(section, now);
         let title = section.title();
         let summary = match section {
             Section::Plan => format!("{}/{count}", self.completed),
@@ -165,7 +186,7 @@ impl Tracker {
             .child(div().text_size(px(12.)).text_color(rgb(if section == Section::Workers && self.running > 0 { palette().accent } else { palette().muted })).child(summary));
         div().w_full().min_w_0().flex().flex_col().child(header).when(!folded, |d| {
             let handle = match section { Section::Plan => &self.plan_scroll, Section::Workers => &self.workers_scroll };
-            let visible = self.visible_rows(section, w);
+            let visible = self.visible_rows(section, now, w);
             d.child(div().relative().ml(px(5.)).min_w_0().child(uniform_list(("tracking-list", section as usize), count,
                 cx.processor(move |t, range: Range<usize>, _, _| range.map(|i| t.row(section, i)).collect()))
                 .h(px(ROW * visible as f32)).w_full().track_scroll(handle)).when(count > visible, |d| d.child(Scrollbar::vertical(handle))))
@@ -175,9 +196,10 @@ impl Tracker {
 
 impl Render for Tracker {
     fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let now = Instant::now();
         div().w_full().min_w_0().flex().flex_col().overflow_hidden()
-            .when(!self.plan.is_empty(), |d| d.child(self.section(Section::Plan, w, cx)))
-            .when(!self.workers.is_empty(), |d| d.child(self.section(Section::Workers, w, cx)))
+            .when(self.plan_len(now) != 0, |d| d.child(self.section(Section::Plan, now, w, cx)))
+            .when(!self.workers.is_empty(), |d| d.child(self.section(Section::Workers, now, w, cx)))
     }
 }
 
@@ -185,14 +207,52 @@ impl Render for Tracker {
 mod tests {
     use super::Tracker;
     use crate::chat::{PlanItem, WorkState::*, WorkerUpdate};
+    use std::time::{Duration, Instant};
 
     #[test]
     fn plan_replaces_instead_of_accumulating_and_empty_clears() {
         let mut t = Tracker::default();
-        for state in [Running, Done] { t.replace_plan(vec![PlanItem { title: "Review".into(), state }]); }
+        let now = Instant::now();
+        for state in [Running, Done] {
+            t.replace_plan(vec![PlanItem { title: "Review".into(), state }], false, now);
+        }
         assert_eq!((t.completed, t.plan.len()), (1, 1));
-        t.replace_plan(vec![]);
-        assert!(t.is_empty());
+        t.replace_plan(vec![], false, now);
+        assert!(t.is_empty(now));
+    }
+
+    #[test]
+    fn closed_omp_plan_expires_without_hiding_workers_or_reappearing_on_refresh() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let closed = || vec![
+            PlanItem { title: "Review".into(), state: Done },
+            PlanItem { title: "Optional check".into(), state: Cancelled },
+        ];
+        t.replace_plan(closed(), true, start);
+        t.update_worker(WorkerUpdate { id: "audit".into(), name: None, detail: None, state: Running });
+        let expiry = start + Duration::from_secs(60);
+        let just_before = expiry - Duration::from_millis(1);
+        assert_eq!(t.plan_len(just_before), 2);
+        t.replace_plan(closed(), true, just_before);
+        assert_eq!(t.plan_len(expiry), 0);
+        t.replace_plan(closed(), true, expiry);
+        assert_eq!(t.plan_len(expiry), 0);
+        assert!(!t.is_empty(expiry), "the worker panel must remain visible");
+    }
+
+    #[test]
+    fn replacement_with_open_omp_tasks_cancels_expiry() {
+        let mut t = Tracker::default();
+        let start = Instant::now();
+        let late = start + Duration::from_secs(120);
+        let item = |state| vec![PlanItem { title: "Review".into(), state }];
+        t.replace_plan(item(Done), true, start);
+        t.replace_plan(item(Pending), true, start + Duration::from_secs(1));
+        assert_eq!(t.plan_len(late), 1);
+        assert!(t.plan_until().is_none());
+        t.replace_plan(item(Done), false, late);
+        assert_eq!(t.plan_len(late + Duration::from_secs(60)), 1);
     }
 
     #[test]

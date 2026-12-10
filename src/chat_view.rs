@@ -63,6 +63,7 @@ pub struct ChatView {
     _pump: Task<()>,
     timeline: Timeline,
     tracker: Option<Entity<Tracker>>,
+    plan_expiry: Option<Task<()>>,
     composer: Entity<TextareaState>,
     completion: Completion,
     context_meter: ContextMeter,
@@ -163,6 +164,7 @@ impl ChatView {
             _pump: pump,
             timeline: Timeline::new(),
             tracker: None,
+            plan_expiry: None,
             composer,
             completion: Completion::new(),
             context_meter: ContextMeter::default(),
@@ -250,8 +252,25 @@ impl ChatView {
             match event {
                 Event::Plan(plan) => {
                     if !plan.is_empty() || self.tracker.is_some() {
-                        self.tracker.get_or_insert_with(|| cx.new(|_| Tracker::default()))
-                            .update(cx, |t, cx| { t.replace_plan(plan); cx.notify(); });
+                        let is_omp = self.session.agent == Agent::Omp;
+                        let tracker = self.tracker.get_or_insert_with(|| cx.new(|_| Tracker::default()));
+                        let (changed, until) = tracker.update(cx, |t, cx| {
+                            let changed = t.replace_plan(plan, is_omp, Instant::now());
+                            if changed { cx.notify(); }
+                            (changed, t.plan_until())
+                        });
+                        if changed {
+                            self.plan_expiry = until.map(|until| {
+                                let tracker = tracker.clone();
+                                cx.spawn(async move |view, cx| {
+                                    cx.background_executor().timer(until.saturating_duration_since(Instant::now())).await;
+                                    let _ = view.update(cx, |_, cx| {
+                                        tracker.update(cx, |_, cx| cx.notify());
+                                        cx.notify();
+                                    });
+                                })
+                            });
+                        }
                     }
                 }
                 Event::Worker(worker) => {
@@ -662,7 +681,7 @@ impl Render for ChatView {
             .flex()
             .flex_col()
             .gap(px(4.))
-            .when_some(self.tracker.as_ref().filter(|t| !t.read(cx).is_empty()), |d, t| {
+            .when_some(self.tracker.as_ref().filter(|t| !t.read(cx).is_empty(Instant::now())), |d, t| {
                 d.child(t.clone())
             })
             .when(self.options_open, |d| d.child(self.settings(cx)))
