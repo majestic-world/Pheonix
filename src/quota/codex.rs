@@ -3,7 +3,7 @@ use super::{Outcome, Reading, Window, WindowKind};
 use serde_json::{Value, json};
 use std::{
     ffi::OsStr,
-    io::{BufRead, BufReader, Write},
+    io::{BufRead, BufReader, Read, Write},
     path::PathBuf,
     thread,
     time::{Duration, Instant, SystemTime},
@@ -14,6 +14,8 @@ mod tests;
 
 /// The whole conversation, from start to the last reply.
 const DEADLINE: Duration = Duration::from_secs(10);
+/// Longest line read from the server; a reply is a few KiB.
+const MAX_LINE: u64 = 1024 * 1024;
 
 /// Blocking; call on a worker. `program` is the Codex CLI the chat would start.
 pub(crate) fn query(program: &OsStr) -> Outcome {
@@ -32,17 +34,30 @@ pub(crate) fn query(program: &OsStr) -> Outcome {
     let crate::chat::process::PipedChild { child, stdin, stdout, stderr } = child;
     let (lines, inbox) = flume::bounded(16);
     thread::spawn(move || {
-        for line in BufReader::new(stdout).lines() {
-            if line.is_err() || lines.send(line).is_err() { break; }
+        let mut reader = BufReader::new(stdout);
+        loop {
+            let mut line = Vec::new();
+            match (&mut reader).take(MAX_LINE).read_until(b'\n', &mut line) {
+                Ok(0) | Err(_) => break,
+                // A line this long is not a reply we wait for; the deadline ends the talk.
+                Ok(_) if !line.ends_with(b"\n") && line.len() as u64 == MAX_LINE => break,
+                Ok(_) => if lines.send(String::from_utf8_lossy(&line).into_owned()).is_err() { break },
+            }
         }
     });
     // Unread diagnostics must not fill the pipe and stall the server.
     thread::spawn(move || std::io::copy(&mut BufReader::new(stderr), &mut std::io::sink()));
     let deadline = Instant::now() + DEADLINE;
-    let replies = std::iter::from_fn(|| match inbox.recv_deadline(deadline) {
-        Ok(Ok(line)) => Some(Some(line)),
-        Ok(Err(_)) | Err(flume::RecvTimeoutError::Disconnected) => None,
-        Err(flume::RecvTimeoutError::Timeout) => Some(None),
+    let replies = std::iter::from_fn(|| {
+        // A busy stream of notifications must not outlast the deadline either.
+        if Instant::now() >= deadline {
+            return Some(None);
+        }
+        match inbox.recv_deadline(deadline) {
+            Ok(line) => Some(Some(line)),
+            Err(flume::RecvTimeoutError::Disconnected) => None,
+            Err(flume::RecvTimeoutError::Timeout) => Some(None),
+        }
     });
     let outcome = exchange(replies, &mut std::io::BufWriter::new(stdin));
     job.stop();
@@ -105,7 +120,7 @@ fn ask(
         let Ok(mut reply) = serde_json::from_str::<Value>(&line) else { continue };
         if reply["id"] != id || reply.get("method").is_some() { continue; }
         if let Some(error) = reply.get("error") {
-            return Err(rejected(error));
+            return Err(rejected(method, error));
         }
         return Ok(reply["result"].take());
     }
@@ -115,9 +130,11 @@ fn signed_out() -> Outcome {
     Outcome::SignedOut(Some("Entre no Codex pelo terminal com `codex login`.".into()))
 }
 
-fn rejected(error: &Value) -> Outcome {
+fn rejected(method: &str, error: &Value) -> Outcome {
     let message = error["message"].as_str().unwrap_or_default();
-    if message.contains("authentication") {
+    // The rate-limit read answers -32600 when no ChatGPT login is active.
+    let auth = error["code"] == -32600 && method == "account/rateLimits/read";
+    if auth || message.contains("authentication") {
         signed_out()
     } else {
         failed(format!("O Codex recusou a consulta: {message}"))

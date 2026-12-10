@@ -61,6 +61,8 @@ fn missing_or_foreign_logins_explain_why_there_are_no_limits() {
         Outcome::Unavailable("Conta por chave de API não informa limites".into()));
     let rejected = json!({"id":3,"error":{"code":-32600,"message":"codex account authentication required to read rate limits"}});
     assert!(matches!(talk(vec![Some(json!({"id":1,"result":{}})), Some(chatgpt()), Some(rejected)]).0, Outcome::SignedOut(_)));
+    let coded = json!({"id":3,"error":{"code":-32600,"message":"not allowed"}});
+    assert!(matches!(talk(vec![Some(json!({"id":1,"result":{}})), Some(chatgpt()), Some(coded)]).0, Outcome::SignedOut(_)));
 }
 
 #[test]

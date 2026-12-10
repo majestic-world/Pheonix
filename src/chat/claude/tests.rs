@@ -2,6 +2,7 @@ mod progress;
 
 use super::*;
 use crate::chat::prompt::mixed_fixture;
+use crate::quota::{Window, WindowKind};
 
 fn driver() -> (Driver, Wire, async_channel::Receiver<Event>) {
     let (io, events) = Wire::test();
@@ -960,7 +961,6 @@ fn server_tool_loop_reports_last_model_iteration_not_message_aggregate() {
 
 #[test]
 fn rate_limit_events_report_every_named_window_as_a_percentage() {
-    use crate::quota::{Window, WindowKind};
     let (mut d, mut io, rx) = driver();
     d.frame(json!({"type":"rate_limit_event","rate_limit_info":{
         "status":"allowed_warning","rateLimitType":"five_hour","utilization":0.82,"resetsAt":1_796_916_600,

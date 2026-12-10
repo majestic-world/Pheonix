@@ -106,7 +106,7 @@ pub(crate) fn query() -> Outcome {
     let status = response.status().as_u16();
     let retry_after = response.headers().get("retry-after").and_then(|v| v.to_str().ok()).map(str::to_owned);
     let body = response.body_mut().with_config().limit(LIMIT as u64 + 1).read_to_vec().unwrap_or_default();
-    match interpret(status, retry_after.as_deref(), &body) {
+    match interpret(status, retry_after.as_deref(), &body, SystemTime::now()) {
         Outcome::Ready(mut reading) => {
             reading.plan = credentials.plan;
             Outcome::Ready(reading)
@@ -115,8 +115,19 @@ pub(crate) fn query() -> Outcome {
     }
 }
 
+/// The window a usage key names; other keys (`seven_day_cowork`…) are internal buckets.
+fn window_kind(key: &str) -> Option<WindowKind> {
+    match key {
+        "five_hour" => Some(WindowKind::FiveHour),
+        "seven_day" => Some(WindowKind::Weekly),
+        "seven_day_opus" => Some(WindowKind::WeeklyModel("Opus")),
+        "seven_day_sonnet" => Some(WindowKind::WeeklyModel("Sonnet")),
+        _ => None,
+    }
+}
+
 /// What a reply of the usage endpoint means.
-fn interpret(status: u16, retry_after: Option<&str>, body: &[u8]) -> Outcome {
+fn interpret(status: u16, retry_after: Option<&str>, body: &[u8], now: SystemTime) -> Outcome {
     let failed = |message: String| Outcome::Failed { message, retry_after: None };
     match status {
         200 => {}
@@ -124,29 +135,40 @@ fn interpret(status: u16, retry_after: Option<&str>, body: &[u8]) -> Outcome {
         404 => return Outcome::Unavailable("O Claude não informa limites para esta conta.".into()),
         429 => return Outcome::Failed {
             message: "O Claude limitou as consultas de uso.".into(),
-            retry_after: Some(retry_after.and_then(|s| s.trim().parse().ok()).map_or(THROTTLED, Duration::from_secs)),
+            retry_after: Some(retry_after.and_then(|value| wait(value.trim(), now)).unwrap_or(THROTTLED)),
         },
         code => return failed(format!("O Claude respondeu {code}.")),
     }
     let parsed = (body.len() <= LIMIT).then(|| serde_json::from_slice::<Value>(body).ok()).flatten();
-    let Some(usage) = parsed.filter(Value::is_object) else {
+    let Some(usage) = parsed.as_ref().and_then(Value::as_object) else {
         return failed("Resposta inesperada do Claude.".into());
     };
-    let windows = [
-        ("five_hour", WindowKind::FiveHour),
-        ("seven_day", WindowKind::Weekly),
-        ("seven_day_opus", WindowKind::WeeklyModel("Opus")),
-        ("seven_day_sonnet", WindowKind::WeeklyModel("Sonnet")),
-    ].into_iter().filter_map(|(key, kind)| {
-        let window = &usage[key];
-        Some(Window {
-            kind,
-            // Already a percentage, not a fraction.
-            used: window["utilization"].as_f64()? as f32,
-            resets_at: window["resets_at"].as_str().and_then(timestamp),
-        })
-    }).collect();
-    Outcome::Ready(Reading { plan: None, windows })
+    let windows = usage.iter().filter_map(|(key, window)| Some(Window {
+        kind: window_kind(key)?,
+        // Already a percentage, not a fraction.
+        used: window["utilization"].as_f64()? as f32,
+        resets_at: window["resets_at"].as_str().and_then(timestamp),
+    })).collect();
+    let mut reading = Reading::default();
+    reading.merge(Reading { plan: None, windows });
+    Outcome::Ready(reading)
+}
+
+/// A `Retry-After` value: delay seconds or an HTTP date (RFC 9110).
+fn wait(value: &str, now: SystemTime) -> Option<Duration> {
+    if let Ok(seconds) = value.parse() {
+        return Some(Duration::from_secs(seconds));
+    }
+    // IMF-fixdate, the form servers send: `Sun, 06 Nov 1994 08:49:37 GMT`.
+    const MONTHS: [&str; 12] = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
+    let [_, day, month, year, time, "GMT"] = value.split_ascii_whitespace().collect::<Vec<_>>()[..] else {
+        return None;
+    };
+    let month = MONTHS.iter().position(|&m| m == month)? as i64 + 1;
+    let [hour, minute, second] = time.split(':').collect::<Vec<_>>()[..] else { return None };
+    let number = |text: &str| text.parse::<i64>().ok();
+    let at = civil(number(year)?, month, number(day)?, number(hour)?, number(minute)?, number(second)?, 0)?;
+    Some(at.duration_since(now).unwrap_or_default())
 }
 
 /// An RFC 3339 instant such as `2026-12-10T15:30:00.110968+00:00`, to the second.
@@ -171,6 +193,11 @@ fn timestamp(text: &str) -> Option<SystemTime> {
         }
         _ => return None,
     };
+    civil(year, month, day, hour, minute, second, offset)
+}
+
+/// A UTC instant from a civil date and time east of UTC by `offset` seconds.
+fn civil(year: i64, month: i64, day: i64, hour: i64, minute: i64, second: i64, offset: i64) -> Option<SystemTime> {
     if !(1..=12).contains(&month) || !(1..=31).contains(&day) || hour > 23 || minute > 59 || second > 60 {
         return None;
     }
@@ -189,20 +216,11 @@ fn timestamp(text: &str) -> Option<SystemTime> {
 /// window at the top, every window in `unifiedWindows` on newer CLIs. Utilization is a
 /// fraction here; reset times are Unix seconds.
 pub(crate) fn live(info: &Value) -> Option<Reading> {
-    let window = |name: &str, value: &Value| {
-        let kind = match name {
-            "five_hour" => WindowKind::FiveHour,
-            "seven_day" => WindowKind::Weekly,
-            "seven_day_opus" => WindowKind::WeeklyModel("Opus"),
-            "seven_day_sonnet" => WindowKind::WeeklyModel("Sonnet"),
-            _ => return None,
-        };
-        Some(Window {
-            kind,
-            used: (value["utilization"].as_f64()? * 100.) as f32,
-            resets_at: value["resetsAt"].as_u64().map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
-        })
-    };
+    let window = |name: &str, value: &Value| Some(Window {
+        kind: window_kind(name)?,
+        used: (value["utilization"].as_f64()? * 100.) as f32,
+        resets_at: value["resetsAt"].as_u64().map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+    });
     let top = info["rateLimitType"].as_str().and_then(|name| window(name, info));
     let unified = info["unifiedWindows"].as_object().into_iter().flatten()
         .filter_map(|(name, value)| window(name, value));

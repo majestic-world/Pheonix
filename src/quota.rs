@@ -5,6 +5,11 @@ use std::{
     cmp::Ordering,
     time::{Duration, Instant, SystemTime},
 };
+#[cfg(windows)]
+use windows::Win32::{
+    Foundation::{FILETIME, SYSTEMTIME},
+    System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime},
+};
 
 #[cfg(test)]
 mod tests;
@@ -126,7 +131,6 @@ pub(crate) fn clock(at: LocalTime) -> String {
 /// `at` on the Windows clock, with the current time zone rules.
 #[cfg(windows)]
 pub(crate) fn local_time(at: SystemTime) -> Option<LocalTime> {
-    use windows::Win32::{Foundation::{FILETIME, SYSTEMTIME}, System::Time::{FileTimeToSystemTime, SystemTimeToTzSpecificLocalTime}};
     // FILETIME counts 100 ns ticks since 1601-01-01.
     const EPOCH_GAP: u64 = 11_644_473_600;
     let since = at.duration_since(SystemTime::UNIX_EPOCH).ok()?;
@@ -148,15 +152,15 @@ pub(crate) struct Reading {
 }
 
 impl Reading {
-    /// Apply a sparse update: its windows replace those of the same kind and an absent
-    /// plan keeps the known one.
+    /// Apply a sparse update: its windows replace those of the same kind, and an absent
+    /// plan or reset time keeps the known one.
     fn merge(&mut self, update: Reading) {
         if update.plan.is_some() {
             self.plan = update.plan;
         }
         for window in update.windows {
             match self.windows.iter_mut().find(|w| w.kind == window.kind) {
-                Some(known) => *known = window,
+                Some(known) => *known = Window { resets_at: window.resets_at.or(known.resets_at), ..window },
                 None => self.windows.push(window),
             }
         }
@@ -202,6 +206,8 @@ struct Slot {
     retry_at: Option<Instant>,
     /// The last reading a running chat passed on.
     live_at: Option<Instant>,
+    /// Queries started before the provider was last turned off; their answers are stale.
+    orphans: u32,
 }
 
 impl Slot {
@@ -213,6 +219,7 @@ impl Slot {
             requested: None,
             retry_at: None,
             live_at: None,
+            orphans: 0,
         }
     }
 
@@ -255,11 +262,13 @@ impl Quotas {
         rows
     }
 
-    /// Turning a provider off forgets it; turning it on measures it again.
+    /// Turning a provider off forgets its reading; turning it on measures it again. A
+    /// wait the provider asked for still holds.
     pub(crate) fn set_enabled(&mut self, provider: Provider, enabled: bool) {
         let slot = self.slot(provider);
         if slot.enabled != enabled {
-            *slot = Slot::new(enabled);
+            let orphans = slot.orphans + u32::from(slot.fetching);
+            *slot = Slot { orphans, retry_at: slot.retry_at, ..Slot::new(enabled) };
         }
     }
 
@@ -316,6 +325,11 @@ impl Quotas {
         interval.max(retry)
     }
 
+    /// How long until the query the provider postponed, if it asked for a wait.
+    pub(crate) fn retry_wait(&self, provider: Provider, now: Instant) -> Option<Duration> {
+        self.slots[provider.index()].retry_at.filter(|&at| at > now).map(|at| at - now)
+    }
+
     fn start(&mut self, now: Instant, wanted: impl Fn(Provider, &Slot) -> bool) -> Vec<Provider> {
         Provider::ALL.into_iter().filter(|&provider| {
             let slot = self.slot(provider);
@@ -331,6 +345,10 @@ impl Quotas {
 
     pub(crate) fn complete(&mut self, provider: Provider, outcome: Outcome, now: Instant) {
         let slot = self.slot(provider);
+        if slot.orphans > 0 {
+            slot.orphans -= 1;
+            return;
+        }
         if !slot.enabled {
             return;
         }

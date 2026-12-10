@@ -1,6 +1,7 @@
 use super::{Action, Driver, Event, Kind, Wire};
 use crate::chat::{PlanItem, Prompt, PromptPart, Protocol, WorkState};
 use crate::chat::prompt::mixed_fixture;
+use crate::quota::{Reading, Window, WindowKind};
 use serde_json::{Value, json};
 use std::path::Path;
 
@@ -927,7 +928,6 @@ fn only_a_successful_send_input_transfers_the_receiver_to_the_new_turn() {
 
 #[test]
 fn rolling_rate_limit_updates_reach_the_chat_as_partial_limits() {
-    use crate::quota::{Reading, Window, WindowKind};
     let mut d = Driver::new(false, Path::new("."));
     let (mut io, events) = Wire::test();
     d.frame(json!({"method":"account/rateLimits/updated","params":{"rateLimits":{

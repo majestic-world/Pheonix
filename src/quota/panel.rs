@@ -32,12 +32,15 @@ impl Provider {
     }
 }
 
-/// The context meter's thresholds: near the cap from 80%, critical from 95%.
-fn tone(percent: u8) -> u32 {
-    match percent {
-        95.. => palette().git_deleted,
-        80.. => palette().git_modified,
-        _ => palette().accent,
+/// The context meter's thresholds, on the reported share before rounding: near the cap
+/// from 80%, critical from 95%.
+fn tone(used: f32) -> u32 {
+    if used >= 95. {
+        palette().git_deleted
+    } else if used >= 80. {
+        palette().git_modified
+    } else {
+        palette().accent
     }
 }
 
@@ -138,16 +141,17 @@ impl Phoenix {
         }
         let mut summary = Vec::new();
         let chips = enabled.into_iter().map(|provider| {
-            let percent = match self.quotas.state(provider) {
-                State::Ready { reading, .. } => reading.tightest().map(QuotaWindow::percent),
+            let tightest = match self.quotas.state(provider) {
+                State::Ready { reading, .. } => reading.tightest(),
                 _ => None,
             };
-            summary.push(format!("{} {}", provider.name(), percent.map_or("sem dados".into(), |p| format!("{p}%"))));
+            let shown = tightest.map(|w| format!("{}%", w.percent()));
+            summary.push(format!("{} {}", provider.name(), shown.as_deref().unwrap_or("sem dados")));
             div().flex().items_center().gap(px(4.))
                 .child(div().text_color(rgb(palette().muted)).child(provider.name()))
-                .child(match percent {
-                    Some(p) => div().text_color(rgb(tone(p))).child(format!("{p}%")),
-                    None => div().text_color(rgb(palette().faint)).child("—"),
+                .child(match (tightest, shown) {
+                    (Some(window), Some(shown)) => div().text_color(rgb(tone(window.used))).child(shown),
+                    _ => div().text_color(rgb(palette().faint)).child("—"),
                 })
         }).collect::<Vec<_>>();
         Some(div().id("limits").role(Role::Button).aria_label(format!("Limites de uso: {}", summary.join(", ")))
@@ -230,15 +234,16 @@ impl Phoenix {
                 note("O provedor não informou janelas de limite.".into(), p.muted)
             }
             State::Ready { reading, .. } => div().flex().flex_col().gap(px(8.)).children(
-                reading.windows.iter().enumerate().map(|(j, window)| window_row(index * 16 + j, window))),
+                reading.windows.iter().enumerate().map(|(j, window)| window_row(provider, j, window))),
             State::SignedOut(hint) => note(match hint {
                 Some(hint) => format!("Não conectado. {hint}"),
                 None => "Não conectado.".into(),
             }, p.warning),
             State::Unavailable(reason) => note(format!("Indisponível: {reason}"), p.muted),
             State::Failed { message } => {
-                let wait = self.quotas.manual_wait(provider, now);
-                let retry = if wait.is_zero() { String::new() } else { format!(" Nova tentativa em {}.", wait_text(wait)) };
+                // Only a wait the provider asked for; otherwise the next scheduled query retries.
+                let retry = self.quotas.retry_wait(provider, now)
+                    .map_or(String::new(), |wait| format!(" Nova tentativa em {}.", wait_text(wait)));
                 note(format!("Erro: {message}{retry}"), p.git_deleted)
             }
         };
@@ -248,20 +253,20 @@ impl Phoenix {
     }
 }
 
-fn window_row(id: usize, window: &QuotaWindow) -> Stateful<Div> {
+fn window_row(provider: Provider, index: usize, window: &QuotaWindow) -> Stateful<Div> {
     let p = palette();
     let percent = window.percent();
     let label = window.kind.label();
     let renews = window.resets_at.map(|at| renewal(at, SystemTime::now()));
     let exact = window.resets_at.and_then(local_time).map(|at| format!("Renova em {}", clock(at)));
     let description = format!("{label}: {percent}% usado{}", renews.as_ref().map_or(String::new(), |r| format!(", {r}")));
-    div().id(("limit-window", id)).role(Role::Group).aria_label(description)
+    div().id(SharedString::from(format!("limit-{}-{index}", provider.name()))).role(Role::Group).aria_label(description)
         .flex().items_center().gap(px(10.))
         .child(div().w(px(104.)).flex_none().truncate().text_color(rgb(p.muted)).child(label))
         .child(div().flex_1().min_w(px(60.)).h(px(7.)).rounded(px(4.)).bg(rgb(p.line)).overflow_hidden()
-            .child(div().h_full().w(relative(f32::from(percent) / 100.)).bg(rgb(tone(percent)))))
+            .child(div().h_full().w(relative(f32::from(percent) / 100.)).bg(rgb(tone(window.used)))))
         .child(div().w(px(38.)).flex_none().text_right().font_weight(FontWeight::MEDIUM)
-            .text_color(rgb(tone(percent))).child(format!("{percent}%")))
+            .text_color(rgb(tone(window.used))).child(format!("{percent}%")))
         .child(div().w(px(150.)).flex_none().truncate().text_color(rgb(p.muted))
             .child(renews.unwrap_or_default()))
         .when_some(exact, |d, exact| d.tooltip(move |w, cx| Tooltip::new(exact.clone()).build(w, cx)))
