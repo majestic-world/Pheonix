@@ -12,7 +12,7 @@ use std::{
 const TICK: Duration = Duration::from_secs(30);
 
 impl Provider {
-    fn name(self) -> &'static str {
+    pub(crate) fn name(self) -> &'static str {
         match self {
             Self::Claude => "Claude",
             Self::Codex => "Codex",
@@ -64,6 +64,22 @@ impl Phoenix {
                 cx.background_executor().timer(TICK).await;
             }
         }).detach();
+    }
+
+    /// Turn a provider's limits on or off in Preferences.
+    pub(crate) fn set_limits(&mut self, provider: Provider, on: bool, cx: &mut Context<Self>) {
+        match provider {
+            Provider::Claude => self.prefs.claude_limits = on,
+            Provider::Codex => self.prefs.codex_limits = on,
+        }
+        self.persist();
+        self.quotas.set_enabled(provider, on);
+        if on {
+            // Measure at once rather than at the next tick.
+            let due = self.quotas.due(Instant::now(), true);
+            self.query_limits(due, cx);
+        }
+        cx.notify();
     }
 
     /// The window came back to the front.

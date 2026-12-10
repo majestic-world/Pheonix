@@ -439,6 +439,7 @@ fn main() {
                         v.sync_terminal_focus(w);
                     })
                     .detach();
+                    let quotas = quota::Quotas::new([prefs.claude_limits, prefs.codex_limits]);
                     let mut phoenix = Phoenix {
                         browser: None,
                         focus,
@@ -473,7 +474,7 @@ fn main() {
                         font_picker,
                         accent_pickers: None,
                         footer_popover: None,
-                        quotas: quota::Quotas::new([true, true]),
+                        quotas,
                         shells: None,
                         notice,
                         update_notice: Default::default(),

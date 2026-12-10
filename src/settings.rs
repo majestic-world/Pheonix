@@ -9,6 +9,7 @@ use crate::{
     theme::*,
     update_notice::Checked,
     workspace::{self, action, primary_action},
+    quota::Provider,
 };
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -371,6 +372,31 @@ impl Phoenix {
         card
     }
 
+    fn limits_card(&self, cx: &Context<Self>) -> Div {
+        let p = palette();
+        let mut rows = div().flex().flex_col().rounded(px(9.)).border_1().border_color(rgb(p.line)).bg(rgb(p.panel));
+        for (row, (provider, on, detail)) in [
+            (Provider::Claude, self.prefs.claude_limits,
+                "Usa o login do Claude Code e consulta api.anthropic.com a cada 15 minutos com a janela ativa."),
+            (Provider::Codex, self.prefs.codex_limits,
+                "Abre o Codex CLI por alguns segundos e pergunta os limites com o login do ChatGPT."),
+        ].into_iter().enumerate() {
+            let label = format!("Consultar limites do {}", provider.name());
+            rows = rows.child(div().flex().items_center().gap(px(12.)).px(px(12.)).py(px(10.))
+                .when(row > 0, |d| d.border_t_1().border_color(rgb(p.line)))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap(px(2.))
+                    .child(div().text_size(px(14.)).child(label.clone()))
+                    .child(div().text_size(px(12.)).text_color(rgb(p.muted)).child(detail)))
+                .child(preference_switch(("limits-provider", row), label, on, p.accent)
+                    .on_click(cx.listener(move |v, _, _, cx| v.set_limits(provider, !on, cx)))));
+        }
+        card(
+            "Limites de uso",
+            "Mostra no rodapé quanto do plano de cada agente já foi usado e quando a janela renova. Desligar interrompe as consultas e apaga os dados guardados do provedor.",
+        )
+        .child(rows)
+    }
+
     fn worktree_card(&self, cx: &Context<Self>) -> Div {
         let base = self.prefs.worktree_base();
         let custom = self.prefs.worktree_root.is_some();
@@ -627,6 +653,7 @@ impl Phoenix {
                     .child(self.tools_card(scale, cx))
                     .child(self.powershell_card(cx))
                     .child(self.terminal_history_card(cx))
+                    .child(self.limits_card(cx))
                     .child(self.worktree_card(cx))
                     .child(self.theme_card(cx))
                     .child(self.file_icons_card(cx))
