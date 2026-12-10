@@ -243,7 +243,7 @@ impl Phoenix {
             State::Failed { message } => {
                 // A wait the provider asked for; the scheduled queries resume after it.
                 let retry = self.quotas.retry_wait(provider, now)
-                    .map_or(String::new(), |wait| format!(" O provedor pediu uma pausa de {}.", wait_text(wait)));
+                    .map_or(String::new(), |wait| format!(" A pausa pedida pelo provedor termina em {}.", wait_text(wait)));
                 note(format!("Erro: {message}{retry}"), p.git_deleted)
             }
         };

@@ -21,15 +21,15 @@ Ordem: 01 → 02 → 03 → 04 → 05 → 06. Seams confirmados pelo usuário: A
 | 04 | `1c159c1` | Seam B nos drivers do Codex e do Claude |
 | 05 | `63c7adb` | Mesclagem do perfil testada; alternância e reinício verificados na janela real |
 | 06 | `180f317` | Documentação e changelog |
-| Revisão | `7c32da9` | Correções dos dois eixos; 365 testes passaram, build `fast` sem avisos |
+| Revisão | `7c32da9`, `b53bd9b` | Correções dos dois eixos e da revisão das correções; 365 testes passaram, build `fast` sem avisos, rodapé conferido na janela |
 
 ## Decisões da revisão
 
-- Corrigidos: respostas órfãs após desligar e religar; pausa do provedor mantida ao religar; `Retry-After` em data HTTP; `-32600` do Codex como login ausente; prazo de 10 s com fila de notificações e linhas limitadas a 1 MiB; renovação omitida preservada na mesclagem; cores antes do arredondamento; "Nova tentativa" só com pausa pedida; imports no topo; nomes de janelas do Claude num só lugar.
+- Corrigidos: respostas de consultas anteriores a desligar e religar, identificadas pela geração do provedor; pausa do provedor mantida ao religar; `Retry-After` em data HTTP estrita; `-32600` do Codex como login ausente; prazo de 10 s com fila de notificações e linhas limitadas a 1 MiB; renovação omitida preservada na mesclagem; cores antes do arredondamento; o painel só cita a pausa que o provedor pediu; linhas do Codex que não sejam UTF-8 encerram a leitura; imports no topo; nomes de janelas do Claude num só lugar.
 - Mantidos, com justificativa:
   - User-Agent `Phoenix-IDE/<versão>` em vez de `claude-code/<versão>`: a consulta real respondeu 200 sem se passar pelo CLI.
   - Seam A sem interface `QuotaSource`: o agendamento é puro e os testes injetam os resultados das fontes diretamente; uma interface só para teste seria generalidade especulativa. O despacho real foi verificado na janela.
   - Falha de consulta substitui a leitura, como a spec define os estados.
   - Títulos em inglês da spec seguem o modelo do `to-spec` usado nas outras specs.
 
-Próximo passo: nenhum; aceite integral sujeito ao resultado da revisão das correções.
+Próximo passo: nenhum.

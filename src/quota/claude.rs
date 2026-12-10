@@ -171,8 +171,8 @@ fn wait(value: &str, now: SystemTime) -> Option<Duration> {
     };
     let year = digits(year, 4)?;
     let (day, hour, minute, second) = (digits(day, 2)?, digits(hour, 2)?, digits(minute, 2)?, digits(second, 2)?);
-    if year < 1970 {
-        // Already past: no wait left.
+    // Only a well-formed date in the past means no wait left.
+    if year < 1970 && civil(1970, month, day, hour, minute, second, 0).is_some() {
         return Some(Duration::ZERO);
     }
     let at = civil(year, month, day, hour, minute, second, 0)?;
