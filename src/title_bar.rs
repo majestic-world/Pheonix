@@ -70,7 +70,9 @@ fn control(
 }
 
 impl Phoenix {
-    pub(crate) fn title_bar(&self, window: &Window) -> Div {
+    /// `dimmed` lays the modal scrim over the caption. The scrim takes no hits, so
+    /// dragging and the caption buttons keep working while a dialog is open.
+    pub(crate) fn title_bar(&self, window: &Window, dimmed: bool) -> Div {
         let active = window.is_window_active();
         let project = self
             .directory
@@ -132,6 +134,7 @@ impl Phoenix {
             )
         };
         div()
+            .relative()
             .flex_none()
             .flex()
             .h(px(HEIGHT))
@@ -152,5 +155,6 @@ impl Phoenix {
                 SC_CLOSE,
                 "icons/x.svg",
             ))
+            .when(dimmed, |d| d.child(div().absolute().inset_0().bg(rgba(palette().scrim))))
     }
 }

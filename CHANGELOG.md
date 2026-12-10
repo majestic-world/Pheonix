@@ -11,6 +11,9 @@
 - Ao abrir a comparação de um arquivo, a visualização rola até a primeira diferença e a deixa centralizada, com linhas de contexto acima, em vez de começar no topo do arquivo. Clicar de novo no arquivo volta à primeira diferença.
 - Novo **Gerenciar branches…** no menu `⋯` do Git: lista as branches locais e as que só existem no remoto, com o último commit e etiquetas como “principal”, “aberta”, “worktree” e “não mesclada”. A lixeira exclui a branch local e, se marcado, também no remoto (GitHub), após uma confirmação que avisa quando a branch ou sua cópia remota têm commits fora da principal. A branch principal (inclusive de remotos que não se chamam `origin`), a aberta e as abertas em outra worktree ficam protegidas. Se a branch mudou desde a listagem, ou se a cópia remota avançou desde o último fetch, nada é apagado; uma tag de mesmo nome nunca é atingida.
 
+### Interface
+- O fundo escurecido das janelas de diálogo agora cobre também a barra de título. Arrastar a janela e os botões de minimizar, maximizar e fechar continuam funcionando com um diálogo aberto.
+
 ## 0.9
 
 ### Projetos e workspaces

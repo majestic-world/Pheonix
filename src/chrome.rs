@@ -923,7 +923,10 @@ impl Phoenix {
             .text_size(px(14.))
             .overflow_hidden();
         #[cfg(windows)]
-        let frame = frame.child(self.title_bar(w));
+        let frame = frame.child(self.title_bar(
+            w,
+            self.resources.is_some() || self.creator.is_some() || crate::modal::is_open(cx),
+        ));
         #[cfg(not(windows))]
         let frame = frame.pt_2();
         frame.child(
