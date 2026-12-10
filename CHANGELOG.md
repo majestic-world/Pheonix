@@ -24,6 +24,9 @@
 - O topo das Preferências deixou de mostrar o caminho completo do arquivo e ganhou **Abrir pasta**, que abre no Explorador a pasta onde o Phoenix guarda seus dados.
 - A rolagem de cada aba é restaurada mesmo após fechar as Preferências. **Abrir pasta** funciona antes do primeiro salvamento, e o Phoenix só procura as versões instaladas do PowerShell ao visitar a aba **Terminal**.
 
+### Interface
+- A barra de título ganhou uma fênix dourada com contornos suaves e o cursor de terminal do ícone oficial do Phoenix.
+
 ## 0.10
 
 ### Projetos e workspaces

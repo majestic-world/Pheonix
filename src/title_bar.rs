@@ -90,7 +90,7 @@ impl Phoenix {
             .gap(px(10.))
             .pl(px(20.))
             .window_control_area(WindowControlArea::Drag)
-            .child(crate::art::mark(1.5, (!active).then_some(palette().faint)))
+            .child(crate::art::mark(px(24.), (!active).then_some(palette().faint)))
             .child(
                 div()
                     .flex_none()
