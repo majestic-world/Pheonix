@@ -312,7 +312,7 @@ pub(crate) fn spawn_agent<'a>(
     ensure!(cwd.is_dir(), "Pasta indisponível: {}", cwd.display());
     let executable = which::which(program).with_context(|| {
         format!(
-            "Executável não encontrado: {}. Confira Preferências → Agentes e ferramentas.",
+            "Executável não encontrado: {}. Confira Preferências → Agentes → Agentes e ferramentas.",
             program.to_string_lossy()
         )
     })?;

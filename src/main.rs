@@ -87,6 +87,8 @@ struct Phoenix {
     next: u64,
     /// The preferences page replaces the center panel's content while open.
     settings: bool,
+    /// The preferences section shown, kept while the app runs.
+    settings_tab: settings::SettingsTab,
     font_picker: settings::fonts::FontPicker,
     accent_pickers: Option<[Entity<ColorPickerState>; 2]>,
     /// One color picker per listed project, behind its swatch in the rail.
@@ -471,6 +473,7 @@ fn main() {
                         active: 0,
                         next: 0,
                         settings: false,
+                        settings_tab: settings::SettingsTab::default(),
                         font_picker,
                         accent_pickers: None,
                         footer_popover: None,

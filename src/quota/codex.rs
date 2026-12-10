@@ -20,7 +20,7 @@ const MAX_LINE: u64 = 1024 * 1024;
 /// Blocking; call on a worker. `program` is the Codex CLI the chat would start.
 pub(crate) fn query(program: &OsStr) -> Outcome {
     if which::which(program).is_err() {
-        return Outcome::Unavailable("Codex não encontrado. Confira Preferências → Agentes e ferramentas.".into());
+        return Outcome::Unavailable("Codex não encontrado. Confira Preferências → Agentes → Agentes e ferramentas.".into());
     }
     let cwd = std::env::var_os("USERPROFILE").map(PathBuf::from).unwrap_or_else(std::env::temp_dir);
     let job = match crate::chat::process::Job::new() {

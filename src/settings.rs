@@ -14,7 +14,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     color_picker::{ColorPickerState, ColorSelect},
-    scroll::{Scrollable, ScrollableElement},
+    scroll::ScrollableElement,
 };
 use rfd::AsyncFileDialog;
 
@@ -337,7 +337,7 @@ impl Phoenix {
                 div()
                     .text_size(px(12.))
                     .text_color(rgb(palette().warning))
-                    .child("O executável escolhido em Agentes e ferramentas tem prioridade sobre a família de PowerShell."),
+                    .child("O executável escolhido em Agentes → Agentes e ferramentas tem prioridade sobre a família de PowerShell."),
             );
         }
         card
@@ -608,57 +608,95 @@ impl Phoenix {
         )
     }
 
-    pub fn settings_page(&mut self, scale: f32, cx: &mut Context<Self>) -> Scrollable<Stateful<Div>> {
-        div()
-            .id("settings-page")
-            .role(Role::Group)
-            .aria_label("Preferências")
-            .flex_1()
-            .min_h_0()
-            .overflow_y_scrollbar()
-            .child(
-                div()
-                    .w_full()
-                    .max_w(px(760.))
-                    .mx_auto()
-                    .flex()
-                    .flex_col()
-                    .gap(px(16.))
-                    .px(px(28.))
-                    .py(px(28.))
-                    .child(
-                        div()
-                            .flex()
-                            .flex_col()
-                            .gap(px(4.))
-                            .pb(px(4.))
-                            .child(
-                                div()
-                                    .text_size(px(24.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Preferências"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.))
-                                    .text_color(rgb(palette().muted))
-                                    .child(match workspace::Preferences::path() {
-                                        Ok(path) => format!("Salvas automaticamente em {}.", path.display()),
-                                        Err(error) => format!("Preferências indisponíveis: {error:#}"),
-                                    }),
-                            ),
-                    )
-                    .child(self.agent_mode_card(cx))
-                    .child(self.update_card(cx))
-                    .child(self.tools_card(scale, cx))
-                    .child(self.powershell_card(cx))
-                    .child(self.terminal_history_card(cx))
-                    .child(self.limits_card(cx))
-                    .child(self.worktree_card(cx))
-                    .child(self.theme_card(cx))
-                    .child(self.file_icons_card(cx))
-                    .when_some(self.accent_pickers.as_ref(), |d, pickers| d.child(self.accent_settings(pickers, cx)))
-                    .child(self.font_settings(cx)),
-            )
+    pub fn settings_page(&mut self, scale: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let p = palette();
+        let current = self.settings_tab;
+        let tabs = div().id("settings-tabs").role(Role::TabList).aria_label("Seções das preferências")
+            .flex().items_center().gap(px(2.)).p(px(3.)).rounded(px(8.)).bg(rgb(p.frame))
+            .children(SettingsTab::ALL.map(|tab| {
+                let on = tab == current;
+                div().id(tab.label()).role(Role::Tab).aria_label(tab.label()).aria_selected(on)
+                    .tab_index(0).focus_visible(|d| d.bg(rgb(palette().focus)))
+                    .flex_1().flex().items_center().justify_center().gap(px(7.)).h(px(32.)).px(px(12.))
+                    .rounded(px(6.)).border_1().cursor_pointer().text_size(px(13.))
+                    .border_color(rgb(if on { p.line } else { p.frame }))
+                    .text_color(rgb(if on { p.text } else { p.muted }))
+                    .when(on, |d| d.bg(rgb(palette().selected)))
+                    .when(!on, |d| d.hover(|d| d.bg(rgb(palette().raised)).text_color(rgb(palette().text))))
+                    .on_mouse_down(MouseButton::Left, |_, w, _| w.prevent_default())
+                    .on_click(cx.listener(move |v, _, _, cx| {
+                        v.settings_tab = tab;
+                        cx.notify();
+                    }))
+                    .child(svg().path(tab.icon()).size(px(14.)).flex_none()
+                        .text_color(rgb(if on { p.accent } else { p.muted })))
+                    .child(tab.label())
+            }));
+        let header = div().w_full().max_w(px(760.)).mx_auto().flex().flex_col().gap(px(14.))
+            .px(px(28.)).pt(px(28.)).pb(px(12.))
+            .child(div().flex().flex_col().gap(px(4.))
+                .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Preferências"))
+                .child(div().text_size(px(13.)).text_color(rgb(p.muted)).child(match workspace::Preferences::path() {
+                    Ok(path) => format!("Salvas automaticamente em {}.", path.display()),
+                    Err(error) => format!("Preferências indisponíveis: {error:#}"),
+                })))
+            .child(tabs);
+        let cards = div().w_full().max_w(px(760.)).mx_auto().flex().flex_col().gap(px(16.))
+            .px(px(28.)).pt(px(4.)).pb(px(28.));
+        let cards = match current {
+            SettingsTab::General => cards
+                .child(self.agent_mode_card(cx))
+                .child(self.update_card(cx))
+                .child(self.worktree_card(cx)),
+            SettingsTab::Agents => cards
+                .child(self.tools_card(scale, cx))
+                .child(self.limits_card(cx)),
+            SettingsTab::Terminal => cards
+                .child(self.powershell_card(cx))
+                .child(self.terminal_history_card(cx)),
+            SettingsTab::Appearance => cards
+                .child(self.theme_card(cx))
+                .child(self.file_icons_card(cx))
+                .when_some(self.accent_pickers.as_ref(), |d, pickers| d.child(self.accent_settings(pickers, cx)))
+                .child(self.font_settings(cx)),
+        };
+        div().id("settings-page").role(Role::Group).aria_label("Preferências")
+            .flex_1().min_h_0().flex().flex_col()
+            .child(header)
+            // Each section keeps its own scroll position.
+            .child(div().id(("settings-section", current as usize)).role(Role::TabPanel).aria_label(current.label())
+                .flex_1().min_h_0().overflow_y_scrollbar().child(cards))
+    }
+}
+
+/// The sections of the preferences page; the page opens on the one used last.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) enum SettingsTab {
+    #[default]
+    General,
+    Agents,
+    Terminal,
+    Appearance,
+}
+
+impl SettingsTab {
+    const ALL: [Self; 4] = [Self::General, Self::Agents, Self::Terminal, Self::Appearance];
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::General => "Geral",
+            Self::Agents => "Agentes",
+            Self::Terminal => "Terminal",
+            Self::Appearance => "Aparência",
+        }
+    }
+
+    fn icon(self) -> &'static str {
+        match self {
+            Self::General => "icons/settings-2.svg",
+            Self::Agents => "icons/bot.svg",
+            Self::Terminal => "icons/square-terminal.svg",
+            Self::Appearance => "icons/palette.svg",
+        }
     }
 }
