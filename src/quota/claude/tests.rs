@@ -38,6 +38,9 @@ fn refusals_map_to_states_and_honour_the_requested_wait() {
         (Some("120"), 120),
         (Some("Thu, 10 Dec 2026 11:00:00 GMT"), 30 * 60),
         (Some("Thu, 10 Dec 2026 10:00:00 GMT"), 0),
+        (Some("Thu, 01 Jan 1960 00:00:00 GMT"), 0),
+        (Some("Thu, 10 Dec 99999999999999999 10:00:00 GMT"), 15 * 60),
+        (Some("Thu, 10 Dec 2026 10:00 GMT"), 15 * 60),
         (None, 15 * 60),
         (Some("soon"), 15 * 60),
     ] {

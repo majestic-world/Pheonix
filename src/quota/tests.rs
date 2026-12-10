@@ -11,6 +11,12 @@ fn ready(windows: Vec<Window>) -> Outcome {
     Outcome::Ready(Reading { plan: None, windows })
 }
 
+/// Answers the provider's query of the current generation, as a source would.
+fn answer(quotas: &mut Quotas, provider: Provider, outcome: Outcome, now: Instant) {
+    let generation = quotas.slots[provider.index()].generation;
+    quotas.complete(Query { provider, generation }, outcome, now);
+}
+
 #[test]
 fn first_query_waits_for_an_active_window_then_repeats_every_fifteen_minutes() {
     let start = Instant::now();
@@ -19,7 +25,7 @@ fn first_query_waits_for_an_active_window_then_repeats_every_fifteen_minutes() {
     assert_eq!(quotas.due(start, true), [Provider::Claude, Provider::Codex]);
     assert!(quotas.due(start, true).is_empty(), "a query in flight is not repeated");
     for provider in Provider::ALL {
-        quotas.complete(provider, ready(vec![window(WindowKind::Weekly, 10.)]), start + MIN);
+        answer(&mut quotas, provider, ready(vec![window(WindowKind::Weekly, 10.)]), start + MIN);
     }
     assert!(quotas.due(start + 14 * MIN, true).is_empty());
     assert!(quotas.due(start + 15 * MIN, false).is_empty(), "still silent while inactive");
@@ -31,8 +37,8 @@ fn returning_to_the_window_queries_only_readings_older_than_five_minutes() {
     let start = Instant::now();
     let mut quotas = Quotas::new([true, true]);
     quotas.due(start, true);
-    quotas.complete(Provider::Claude, ready(vec![]), start);
-    quotas.complete(Provider::Codex, ready(vec![]), start);
+    answer(&mut quotas, Provider::Claude, ready(vec![]), start);
+    answer(&mut quotas, Provider::Codex, ready(vec![]), start);
     assert!(quotas.activated(start + 4 * MIN).is_empty());
     assert_eq!(quotas.activated(start + 5 * MIN), [Provider::Claude, Provider::Codex]);
 }
@@ -42,12 +48,12 @@ fn manual_refresh_keeps_each_provider_minimum_interval() {
     let start = Instant::now();
     let mut quotas = Quotas::new([true, true]);
     quotas.due(start, true);
-    quotas.complete(Provider::Claude, ready(vec![]), start);
-    quotas.complete(Provider::Codex, ready(vec![]), start);
+    answer(&mut quotas, Provider::Claude, ready(vec![]), start);
+    answer(&mut quotas, Provider::Codex, ready(vec![]), start);
     assert!(quotas.refresh(start + 30 * Duration::from_secs(1)).is_empty());
     assert_eq!(quotas.manual_wait(Provider::Codex, start + 30 * Duration::from_secs(1)), Duration::from_secs(30));
     assert_eq!(quotas.refresh(start + MIN), [Provider::Codex]);
-    quotas.complete(Provider::Codex, ready(vec![]), start + MIN);
+    answer(&mut quotas, Provider::Codex, ready(vec![]), start + MIN);
     assert_eq!(quotas.manual_wait(Provider::Claude, start + MIN), 4 * MIN);
     assert_eq!(quotas.refresh(start + 5 * MIN), [Provider::Claude, Provider::Codex]);
 }
@@ -57,7 +63,7 @@ fn the_wait_a_provider_asks_for_overrides_every_trigger() {
     let start = Instant::now();
     let mut quotas = Quotas::new([true, false]);
     quotas.due(start, true);
-    quotas.complete(Provider::Claude, Outcome::Failed {
+    answer(&mut quotas, Provider::Claude, Outcome::Failed {
         message: "Limite de consultas".into(),
         retry_after: Some(30 * MIN),
     }, start);
@@ -77,8 +83,8 @@ fn a_partial_live_update_keeps_absent_windows_and_postpones_the_codex_query() {
     let mut first = Reading { plan: Some("Plus".into()), windows: vec![
         window(WindowKind::FiveHour, 20.), window(WindowKind::Weekly, 40.),
     ] };
-    quotas.complete(Provider::Codex, Outcome::Ready(first.clone()), start);
-    quotas.complete(Provider::Claude, ready(vec![]), start);
+    answer(&mut quotas, Provider::Codex, Outcome::Ready(first.clone()), start);
+    answer(&mut quotas, Provider::Claude, ready(vec![]), start);
     quotas.live(Provider::Codex, Reading { plan: None, windows: vec![window(WindowKind::FiveHour, 35.)] }, start + 10 * MIN);
     first.windows[0].used = 35.;
     let mut renewing = first.clone();
@@ -87,7 +93,7 @@ fn a_partial_live_update_keeps_absent_windows_and_postpones_the_codex_query() {
     assert_eq!(quotas.due(start + 15 * MIN, true), [Provider::Claude], "a live reading is as good as a query");
     assert_eq!(quotas.due(start + 25 * MIN, true), [Provider::Codex]);
     let reset = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    quotas.complete(Provider::Codex, Outcome::Ready(Reading { plan: None, windows: vec![
+    answer(&mut quotas, Provider::Codex, Outcome::Ready(Reading { plan: None, windows: vec![
         Window { resets_at: Some(reset), ..window(WindowKind::Weekly, 41.) },
     ] }), start + 25 * MIN);
     quotas.live(Provider::Codex, Reading { plan: None, windows: vec![window(WindowKind::Weekly, 42.)] }, start + 26 * MIN);
@@ -110,12 +116,12 @@ fn a_failing_provider_leaves_the_other_untouched_and_rows_sort_by_tightest_windo
     let start = Instant::now();
     let mut quotas = Quotas::new([true, true]);
     quotas.due(start, true);
-    quotas.complete(Provider::Codex, ready(vec![window(WindowKind::Weekly, 12.)]), start);
-    quotas.complete(Provider::Claude, Outcome::Failed { message: "rede".into(), retry_after: None }, start);
+    answer(&mut quotas, Provider::Codex, ready(vec![window(WindowKind::Weekly, 12.)]), start);
+    answer(&mut quotas, Provider::Claude, Outcome::Failed { message: "rede".into(), retry_after: None }, start);
     assert!(matches!(quotas.state(Provider::Claude), State::Failed { .. }));
     assert!(matches!(quotas.state(Provider::Codex), State::Ready { .. }));
     assert_eq!(quotas.rows(), [Provider::Codex, Provider::Claude], "measured rows come first");
-    quotas.complete(Provider::Claude, ready(vec![
+    answer(&mut quotas, Provider::Claude, ready(vec![
         window(WindowKind::FiveHour, 72.), window(WindowKind::Weekly, 38.),
     ]), start);
     assert_eq!(quotas.rows(), [Provider::Claude, Provider::Codex]);
@@ -129,7 +135,7 @@ fn disabling_a_provider_drops_its_reading_queries_and_live_updates() {
     let mut quotas = Quotas::new([true, true]);
     quotas.due(start, true);
     quotas.set_enabled(Provider::Claude, false);
-    quotas.complete(Provider::Claude, ready(vec![window(WindowKind::Weekly, 50.)]), start);
+    answer(&mut quotas, Provider::Claude, ready(vec![window(WindowKind::Weekly, 50.)]), start);
     quotas.live(Provider::Claude, Reading { plan: None, windows: vec![window(WindowKind::Weekly, 60.)] }, start);
     assert_eq!(quotas.state(Provider::Claude), &State::Disabled);
     assert_eq!(quotas.rows(), [Provider::Codex]);
@@ -143,15 +149,19 @@ fn disabling_a_provider_drops_its_reading_queries_and_live_updates() {
 fn an_answer_to_a_query_started_before_turning_a_provider_off_is_ignored() {
     let start = Instant::now();
     let mut quotas = Quotas::new([true, false]);
-    assert_eq!(quotas.due(start, true), [Provider::Claude]);
+    let [old] = quotas.due(start, true)[..] else { panic!("one query") };
     quotas.set_enabled(Provider::Claude, false);
     quotas.set_enabled(Provider::Claude, true);
-    assert_eq!(quotas.due(start, true), [Provider::Claude], "the new query starts at once");
-    quotas.complete(Provider::Claude, ready(vec![window(WindowKind::Weekly, 99.)]), start);
-    assert_eq!(quotas.state(Provider::Claude), &State::Pending, "the orphaned answer is dropped");
-    assert!(quotas.fetching(Provider::Claude), "and does not end the query in flight");
-    quotas.complete(Provider::Claude, ready(vec![window(WindowKind::Weekly, 7.)]), start);
-    assert!(matches!(quotas.state(Provider::Claude), State::Ready { reading, .. } if reading.windows[0].used == 7.));
+    let [new] = quotas.due(start, true)[..] else { panic!("the new query starts at once") };
+    quotas.complete(new, ready(vec![window(WindowKind::Weekly, 7.)]), start);
+    quotas.complete(old, ready(vec![window(WindowKind::Weekly, 99.)]), start + MIN);
+    assert!(matches!(quotas.state(Provider::Claude), State::Ready { reading, .. } if reading.windows[0].used == 7.),
+        "the late answer from before is dropped even when it arrives last");
+    let [again] = quotas.refresh(start + 6 * MIN)[..] else { panic!("refresh") };
+    quotas.complete(old, ready(vec![]), start + 6 * MIN);
+    assert!(quotas.fetching(Provider::Claude), "and never ends a newer query in flight");
+    quotas.complete(again, ready(vec![]), start + 6 * MIN);
+    assert!(!quotas.fetching(Provider::Claude));
 }
 
 #[test]
@@ -159,13 +169,13 @@ fn turning_a_provider_off_and_on_keeps_the_wait_it_asked_for() {
     let start = Instant::now();
     let mut quotas = Quotas::new([true, false]);
     quotas.due(start, true);
-    quotas.complete(Provider::Claude, Outcome::Failed { message: "limitado".into(), retry_after: Some(30 * MIN) }, start);
+    answer(&mut quotas, Provider::Claude, Outcome::Failed { message: "limitado".into(), retry_after: Some(30 * MIN) }, start);
     assert_eq!(quotas.retry_wait(Provider::Claude, start + 10 * MIN), Some(20 * MIN));
     quotas.set_enabled(Provider::Claude, false);
     quotas.set_enabled(Provider::Claude, true);
     assert!(quotas.due(start + 10 * MIN, true).is_empty());
     assert_eq!(quotas.due(start + 30 * MIN, true), [Provider::Claude]);
-    quotas.complete(Provider::Claude, Outcome::Failed { message: "rede".into(), retry_after: None }, start + 30 * MIN);
+    answer(&mut quotas, Provider::Claude, Outcome::Failed { message: "rede".into(), retry_after: None }, start + 30 * MIN);
     assert_eq!(quotas.retry_wait(Provider::Claude, start + 31 * MIN), None, "only a wait the provider asked for is announced");
 }
 

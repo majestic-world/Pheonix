@@ -41,7 +41,11 @@ pub(crate) fn query(program: &OsStr) -> Outcome {
                 Ok(0) | Err(_) => break,
                 // A line this long is not a reply we wait for; the deadline ends the talk.
                 Ok(_) if !line.ends_with(b"\n") && line.len() as u64 == MAX_LINE => break,
-                Ok(_) => if lines.send(String::from_utf8_lossy(&line).into_owned()).is_err() { break },
+                // The protocol is UTF-8 JSON; anything else is not a reply.
+                Ok(_) => {
+                    let Ok(text) = String::from_utf8(line) else { break };
+                    if lines.send(text).is_err() { break; }
+                }
             }
         }
     });

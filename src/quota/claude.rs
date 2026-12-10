@@ -166,8 +166,16 @@ fn wait(value: &str, now: SystemTime) -> Option<Duration> {
     };
     let month = MONTHS.iter().position(|&m| m == month)? as i64 + 1;
     let [hour, minute, second] = time.split(':').collect::<Vec<_>>()[..] else { return None };
-    let number = |text: &str| text.parse::<i64>().ok();
-    let at = civil(number(year)?, month, number(day)?, number(hour)?, number(minute)?, number(second)?, 0)?;
+    let digits = |text: &str, width: usize| {
+        (text.len() == width && text.bytes().all(|b| b.is_ascii_digit())).then(|| text.parse::<i64>().ok()).flatten()
+    };
+    let year = digits(year, 4)?;
+    let (day, hour, minute, second) = (digits(day, 2)?, digits(hour, 2)?, digits(minute, 2)?, digits(second, 2)?);
+    if year < 1970 {
+        // Already past: no wait left.
+        return Some(Duration::ZERO);
+    }
+    let at = civil(year, month, day, hour, minute, second, 0)?;
     Some(at.duration_since(now).unwrap_or_default())
 }
 

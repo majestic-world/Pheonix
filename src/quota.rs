@@ -197,6 +197,20 @@ pub(crate) enum State {
     Failed { message: String },
 }
 
+/// One query in flight. Its answer counts only while the provider has not been turned
+/// off since it started.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Query {
+    pub provider: Provider,
+    generation: u64,
+}
+
+impl PartialEq<Provider> for Query {
+    fn eq(&self, provider: &Provider) -> bool {
+        self.provider == *provider
+    }
+}
+
 struct Slot {
     enabled: bool,
     state: State,
@@ -206,8 +220,8 @@ struct Slot {
     retry_at: Option<Instant>,
     /// The last reading a running chat passed on.
     live_at: Option<Instant>,
-    /// Queries started before the provider was last turned off; their answers are stale.
-    orphans: u32,
+    /// Bumped whenever the provider is turned off or on: older answers are stale.
+    generation: u64,
 }
 
 impl Slot {
@@ -219,7 +233,7 @@ impl Slot {
             requested: None,
             retry_at: None,
             live_at: None,
-            orphans: 0,
+            generation: 0,
         }
     }
 
@@ -267,8 +281,8 @@ impl Quotas {
     pub(crate) fn set_enabled(&mut self, provider: Provider, enabled: bool) {
         let slot = self.slot(provider);
         if slot.enabled != enabled {
-            let orphans = slot.orphans + u32::from(slot.fetching);
-            *slot = Slot { orphans, retry_at: slot.retry_at, ..Slot::new(enabled) };
+            let (generation, retry_at) = (slot.generation + 1, slot.retry_at);
+            *slot = Slot { generation, retry_at, ..Slot::new(enabled) };
         }
     }
 
@@ -293,7 +307,7 @@ impl Quotas {
     }
 
     /// Providers whose scheduled query is due; they are marked as in flight.
-    pub(crate) fn due(&mut self, now: Instant, active: bool) -> Vec<Provider> {
+    pub(crate) fn due(&mut self, now: Instant, active: bool) -> Vec<Query> {
         if !active {
             return Vec::new();
         }
@@ -306,12 +320,12 @@ impl Quotas {
     }
 
     /// The window came back to the front: refresh what is getting old.
-    pub(crate) fn activated(&mut self, now: Instant) -> Vec<Provider> {
+    pub(crate) fn activated(&mut self, now: Instant) -> Vec<Query> {
         self.start(now, |_, slot| slot.idle_for(now, STALE))
     }
 
     /// The user asked to refresh: every provider past its minimum interval.
-    pub(crate) fn refresh(&mut self, now: Instant) -> Vec<Provider> {
+    pub(crate) fn refresh(&mut self, now: Instant) -> Vec<Query> {
         self.start(now, |provider, slot| slot.idle_for(now, provider.manual_interval()))
     }
 
@@ -330,26 +344,22 @@ impl Quotas {
         self.slots[provider.index()].retry_at.filter(|&at| at > now).map(|at| at - now)
     }
 
-    fn start(&mut self, now: Instant, wanted: impl Fn(Provider, &Slot) -> bool) -> Vec<Provider> {
-        Provider::ALL.into_iter().filter(|&provider| {
+    fn start(&mut self, now: Instant, wanted: impl Fn(Provider, &Slot) -> bool) -> Vec<Query> {
+        Provider::ALL.into_iter().filter_map(|provider| {
             let slot = self.slot(provider);
             let ready = slot.retry_at.is_none_or(|at| now >= at);
             let go = slot.enabled && !slot.fetching && ready && wanted(provider, slot);
-            if go {
+            go.then(|| {
                 slot.fetching = true;
                 slot.requested = Some(now);
-            }
-            go
+                Query { provider, generation: slot.generation }
+            })
         }).collect()
     }
 
-    pub(crate) fn complete(&mut self, provider: Provider, outcome: Outcome, now: Instant) {
-        let slot = self.slot(provider);
-        if slot.orphans > 0 {
-            slot.orphans -= 1;
-            return;
-        }
-        if !slot.enabled {
+    pub(crate) fn complete(&mut self, query: Query, outcome: Outcome, now: Instant) {
+        let slot = self.slot(query.provider);
+        if !slot.enabled || slot.generation != query.generation {
             return;
         }
         slot.fetching = false;

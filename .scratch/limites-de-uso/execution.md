@@ -13,3 +13,23 @@ Ordem: 01 → 02 → 03 → 04 → 05 → 06. Seams confirmados pelo usuário: A
 - O `stream-json` do Claude emite `rate_limit_event` com `rate_limit_info` (`utilization` em fração 0–1, `resetsAt` em segundos, `unifiedWindows`), segundo implementações abertas; premissa da spec confirmada.
 
 ## Progresso
+
+| Ticket | Commit | Evidência |
+|---|---|---|
+| 01 | `99a28a5` | Seam A, 11 testes |
+| 02 e 03 | `103d886` | Seam C para Codex e Claude; rodapé e painel verificados na janela real |
+| 04 | `1c159c1` | Seam B nos drivers do Codex e do Claude |
+| 05 | `63c7adb` | Mesclagem do perfil testada; alternância e reinício verificados na janela real |
+| 06 | `180f317` | Documentação e changelog |
+| Revisão | `7c32da9` | Correções dos dois eixos; 365 testes passaram, build `fast` sem avisos |
+
+## Decisões da revisão
+
+- Corrigidos: respostas órfãs após desligar e religar; pausa do provedor mantida ao religar; `Retry-After` em data HTTP; `-32600` do Codex como login ausente; prazo de 10 s com fila de notificações e linhas limitadas a 1 MiB; renovação omitida preservada na mesclagem; cores antes do arredondamento; "Nova tentativa" só com pausa pedida; imports no topo; nomes de janelas do Claude num só lugar.
+- Mantidos, com justificativa:
+  - User-Agent `Phoenix-IDE/<versão>` em vez de `claude-code/<versão>`: a consulta real respondeu 200 sem se passar pelo CLI.
+  - Seam A sem interface `QuotaSource`: o agendamento é puro e os testes injetam os resultados das fontes diretamente; uma interface só para teste seria generalidade especulativa. O despacho real foi verificado na janela.
+  - Falha de consulta substitui a leitura, como a spec define os estados.
+  - Títulos em inglês da spec seguem o modelo do `to-spec` usado nas outras specs.
+
+Próximo passo: nenhum; aceite integral sujeito ao resultado da revisão das correções.

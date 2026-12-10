@@ -1,5 +1,5 @@
 //! The footer's limits button, its panel and the glue that runs the scheduled queries.
-use super::{Provider, State, Window as QuotaWindow, age, claude, clock, codex, local_time, renewal, span};
+use super::{Provider, Query, State, Window as QuotaWindow, age, claude, clock, codex, local_time, renewal, span};
 use crate::{Phoenix, TOOLS, chrome::agent_logo, resources::FooterPanel, theme::*};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{scroll::ScrollableElement, tooltip::Tooltip};
@@ -96,24 +96,24 @@ impl Phoenix {
         self.query_limits(due, cx);
     }
 
-    fn query_limits(&mut self, providers: Vec<Provider>, cx: &mut Context<Self>) {
-        if providers.is_empty() {
+    fn query_limits(&mut self, queries: Vec<Query>, cx: &mut Context<Self>) {
+        if queries.is_empty() {
             return;
         }
-        for provider in providers {
-            let task = match provider {
+        for query in queries {
+            let task = match query.provider {
                 Provider::Claude => cx.background_spawn(async { claude::query() }),
                 Provider::Codex => {
                     // The same CLI the chat starts.
-                    let program: OsString = self.prefs.programs[provider.tool()].clone()
-                        .map_or_else(|| provider.command().into(), Into::into);
+                    let program: OsString = self.prefs.programs[Provider::Codex.tool()].clone()
+                        .map_or_else(|| Provider::Codex.command().into(), Into::into);
                     cx.background_spawn(async move { codex::query(&program) })
                 }
             };
             cx.spawn(async move |this, cx| {
                 let outcome = task.await;
                 let _ = this.update(cx, |v, cx| {
-                    v.quotas.complete(provider, outcome, Instant::now());
+                    v.quotas.complete(query, outcome, Instant::now());
                     cx.notify();
                 });
             }).detach();
@@ -241,9 +241,9 @@ impl Phoenix {
             }, p.warning),
             State::Unavailable(reason) => note(format!("Indisponível: {reason}"), p.muted),
             State::Failed { message } => {
-                // Only a wait the provider asked for; otherwise the next scheduled query retries.
+                // A wait the provider asked for; the scheduled queries resume after it.
                 let retry = self.quotas.retry_wait(provider, now)
-                    .map_or(String::new(), |wait| format!(" Nova tentativa em {}.", wait_text(wait)));
+                    .map_or(String::new(), |wait| format!(" O provedor pediu uma pausa de {}.", wait_text(wait)));
                 note(format!("Erro: {message}{retry}"), p.git_deleted)
             }
         };
