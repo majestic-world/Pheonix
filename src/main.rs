@@ -20,6 +20,7 @@ mod modal;
 mod keys;
 mod repository;
 mod resource_panel;
+mod quota;
 mod resources;
 mod review;
 mod search;
