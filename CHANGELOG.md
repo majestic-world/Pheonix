@@ -15,7 +15,7 @@
 - O fundo escurecido das janelas de diálogo agora cobre também a barra de título. Arrastar a janela e os botões de minimizar, maximizar e fechar continuam funcionando com um diálogo aberto.
 
 ### Skills
-- `phoenix-code-review` gasta menos tempo e tokens sem perder rigor: o coordenador mapeia o escopo uma vez e os revisores partem desse mapa, o número de revisores acompanha o tamanho da mudança (um só para commits e funcionalidades pequenas), cada um investiga com profundidade limitada e eles trocam pistas entre si por um registro compartilhado, que também confirma achados em consenso. O coordenador confere as linhas citadas antes de cada achado entrar na tabela, e o relatório continua na mesma tabela P0–P3.
+- `phoenix-code-review` gasta menos tempo e tokens sem perder rigor: o coordenador mapeia o escopo uma vez e os revisores partem desse mapa, o número de revisores acompanha o tamanho da mudança (um só para commits e funcionalidades pequenas), cada um começa pelo diff e investiga com profundidade limitada, sem cortar o fluxo de uma funcionalidade até o armazenamento, e todos aplicam as quatro análises. Os revisores passam pistas ao dono de cada área por um registro compartilhado e, quando não podem gravar arquivos (como no Codex somente leitura), pela própria resposta; o coordenador recolhe as pistas pendentes e confere as linhas citadas antes de cada achado entrar na tabela. Só conta como consenso o achado que dois revisores sustentaram com evidência própria. O relatório continua na mesma tabela P0–P3.
 
 ## 0.9
 
