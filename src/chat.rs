@@ -171,10 +171,33 @@ trait Protocol: Send {
     fn frame(&mut self, frame: Value, io: &mut Wire);
 }
 
+#[derive(Clone, Copy)]
+enum SendWait {
+    Activity,
+    Cancellation,
+}
+
+impl SendWait {
+    fn limit(self) -> Duration {
+        Duration::from_secs(match self {
+            Self::Activity => 120,
+            Self::Cancellation => 10,
+        })
+    }
+
+    fn timeout_message(self) -> &'static str {
+        match self {
+            Self::Activity => "O agente não deu sinal de atividade em 120 segundos. A sessão foi encerrada sem confirmar o envio.",
+            Self::Cancellation => "O agente não respondeu ao cancelamento em 10 segundos. A sessão foi encerrada.",
+        }
+    }
+}
+
 struct Wire {
     stdin: Box<dyn Write + Send>,
     events: Sender<Event>,
     ready: bool,
+    send_wait: Option<(Instant, SendWait)>,
     closed: bool,
     failure: Option<String>,
     #[cfg(test)]
@@ -186,12 +209,32 @@ impl Wire {
             stdin: Box::new(stdin),
             events,
             ready: false,
+            send_wait: None,
             closed: false,
             failure: None,
             #[cfg(test)]
             frames: None,
         }
     }
+    fn dispatch(&mut self, protocol: &mut dyn Protocol, action: Action, now: Instant) {
+        match action {
+            Action::Send(_) => self.send_wait = Some((now + SendWait::Activity.limit(), SendWait::Activity)),
+            Action::Cancel if let Some((deadline, SendWait::Activity)) = self.send_wait => {
+                self.send_wait = Some((deadline.min(now + SendWait::Cancellation.limit()), SendWait::Cancellation));
+            }
+            _ => {}
+        }
+        protocol.action(action, self);
+    }
+
+    fn deadline(&self, startup: Instant) -> Option<(Instant, &'static str)> {
+        if !self.ready {
+            Some((startup, "O agente não concluiu a inicialização do chat em 90 segundos."))
+        } else {
+            self.send_wait.map(|(deadline, wait)| (deadline, wait.timeout_message()))
+        }
+    }
+
     fn send(&mut self, frame: Value) {
         #[cfg(test)]
         if let Some(frames) = &mut self.frames {
@@ -218,6 +261,14 @@ impl Wire {
             }
         }
         self.ready |= matches!(event, Event::Ready);
+        match (&event, self.send_wait) {
+            (Event::SendAccepted, Some((_, SendWait::Activity)))
+            | (Event::SendRejected | Event::SendCancelled, _)
+            | (Event::Busy(false) | Event::InterruptRejected, Some((_, SendWait::Cancellation))) => {
+                self.send_wait = None;
+            }
+            _ => {}
+        }
         self.closed |= matches!(event, Event::Closed(_));
         if self.events.send_blocking(event).is_err() {
             self.closed = true;
@@ -379,16 +430,19 @@ impl ChatSession {
                 Agent::Omp | Agent::OpenCode => Box::new(acp::Driver::new(agent, &cwd)),
             };
             protocol.start(&mut io);
-            let deadline = Instant::now() + Duration::from_secs(90);
+            let startup_deadline = Instant::now() + Duration::from_secs(90);
             let reason = loop {
                 if io.closed { break String::new(); }
                 if let Some(error) = io.failure.take() { break error; }
-                let incoming = match next_input(&controls, &inbox, (!io.ready).then_some(deadline)) {
+                let deadline = io.deadline(startup_deadline);
+                let incoming = match next_input(&controls, &inbox, deadline.map(|(at, _)| at)) {
                     Ok(input) => input,
-                    Err(_) => break "O agente não concluiu a inicialização do chat em 90 segundos.".into(),
+                    // Stop the old process before unlocking the draft. It could have
+                    // received the prompt even though it never sent an acknowledgment.
+                    Err(_) => break deadline.expect("only a timed wait can expire").1.into(),
                 };
                 match incoming {
-                    Some(Input::Action(action)) => protocol.action(action, &mut io),
+                    Some(Input::Action(action)) => io.dispatch(protocol.as_mut(), action, Instant::now()),
                     Some(Input::Frame(frame)) => protocol.frame(frame, &mut io),
                     Some(Input::Diagnostic(text)) => io.emit(Event::Text { kind: Kind::Info, key: "process:stderr".into(), text, append: true }),
                     Some(Input::End(Some(error))) => break error,

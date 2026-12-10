@@ -1,6 +1,7 @@
 use super::*;
 use async_channel::Receiver;
 use crate::chat::prompt::mixed_fixture;
+use std::time::{Duration, Instant};
 
 struct Peer {
     driver: Driver,
@@ -86,6 +87,74 @@ impl Peer {
             })
             .unwrap()
     }
+}
+
+#[test]
+fn silent_send_expires_but_an_accepted_turn_has_no_send_deadline() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.drain();
+    let sent = Instant::now();
+    peer.wire.dispatch(&mut peer.driver, Action::Send("question".into()), sent);
+    let request = peer.call();
+    assert_eq!(request["method"], "session/prompt");
+    peer.update("s", json!({"sessionUpdate":"usage_update","used":30000,"size":500000}));
+    assert!(!peer.drain().iter().any(|e| matches!(e, Event::SendAccepted)));
+    let (expires, message) = peer.wire.deadline(sent).unwrap();
+    assert_eq!(expires, sent + Duration::from_secs(120));
+    assert!(message.contains("sem confirmar o envio"));
+
+    peer.update("s", json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Thinking"}}));
+    assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true), Event::Text { kind: Kind::Thought, .. }]));
+    assert!(peer.wire.deadline(sent).is_none(), "do not cut off a long accepted response");
+}
+
+#[test]
+fn cancelling_a_silent_send_shortens_the_wait_and_acknowledgment_preserves_the_session() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.drain();
+    let sent = Instant::now();
+    let stopped = sent + Duration::from_secs(3);
+    peer.wire.dispatch(&mut peer.driver, Action::Send("question".into()), sent);
+    let request = peer.call();
+    peer.wire.dispatch(&mut peer.driver, Action::Cancel, stopped);
+    assert_eq!(peer.call()["method"], "session/cancel");
+    let (expires, message) = peer.wire.deadline(sent).unwrap();
+    assert_eq!(expires, stopped + Duration::from_secs(10));
+    assert!(message.contains("não respondeu ao cancelamento"));
+    peer.answer(&request, json!({"stopReason":"cancelled"}));
+    assert!(matches!(peer.drain().as_slice(), [Event::Text { kind: Kind::Info, .. }, Event::SendCancelled, Event::Busy(false)]));
+    assert!(peer.wire.deadline(sent).is_none());
+    peer.prompt();
+}
+
+#[test]
+fn late_activity_does_not_unblock_a_cancellation_the_agent_has_not_answered() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.drain();
+    let sent = Instant::now();
+    peer.wire.dispatch(&mut peer.driver, Action::Send("question".into()), sent);
+    let request = peer.call();
+    peer.wire.dispatch(&mut peer.driver, Action::Cancel, sent);
+    peer.call();
+    peer.update("s", json!({"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"Late activity"}}));
+    assert!(matches!(peer.drain().as_slice(), [Event::SendAccepted, Event::Busy(true), Event::Text { kind: Kind::Thought, .. }]));
+    assert_eq!(peer.wire.deadline(sent).unwrap().0, sent + Duration::from_secs(10));
+    peer.answer(&request, json!({"stopReason":"cancelled"}));
+    assert!(matches!(peer.drain().last(), Some(Event::Busy(false))));
+    assert!(peer.wire.deadline(sent).is_none());
+}
+
+#[test]
+fn rejected_send_clears_the_deadline_before_the_next_attempt() {
+    let mut peer = Peer::open(json!({"sessionId":"s"}));
+    peer.drain();
+    let sent = Instant::now();
+    peer.wire.dispatch(&mut peer.driver, Action::Send("question".into()), sent);
+    let request = peer.call();
+    peer.frame(json!({"jsonrpc":"2.0","id":request["id"],"error":{"code":-32602,"message":"rejected"}}));
+    assert!(matches!(peer.drain().as_slice(), [Event::Text { kind: Kind::Error, .. }, Event::SendRejected, Event::Busy(false)]));
+    assert!(peer.wire.deadline(sent).is_none());
+    peer.prompt();
 }
 
 #[test]

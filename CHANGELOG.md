@@ -29,6 +29,7 @@
 - O campo de mensagem do Chat mantém a borda discreta ao receber foco, sem o contorno branco.
 - O campo de mensagem do commit também mantém a borda discreta ao receber foco no painel Git.
 - No Chat do Oh My Pi, o painel **Tarefas** some 60 segundos depois que todas as tarefas forem concluídas ou abandonadas. Tarefas em aberto e subagentes continuam visíveis.
+- O Chat agora mostra **Aguardando o agente…** enquanto espera o primeiro sinal de resposta. Se o envio não for confirmado em 2 minutos, ou o cancelamento de um envio pendente não for respondido em até 10 segundos, a sessão é encerrada. O rascunho não confirmado pode ser recuperado em um novo Chat, sem reenvio automático.
 
 ## 0.10
 

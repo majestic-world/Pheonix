@@ -547,7 +547,7 @@ impl ChatView {
         } else if self.cancelling {
             Some(("Interrompendo…", palette().git_modified))
         } else if self.awaiting_send {
-            Some(("Aguardando confirmação do envio…", palette().muted))
+            Some(("Aguardando o agente…", palette().muted))
         } else if self.busy {
             Some(("Trabalhando…", palette().accent))
         } else if let Some(problem) = attachment_problem {
