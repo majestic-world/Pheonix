@@ -1,5 +1,5 @@
 use super::{Browser, navigation::Change};
-use crate::{NewPowerShellTab, Phoenix, RunProject, ToggleSettings, search::OpenSearch};
+use crate::{NewPowerShellTab, Phoenix, RunProject, ToggleSettings, search::ToggleSearch};
 use async_channel::Sender;
 use gpui::{Action, Context, Focusable as _, Window};
 use std::rc::Rc;
@@ -85,7 +85,7 @@ impl Browser {
             Event::NewShell => Box::new(NewPowerShellTab),
             Event::Settings => Box::new(ToggleSettings),
             Event::Run => Box::new(RunProject),
-            Event::Search => Box::new(OpenSearch),
+            Event::Search => Box::new(ToggleSearch),
         };
         if self.visible.get() && host.active == tab && w.is_window_active()
             && host.browser.as_ref().is_some_and(|current| Rc::ptr_eq(self, current))

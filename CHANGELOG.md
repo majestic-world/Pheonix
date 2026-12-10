@@ -12,6 +12,7 @@
 ### Projetos e workspaces
 - **Excluir workspace** agora pergunta o que fazer com os projetos dele: **Mover para a raiz** os mantém na lista, fora do workspace, e **Remover projetos** os tira da lista junto com o workspace. Nada é apagado do disco; se houver terminais em execução ou arquivos não salvos nesses projetos, o Phoenix lista o que será perdido e pede confirmação antes de remover.
 - No diálogo **Excluir workspace**, é possível escolher **Remover projetos** pelo teclado.
+- **F3** agora fecha **Pesquisar projetos** quando a pesquisa já está aberta.
 
 ### Terminal
 - As abas de terminal podem ser divididas em painéis, como no Orca: `Ctrl+\` abre um PowerShell à direita e `Ctrl+Shift+\` abaixo, também pelo botão direito na aba. Cada painel tem o próprio shell, um cabeçalho com os botões de dividir e fechar, e as divisões podem ser aninhadas e redimensionadas arrastando a faixa entre os painéis. As divisões não são restauradas ao reabrir o Phoenix.

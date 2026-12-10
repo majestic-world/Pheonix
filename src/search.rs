@@ -1,6 +1,6 @@
 //! Project search, after IntelliJ's Search Everywhere: one field over the projects and
-//! worktrees listed in the rail, for when there are too many to scan by eye. F3 or the
-//! header's magnifier opens it; Tab switches tabs, Enter opens the selected folder.
+//! worktrees listed in the rail, for when there are too many to scan by eye. F3 toggles it;
+//! the header's magnifier opens it. Tab switches tabs, Enter opens the selected folder.
 use crate::{Phoenix, modal, theme::palette, workspace::project_tile};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
@@ -10,7 +10,7 @@ use gpui_kit::component::{
 };
 use std::{collections::BinaryHeap, ops::Range, path::PathBuf};
 
-actions!(search, [OpenSearch, SearchUp, SearchDown, NextScope, PreviousScope]);
+actions!(search, [ToggleSearch, SearchUp, SearchDown, NextScope, PreviousScope]);
 
 const CONTEXT: &str = "PhoenixSearch";
 const ROW_HEIGHT: f32 = 34.;
@@ -18,7 +18,7 @@ const LIST_ROWS: usize = 12;
 
 pub(crate) fn bind_keys(cx: &mut App) {
     cx.bind_keys([
-        KeyBinding::new("f3", OpenSearch, None),
+        KeyBinding::new("f3", ToggleSearch, None),
         KeyBinding::new("up", SearchUp, Some(CONTEXT)),
         KeyBinding::new("down", SearchDown, Some(CONTEXT)),
         KeyBinding::new("tab", NextScope, Some(CONTEXT)),
@@ -484,6 +484,14 @@ impl Render for Search {
 }
 
 impl Phoenix {
+    pub(crate) fn toggle_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if modal::is_form::<Search>(cx) {
+            modal::cancel(w, cx);
+        } else {
+            self.open_search(w, cx);
+        }
+    }
+
     /// Open the project search over the rail's projects, on the tab used last.
     pub(crate) fn open_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         if modal::is_open(cx) || self.creator.is_some() || self.footer_popover.is_some() {

@@ -376,8 +376,8 @@ impl Render for Phoenix {
                 }
                 cx.stop_propagation();
             }))
-            .capture_action(cx.listener(|v, _: &search::OpenSearch, w, cx| {
-                v.open_search(w, cx);
+            .capture_action(cx.listener(|v, _: &search::ToggleSearch, w, cx| {
+                v.toggle_search(w, cx);
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {

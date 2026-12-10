@@ -6,6 +6,7 @@ use crate::{
 use gpui::{prelude::*, *};
 use gpui_kit::base::InteractiveElementExt as _;
 use gpui_kit::component::{FocusTrapElement, scroll::ScrollableElement};
+use std::any::TypeId;
 
 struct Pending {
     focus: FocusHandle,
@@ -122,6 +123,12 @@ fn open(content: Content, previous: Option<FocusHandle>, initial: Option<&FocusH
 
 pub fn is_open(cx: &App) -> bool {
     cx.global::<Modal>().0.is_some()
+}
+
+pub(crate) fn is_form<T: 'static>(cx: &App) -> bool {
+    cx.global::<Modal>().0.as_ref().is_some_and(|pending| {
+        matches!(&pending.content, Content::Form { view, .. } if view.entity_type() == TypeId::of::<T>())
+    })
 }
 
 pub(crate) fn cancel(window: &mut Window, cx: &mut App) {
