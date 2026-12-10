@@ -636,10 +636,20 @@ impl Phoenix {
             .px(px(28.)).pt(px(28.)).pb(px(12.))
             .child(div().flex().flex_col().gap(px(4.))
                 .child(div().text_size(px(24.)).font_weight(FontWeight::SEMIBOLD).child("Preferências"))
-                .child(div().text_size(px(13.)).text_color(rgb(p.muted)).child(match workspace::Preferences::path() {
-                    Ok(path) => format!("Salvas automaticamente em {}.", path.display()),
-                    Err(error) => format!("Preferências indisponíveis: {error:#}"),
-                })))
+                .child(match workspace::Preferences::path() {
+                    Ok(path) => div().flex().items_center().justify_between().gap(px(12.))
+                        .child(div().text_size(px(13.)).text_color(rgb(p.muted))
+                            .child("Salvas automaticamente nos dados do Phoenix, em AppData."))
+                        .child(action("settings-folder", "Abrir pasta", cx.listener(move |v, _, _, cx| {
+                            let folder = path.parent().unwrap_or(&path);
+                            if let Err(e) = crate::files::reveal(folder, false) {
+                                v.notice = format!("Não foi possível abrir o Explorador: {e}");
+                                cx.notify();
+                            }
+                        }))),
+                    Err(error) => div().text_size(px(13.)).text_color(rgb(p.muted))
+                        .child(format!("Preferências indisponíveis: {error:#}")),
+                }))
             .child(tabs);
         let cards = div().w_full().max_w(px(760.)).mx_auto().flex().flex_col().gap(px(16.))
             .px(px(28.)).pt(px(4.)).pb(px(28.));
