@@ -482,6 +482,7 @@ impl Phoenix {
                     .child(icon("icons/check.svg", palette().accent, 14.)).child("Elemento copiado"))
             })
             .child(div().w(px(1.)).h(px(14.)).flex_none().bg(rgb(palette().selected)))
+            .children(self.limits_button(cx))
             .child(div().id("resources").role(Role::Button).aria_label("Gerenciador de recursos")
                 .tab_index(0).cursor_pointer().flex_none().flex().items_center()
                 .gap(px(6.)).h(px(25.)).px(px(6.)).rounded(px(6.))
@@ -700,7 +701,7 @@ impl Phoenix {
             .bg(rgb(palette().panel))
             .overflow_hidden();
         let update_notice = self.render_update_notice(cx);
-        let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.resources.is_some()
+        let obscured = crate::modal::is_open(cx) || self.creator.is_some() || self.footer_popover.is_some()
             || update_notice.is_some() || (nav && self.browser.is_some() && self.project_palette_open(cx));
         if let Some(browser) = &self.browser {
             if self.settings || launchpad {
@@ -925,7 +926,7 @@ impl Phoenix {
         #[cfg(windows)]
         let frame = frame.child(self.title_bar(
             w,
-            self.resources.is_some() || self.creator.is_some() || crate::modal::is_open(cx),
+            self.footer_popover.is_some() || self.creator.is_some() || crate::modal::is_open(cx),
         ));
         #[cfg(not(windows))]
         let frame = frame.pt_2();
@@ -933,7 +934,7 @@ impl Phoenix {
             layout
                 .relative()
                 .children(update_notice)
-                .children(self.resources_overlay(cx))
+                .children(self.footer_overlay(w, cx))
                 .children(self.creator_overlay(cx))
                 .children(crate::modal::overlay(cx)),
         )

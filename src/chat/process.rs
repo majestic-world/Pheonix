@@ -61,7 +61,7 @@ pub(crate) fn pipe() -> Result<(File, File)> {
 }
 
 pub(crate) struct Child(OwnedHandle);
-pub(super) struct PipedChild {
+pub(crate) struct PipedChild {
     pub child: Child,
     pub stdin: File,
     pub stdout: File,

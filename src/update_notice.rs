@@ -107,7 +107,7 @@ impl Phoenix {
     }
 
     fn update_covered(&self, cx: &App) -> bool {
-        modal::is_open(cx) || self.creator.is_some() || self.resources.is_some()
+        modal::is_open(cx) || self.creator.is_some() || self.footer_popover.is_some()
     }
 
     pub(crate) fn render_update_notice(&self, cx: &Context<Self>) -> Option<Div> {

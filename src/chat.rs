@@ -301,7 +301,7 @@ fn read_pipe(pipe: impl Read, stdout: bool, tx: flume::Sender<Input>) {
     }
 }
 
-fn spawn_agent<'a>(
+pub(crate) fn spawn_agent<'a>(
     args: impl IntoIterator<Item = &'a str>,
     program: &OsStr,
     cwd: &Path,

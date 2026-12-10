@@ -486,7 +486,7 @@ impl Render for Search {
 impl Phoenix {
     /// Open the project search over the rail's projects, on the tab used last.
     pub(crate) fn open_search(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if modal::is_open(cx) || self.creator.is_some() || self.resources.is_some() {
+        if modal::is_open(cx) || self.creator.is_some() || self.footer_popover.is_some() {
             return;
         }
         let places = self.search_places(cx);

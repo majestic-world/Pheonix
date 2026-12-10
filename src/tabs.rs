@@ -285,7 +285,7 @@ impl Phoenix {
         let unclaimed = self.terminal_focus_on_return
             || window.focused(cx).is_none_or(|focused| focused == self.workspace_focus);
         let visible = self.session().is_some() && !self.settings && !self.launcher_open
-            && self.creator.is_none() && self.resources.is_none() && !crate::modal::is_open(cx);
+            && self.creator.is_none() && self.footer_popover.is_none() && !crate::modal::is_open(cx);
         if unclaimed && visible {
             window.focus(&self.focus, cx);
         }

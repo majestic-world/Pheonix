@@ -1,12 +1,21 @@
-//! The resource monitor samples only while its popover is open.
+//! The footer popovers: the resource monitor samples only while its popover is open.
 use crate::{Phoenix, theme::*, usage::{Sampler, Snapshot, TerminalRoot}};
 use gpui::{prelude::*, *};
 use std::{collections::HashSet, path::PathBuf, time::Duration};
 
-pub(crate) struct ResourcePopover {
-    view: Entity<ResourceManager>,
+/// The panel a footer button opens over the window.
+pub(crate) enum FooterPanel {
+    Resources(Entity<ResourceManager>),
+    /// Subscription limits; drawn from the app's own state.
+    Limits,
+}
+
+pub(crate) struct FooterPopover {
+    pub(crate) panel: FooterPanel,
     focus: FocusHandle,
     previous: Option<FocusHandle>,
+    /// Repaints while open, for panels that count time down.
+    _ticker: Option<Task<()>>,
 }
 
 pub(crate) struct ResourceManager {
@@ -72,7 +81,7 @@ impl ResourceManager {
     }
 
     pub(super) fn close(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        let _ = self.owner.update(cx, |app, cx| app.close_resources(w, cx));
+        let _ = self.owner.update(cx, |app, cx| app.close_footer_popover(w, cx));
     }
 }
 
@@ -80,35 +89,45 @@ impl Phoenix {
     pub(crate) fn open_resources(&mut self, w: &mut Window, cx: &mut Context<Self>) {
         let owner = cx.weak_entity();
         let view = cx.new(|cx| ResourceManager::new(owner, cx));
+        self.open_footer_popover(FooterPanel::Resources(view), None, w, cx);
+    }
+
+    pub(crate) fn open_footer_popover(
+        &mut self, panel: FooterPanel, ticker: Option<Task<()>>, w: &mut Window, cx: &mut Context<Self>,
+    ) {
         let focus = cx.focus_handle();
         let previous = w.focused(cx);
         w.focus(&focus, cx);
-        self.resources = Some(ResourcePopover { view, focus, previous });
+        self.footer_popover = Some(FooterPopover { panel, focus, previous, _ticker: ticker });
         cx.notify();
     }
 
-    fn close_resources(&mut self, w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(popover) = self.resources.take() {
+    pub(crate) fn close_footer_popover(&mut self, w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(popover) = self.footer_popover.take() {
             w.focus(popover.previous.as_ref().unwrap_or(&self.workspace_focus), cx);
             cx.notify();
         }
     }
 
-    pub(crate) fn resources_overlay(&self, cx: &Context<Self>) -> Option<Stateful<Div>> {
-        let popover = self.resources.as_ref()?;
+    pub(crate) fn footer_overlay(&self, w: &Window, cx: &Context<Self>) -> Option<Stateful<Div>> {
+        let popover = self.footer_popover.as_ref()?;
+        let (label, content) = match &popover.panel {
+            FooterPanel::Resources(view) => ("Gerenciador de recursos", view.clone().into_any_element()),
+            FooterPanel::Limits => ("Limites de uso", self.limits_panel(w, cx).into_any_element()),
+        };
         let outside = div().id("resources-outside").absolute().inset_0()
-            .on_click(cx.listener(|app, _, w, cx| app.close_resources(w, cx)));
+            .on_click(cx.listener(|app, _, w, cx| app.close_footer_popover(w, cx)));
         let dialog = div().id("resources-dialog").role(Role::Dialog)
-            .aria_label("Gerenciador de recursos").track_focus(&popover.focus)
+            .aria_label(label).track_focus(&popover.focus)
             .on_key_down(cx.listener(|app, e: &KeyDownEvent, w, cx| {
                 if e.keystroke.key == "escape" {
-                    app.close_resources(w, cx);
+                    app.close_footer_popover(w, cx);
                     cx.stop_propagation();
                 }
             }))
             .relative().occlude().w_full().max_w(px(536.)).min_h_0()
             .rounded(px(16.)).overflow_hidden().border_1().border_color(rgb(palette().selected))
-            .bg(rgb(palette().panel)).shadow_lg().child(popover.view.clone());
+            .bg(rgb(palette().panel)).shadow_lg().child(content);
         Some(div().id("resources-scrim").absolute().inset_0().occlude().flex()
             .items_center().justify_center().p_3().bg(rgba(palette().scrim))
             .child(outside).child(dialog))

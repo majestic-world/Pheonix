@@ -91,7 +91,9 @@ struct Phoenix {
     accent_pickers: Option<[Entity<ColorPickerState>; 2]>,
     /// One color picker per listed project, behind its swatch in the rail.
     project_pickers: HashMap<PathBuf, Entity<ColorPickerState>>,
-    resources: Option<resources::ResourcePopover>,
+    footer_popover: Option<resources::FooterPopover>,
+    /// Subscription limits of the agents, measured in the background.
+    quotas: quota::Quotas,
     /// Installed PowerShell families, read while the preferences page is open.
     shells: Option<Vec<shell::Installed>>,
     notice: String,
@@ -340,12 +342,12 @@ impl Render for Phoenix {
                 }
             }))
             .on_action(cx.listener(|v, _: &ToggleSettings, w, cx| {
-                if !modal::is_open(cx) && v.creator.is_none() && v.resources.is_none() {
+                if !modal::is_open(cx) && v.creator.is_none() && v.footer_popover.is_none() {
                     v.toggle_settings(w, cx);
                 }
             }))
             .capture_action(cx.listener(|v, _: &RunProject, w, cx| {
-                if !modal::is_open(cx) && v.creator.is_none() && v.resources.is_none() {
+                if !modal::is_open(cx) && v.creator.is_none() && v.footer_popover.is_none() {
                     v.run_project(w, cx);
                 }
                 cx.stop_propagation();
@@ -355,7 +357,7 @@ impl Render for Phoenix {
                 cx.stop_propagation();
             }))
             .capture_action(cx.listener(|v, _: &NewPowerShellTab, w, cx| {
-                if modal::is_open(cx) || v.creator.is_some() || v.resources.is_some() {
+                if modal::is_open(cx) || v.creator.is_some() || v.footer_popover.is_some() {
                     cx.stop_propagation();
                     return;
                 }
@@ -426,6 +428,7 @@ fn main() {
                         if w.is_window_active() {
                             v.restore_terminal_focus(w, cx);
                             v.load_all_trees(cx);
+                            v.limits_activated(cx);
                         } else {
                             v.terminal_focus_on_return = v.focus.is_focused(w);
                         }
@@ -465,7 +468,8 @@ fn main() {
                         settings: false,
                         font_picker,
                         accent_pickers: None,
-                        resources: None,
+                        footer_popover: None,
+                        quotas: quota::Quotas::new([true, true]),
                         shells: None,
                         notice,
                         update_notice: Default::default(),
@@ -481,6 +485,7 @@ fn main() {
                     };
                     phoenix.load_all_trees(cx);
                     phoenix.check_for_update(cx);
+                    phoenix.start_limits(window, cx);
                     phoenix
                 })
             })

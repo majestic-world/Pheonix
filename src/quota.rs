@@ -9,6 +9,10 @@ use std::{
 #[cfg(test)]
 mod tests;
 
+pub(crate) mod claude;
+pub(crate) mod codex;
+mod panel;
+
 /// Between two scheduled queries while the window stays active.
 const PERIOD: Duration = Duration::from_secs(15 * 60);
 /// Returning to the window refreshes readings older than this.
