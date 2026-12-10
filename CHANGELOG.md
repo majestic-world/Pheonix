@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.11
+
+### Limites de uso
+- Novo botão **Limites** no rodapé, ao lado de **Recursos**: mostra quanto do plano do Claude e do Codex já foi usado, pela janela mais apertada de cada um, com destaque a partir de 80% e de 95%. O painel **Limites de uso** detalha as janelas de 5 horas, semanal e semanal por modelo, com o percentual, quando cada uma renova e o plano da conta. Os números vêm dos provedores, com o login que o Claude Code e o Codex CLI já têm, e acompanham os chats abertos durante os turnos.
+- O Phoenix consulta ao abrir, a cada 15 minutos com a janela ativa e ao voltar para ela; **Atualizar** respeita um intervalo mínimo por provedor e a pausa que o provedor pedir. Sem login, com login por chave de API ou sem o CLI instalado, o painel explica por que não há números.
+- Em **Preferências → Limites de uso**, desligue a consulta de cada provedor; o Phoenix deixa de consultá-lo e apaga os dados guardados.
+
 ## 0.10
 
 ### Projetos e workspaces
