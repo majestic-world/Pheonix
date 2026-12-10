@@ -186,4 +186,5 @@ Os números vêm do próprio provedor, usando o login que o CLI de cada agente j
 - Referência do protocolo do Codex e das peculiaridades de `primary` e `secondary`: [openai/codex#56932](https://github.com/openai/codex/discussions/56932).
 - É a primeira vez que o Phoenix lê uma credencial de agente. O padrão ligado segue o Orca e é uma premissa: trocar para desligado não muda a arquitetura.
 - Pendente de confirmação durante a implementação: o ambiente efetivo dos processos de chat (para herdar `CODEX_HOME` e `CLAUDE_CONFIG_DIR` na consulta avulsa) e o caminho de `.credentials.json` no Windows.
+- Decisão posterior do usuário: quando o login do Claude Code estiver vencido ou ausente, a fonte Claude usa o login OAuth da Anthropic do Oh My Pi (`agent.db`, somente leitura), sem renová-lo.
 - O próximo passo recomendado é `/phoenix-implement-plan` com esta spec.

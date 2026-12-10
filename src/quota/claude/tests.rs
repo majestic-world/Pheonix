@@ -53,30 +53,87 @@ fn refusals_map_to_states_and_honour_the_requested_wait() {
     assert!(matches!(interpret(200, None, &vec![b' '; LIMIT + 1], now), Outcome::Failed { .. }), "an oversized body is refused");
 }
 
+fn login(token: &str, expires: u64, plan: Option<&str>, account: Option<&str>) -> Login {
+    Login {
+        token: Token(token.into()),
+        expires: at(expires),
+        plan: plan.map(Into::into),
+        account: account.map(Into::into),
+    }
+}
+
 #[test]
-fn credentials_come_from_the_claude_code_login_and_never_outlive_it() {
+fn the_claude_code_login_is_read_with_its_plan_account_and_expiry() {
     let dir = tempfile::tempdir().unwrap();
-    let now = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    assert!(matches!(credentials(dir.path(), now), Err(Outcome::SignedOut(None))), "no file");
+    assert!(claude_code(dir.path()).is_none(), "no file");
     let file = dir.path().join(".credentials.json");
     fs::write(&file, r#"{"mcpOAuth":{}}"#).unwrap();
-    assert!(matches!(credentials(dir.path(), now), Err(Outcome::SignedOut(None))), "no OAuth login");
-    let login = |expires_ms: u64| json!({"claudeAiOauth":{
-        "accessToken":"sk-ant-oat-secret","expiresAt":expires_ms,"subscriptionType":"max"
-    }}).to_string();
-    fs::write(&file, login(1_800_000_000_000 - 1)).unwrap();
-    assert!(matches!(&credentials(dir.path(), now), Err(Outcome::SignedOut(Some(hint))) if hint.contains("Claude Code")));
-    fs::write(&file, login(1_800_000_600_000)).unwrap();
-    let found = credentials(dir.path(), now).unwrap();
+    assert!(claude_code(dir.path()).is_none(), "no OAuth login");
+    fs::write(&file, json!({"claudeAiOauth":{
+        "accessToken":"sk-ant-oat-secret","expiresAt":1_800_000_600_000_u64,"subscriptionType":"max","accountUuid":"acc-1"
+    }}).to_string()).unwrap();
+    let found = claude_code(dir.path()).unwrap();
     assert_eq!(found.plan.as_deref(), Some("Max"));
+    assert_eq!(found.account.as_deref(), Some("acc-1"));
+    assert_eq!(found.expires, at(1_800_000_600));
     assert!(!format!("{found:?}").contains("secret"), "the token never shows in diagnostics");
 }
 
 #[test]
-fn the_login_folder_follows_claude_config_dir() {
-    assert_eq!(config_dir(Some("D:\\perfis\\claude".into()), Some("C:\\Users\\Ana".into())),
+fn an_expired_claude_code_login_falls_back_to_the_oh_my_pi_login() {
+    let now = at(1_800_000_000).unwrap();
+    let fresh = || login("cc", 1_800_000_600, Some("Max"), Some("acc-1"));
+    let chosen = choose(Some(fresh()), || panic!("Oh My Pi is read only when needed"), now).unwrap();
+    assert_eq!(chosen.token.0, "cc");
+
+    let expired = || login("cc", 1_799_999_999, Some("Max"), Some("acc-1"));
+    let chosen = choose(Some(expired()), || vec![login("omp", 1_800_003_600, None, Some("acc-1"))], now).unwrap();
+    assert_eq!((chosen.token.0.as_str(), chosen.plan.as_deref()), ("omp", Some("Max")), "same account keeps the plan");
+    let chosen = choose(Some(expired()), || vec![login("other", 1_800_003_600, None, Some("acc-2"))], now).unwrap();
+    assert_eq!((chosen.token.0.as_str(), chosen.plan), ("other", None), "another account's plan is unknown");
+    let chosen = choose(None, || vec![
+        login("stale", 1_799_000_000, None, None), login("live", 1_800_003_600, None, None),
+    ], now).unwrap();
+    assert_eq!(chosen.token.0, "live", "only a login that has not expired");
+
+    assert!(matches!(&choose(Some(expired()), Vec::new, now), Err(Outcome::SignedOut(Some(hint))) if hint.contains("Claude Code")));
+    assert!(matches!(choose(None, Vec::new, now), Err(Outcome::SignedOut(None))));
+}
+
+#[test]
+fn the_oh_my_pi_logins_are_its_usable_anthropic_oauth_rows_newest_first() {
+    let dir = tempfile::tempdir().unwrap();
+    assert!(omp(dir.path()).is_empty(), "no database");
+    let db = rusqlite::Connection::open(dir.path().join("agent.db")).unwrap();
+    db.execute_batch("CREATE TABLE auth_credentials (id INTEGER PRIMARY KEY, provider TEXT NOT NULL,
+        credential_type TEXT NOT NULL, data TEXT NOT NULL, disabled_cause TEXT, identity_key TEXT,
+        created_at INTEGER NOT NULL, updated_at INTEGER NOT NULL, salt TEXT);").unwrap();
+    let row = |provider: &str, kind: &str, data: Value, disabled: Option<&str>, salt: Option<&str>, updated: i64| {
+        db.execute("INSERT INTO auth_credentials (provider, credential_type, data, disabled_cause, created_at, updated_at, salt)
+            VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)", rusqlite::params![provider, kind, data.to_string(), disabled, updated, salt]).unwrap();
+    };
+    let oauth = |access: &str| json!({"access":access,"refresh":"r","expires":1_800_003_600_000_u64,"accountId":"acc-1"});
+    row("anthropic", "oauth", oauth("older"), None, None, 1);
+    row("anthropic", "oauth", oauth("newer"), None, None, 2);
+    row("anthropic", "oauth", oauth("disabled"), Some("revoked"), None, 3);
+    row("anthropic", "oauth", oauth("encrypted"), None, Some("salt"), 4);
+    row("anthropic", "api_key", json!({"key":"sk"}), None, None, 5);
+    row("openai-codex", "oauth", oauth("codex"), None, None, 6);
+    row("anthropic", "oauth", json!({"refresh":"r"}), None, None, 7);
+    drop(db);
+    let logins = omp(dir.path());
+    let tokens: Vec<_> = logins.iter().map(|l| l.token.0.as_str()).collect();
+    assert_eq!(tokens, ["newer", "older"]);
+    assert_eq!(logins[0].expires, at(1_800_003_600));
+    assert_eq!(logins[0].account.as_deref(), Some("acc-1"));
+}
+
+#[test]
+fn the_login_folders_follow_their_environment_variables() {
+    let profile = || Some("C:\\Users\\Ana".into());
+    assert_eq!(config_dir(Some("D:\\perfis\\claude".into()), profile(), ".claude"),
         Some(std::path::PathBuf::from("D:\\perfis\\claude")));
-    assert_eq!(config_dir(None, Some("C:\\Users\\Ana".into())),
-        Some(std::path::PathBuf::from("C:\\Users\\Ana\\.claude")));
-    assert_eq!(config_dir(Some("".into()), None), None);
+    assert_eq!(config_dir(None, profile(), ".claude"), Some(std::path::PathBuf::from("C:\\Users\\Ana\\.claude")));
+    assert_eq!(config_dir(None, profile(), ".omp\\agent"), Some(std::path::PathBuf::from("C:\\Users\\Ana\\.omp\\agent")));
+    assert_eq!(config_dir(Some("".into()), None, ".claude"), None);
 }

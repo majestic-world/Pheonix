@@ -32,4 +32,8 @@ Ordem: 01 → 02 → 03 → 04 → 05 → 06. Seams confirmados pelo usuário: A
   - Falha de consulta substitui a leitura, como a spec define os estados.
   - Títulos em inglês da spec seguem o modelo do `to-spec` usado nas outras specs.
 
+## Fallback para o login do Oh My Pi
+
+Pedido do usuário depois da entrega: no Orca, com sessões do OMP, o limite do Claude sumia quando o token do Claude Code vencia. O Phoenix passa a usar, quando o login do Claude Code está vencido ou ausente, o OAuth da Anthropic em `agent.db` do OMP (`auth_credentials`, `provider = 'anthropic'`, sem `disabled_cause` nem `salt`), aberto só para leitura. O plano do Claude Code é mantido quando `accountUuid` e `accountId` coincidem. Nenhum login é renovado pelo Phoenix. Verificado na janela com `CLAUDE_CONFIG_DIR` vazio: o Claude apareceu com os números lidos pelo login do OMP.
+
 Próximo passo: nenhum.

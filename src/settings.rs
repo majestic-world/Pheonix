@@ -377,7 +377,7 @@ impl Phoenix {
         let mut rows = div().flex().flex_col().rounded(px(9.)).border_1().border_color(rgb(p.line)).bg(rgb(p.panel));
         for (row, (provider, on, detail)) in [
             (Provider::Claude, self.prefs.claude_limits,
-                "Usa o login do Claude Code e consulta api.anthropic.com a cada 15 minutos com a janela ativa."),
+                "Usa o login do Claude Code (ou o do Oh My Pi, se ele vencer) e consulta api.anthropic.com a cada 15 minutos com a janela ativa."),
             (Provider::Codex, self.prefs.codex_limits,
                 "Abre o Codex CLI por alguns segundos e pergunta os limites com o login do ChatGPT."),
         ].into_iter().enumerate() {

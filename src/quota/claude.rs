@@ -1,5 +1,6 @@
-//! Claude limits, read with the OAuth login of Claude Code. The token stays in memory for
-//! one request to Anthropic and is never logged, shown or saved.
+//! Claude limits, read with an OAuth login that is already on this machine: Claude Code's,
+//! or Oh My Pi's while Claude Code's has expired. The token stays in memory for one request
+//! to Anthropic and is never logged, shown, saved or renewed.
 use super::{Outcome, Reading, Window, WindowKind};
 use serde::Deserialize;
 use serde_json::Value;
@@ -9,6 +10,7 @@ use std::{
     path::{Path, PathBuf},
     time::{Duration, SystemTime},
 };
+use rusqlite::{Connection, OpenFlags};
 use ureq::{Agent, tls::{RootCerts, TlsConfig, TlsProvider}};
 
 #[cfg(test)]
@@ -19,7 +21,7 @@ const USAGE: &str = "https://api.anthropic.com/api/oauth/usage";
 const LIMIT: usize = 64 * 1024;
 /// When a throttled reply names no wait.
 const THROTTLED: Duration = Duration::from_secs(15 * 60);
-const RENEW: &str = "Abra o Claude Code para renovar o login.";
+const RENEW: &str = "Abra o Claude Code ou o Oh My Pi para renovar o login.";
 
 /// The access token, opaque to diagnostics.
 struct Token(String);
@@ -30,21 +32,32 @@ impl fmt::Debug for Token {
     }
 }
 
+/// One Anthropic OAuth login found on this machine.
 #[derive(Debug)]
-struct Credentials {
+struct Login {
     token: Token,
+    expires: Option<SystemTime>,
     plan: Option<String>,
+    account: Option<String>,
 }
 
-/// Where Claude Code keeps its login: `CLAUDE_CONFIG_DIR`, else `.claude` in the profile.
-fn config_dir(configured: Option<OsString>, profile: Option<OsString>) -> Option<PathBuf> {
-    match configured.filter(|dir| !dir.is_empty()) {
-        Some(dir) => Some(dir.into()),
-        None => profile.filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join(".claude")),
+impl Login {
+    fn valid(&self, now: SystemTime) -> bool {
+        self.expires.is_none_or(|at| at > now)
     }
 }
 
-fn credentials(dir: &Path, now: SystemTime) -> Result<Credentials, Outcome> {
+/// `configured`, else `default` inside the user profile: `CLAUDE_CONFIG_DIR` or `.claude`
+/// for Claude Code, `PI_CODING_AGENT_DIR` or `.omp\agent` for Oh My Pi.
+fn config_dir(configured: Option<OsString>, profile: Option<OsString>, default: &str) -> Option<PathBuf> {
+    match configured.filter(|dir| !dir.is_empty()) {
+        Some(dir) => Some(dir.into()),
+        None => profile.filter(|dir| !dir.is_empty()).map(|dir| PathBuf::from(dir).join(default)),
+    }
+}
+
+/// The login Claude Code keeps in `.credentials.json`, expired or not.
+fn claude_code(dir: &Path) -> Option<Login> {
     #[derive(Deserialize)]
     struct File {
         #[serde(rename = "claudeAiOauth")]
@@ -57,29 +70,85 @@ fn credentials(dir: &Path, now: SystemTime) -> Result<Credentials, Outcome> {
         /// Milliseconds since the Unix epoch.
         expires_at: Option<u64>,
         subscription_type: Option<String>,
+        account_uuid: Option<String>,
     }
-    let signed_out = || Outcome::SignedOut(None);
-    let text = std::fs::read(dir.join(".credentials.json")).map_err(|_| signed_out())?;
-    let oauth = serde_json::from_slice::<File>(&text).ok().and_then(|file| file.oauth).ok_or_else(signed_out)?;
-    let token = oauth.access_token.filter(|token| !token.is_empty()).ok_or_else(signed_out)?;
-    let expires = oauth.expires_at.map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms));
-    if expires.is_some_and(|at| at <= now) {
-        return Err(Outcome::SignedOut(Some(RENEW.into())));
-    }
+    let text = std::fs::read(dir.join(".credentials.json")).ok()?;
+    let oauth = serde_json::from_slice::<File>(&text).ok()?.oauth?;
     let plan = oauth.subscription_type.filter(|plan| !plan.is_empty()).map(|plan| {
         let mut letters = plan.chars();
         letters.next().map(|first| first.to_uppercase().chain(letters).collect()).unwrap_or_default()
     });
-    Ok(Credentials { token: Token(token), plan })
+    Some(Login {
+        token: Token(oauth.access_token.filter(|token| !token.is_empty())?),
+        expires: oauth.expires_at.map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms)),
+        plan,
+        account: oauth.account_uuid,
+    })
+}
+
+/// Oh My Pi's Anthropic OAuth logins in its `agent.db`, newest first. Disabled rows and
+/// rows Oh My Pi encrypted are skipped; an unreadable database yields none.
+fn omp(dir: &Path) -> Vec<Login> {
+    #[derive(Deserialize)]
+    #[serde(rename_all = "camelCase")]
+    struct OAuth {
+        access: Option<String>,
+        /// Milliseconds since the Unix epoch.
+        expires: Option<u64>,
+        account_id: Option<String>,
+    }
+    let path = dir.join("agent.db");
+    if !path.is_file() {
+        return Vec::new();
+    }
+    // Read-only: Oh My Pi owns the file and keeps it in WAL mode while it runs.
+    let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+    let Ok(db) = Connection::open_with_flags(&path, flags) else { return Vec::new() };
+    let _ = db.busy_timeout(Duration::from_secs(1));
+    let rows = db.prepare(
+        "SELECT data FROM auth_credentials WHERE provider = 'anthropic' AND credential_type = 'oauth'
+         AND disabled_cause IS NULL AND salt IS NULL ORDER BY updated_at DESC",
+    ).and_then(|mut query| query.query_map([], |row| row.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>());
+    rows.unwrap_or_default().iter().filter_map(|data| {
+        let oauth = serde_json::from_str::<OAuth>(data).ok()?;
+        Some(Login {
+            token: Token(oauth.access.filter(|token| !token.is_empty())?),
+            expires: oauth.expires.map(|ms| SystemTime::UNIX_EPOCH + Duration::from_millis(ms)),
+            plan: None,
+            account: oauth.account_id,
+        })
+    }).collect()
+}
+
+/// Claude Code's login while it is valid; else a valid Oh My Pi login, which takes Claude
+/// Code's plan when both are the same account.
+fn choose(claude: Option<Login>, omp: impl FnOnce() -> Vec<Login>, now: SystemTime) -> Result<Login, Outcome> {
+    let expired = match claude {
+        Some(login) if login.valid(now) => return Ok(login),
+        expired => expired,
+    };
+    match (omp().into_iter().find(|login| login.valid(now)), expired) {
+        (Some(mut fallback), Some(expired)) => {
+            if fallback.account.is_some() && fallback.account == expired.account {
+                fallback.plan = expired.plan;
+            }
+            Ok(fallback)
+        }
+        (Some(fallback), None) => Ok(fallback),
+        (None, Some(_)) => Err(Outcome::SignedOut(Some(RENEW.into()))),
+        (None, None) => Err(Outcome::SignedOut(None)),
+    }
 }
 
 /// Blocking; call on a worker.
 pub(crate) fn query() -> Outcome {
-    let Some(dir) = config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), std::env::var_os("USERPROFILE")) else {
-        return Outcome::SignedOut(None);
-    };
-    let credentials = match credentials(&dir, SystemTime::now()) {
-        Ok(credentials) => credentials,
+    let profile = || std::env::var_os("USERPROFILE");
+    let claude = config_dir(std::env::var_os("CLAUDE_CONFIG_DIR"), profile(), ".claude")
+        .and_then(|dir| claude_code(&dir));
+    let fallback = || config_dir(std::env::var_os("PI_CODING_AGENT_DIR"), profile(), ".omp\\agent")
+        .map_or_else(Vec::new, |dir| omp(&dir));
+    let login = match choose(claude, fallback, SystemTime::now()) {
+        Ok(login) => login,
         Err(outcome) => return outcome,
     };
     let agent: Agent = Agent::config_builder()
@@ -94,10 +163,10 @@ pub(crate) fn query() -> Outcome {
         .build()
         .into();
     let response = agent.get(USAGE)
-        .header("Authorization", &format!("Bearer {}", credentials.token.0))
+        .header("Authorization", &format!("Bearer {}", login.token.0))
         .header("anthropic-beta", "oauth-2025-04-20")
         .call();
-    drop(credentials.token);
+    drop(login.token);
     let mut response = match response {
         Ok(response) => response,
         // The error names the host at most, never the request headers.
@@ -108,7 +177,7 @@ pub(crate) fn query() -> Outcome {
     let body = response.body_mut().with_config().limit(LIMIT as u64 + 1).read_to_vec().unwrap_or_default();
     match interpret(status, retry_after.as_deref(), &body, SystemTime::now()) {
         Outcome::Ready(mut reading) => {
-            reading.plan = credentials.plan;
+            reading.plan = login.plan;
             Outcome::Ready(reading)
         }
         outcome => outcome,
