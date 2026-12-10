@@ -655,11 +655,7 @@ impl Render for ChatView {
             .rounded(px(17.))
             .bg(rgb(palette().raised))
             .border_1()
-            .border_color(rgb(if self.composer.focus_handle(cx).is_focused(w) {
-                palette().composer_focus
-            } else {
-                palette().composer_border
-            }))
+            .border_color(rgb(palette().composer_border))
             .px(px(12.))
             .pt(px(9.))
             .pb(px(9.))

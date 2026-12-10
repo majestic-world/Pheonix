@@ -1390,7 +1390,7 @@ impl Review {
     }
 
     /// The commit message and the actions that use it, framed as one control.
-    fn composer(&self, focused: bool, hint: bool, actions: impl IntoElement) -> Div {
+    fn composer(&self, hint: bool, actions: impl IntoElement) -> Div {
         let p = palette();
         div().flex_none().px(px(12.)).pb(px(12.)).child(
             div()
@@ -1398,7 +1398,7 @@ impl Review {
                 .flex_col()
                 .rounded(px(10.))
                 .border_1()
-                .border_color(rgb(if focused { p.accent } else { p.line }))
+                .border_color(rgb(p.line))
                 .bg(rgb(p.raised))
                 .child(Input::new(&self.message).appearance(false))
                 .child(
@@ -1423,10 +1423,10 @@ impl Review {
         )
     }
 
-    fn commit_box(&self, repo: &Snapshot, focused: bool, cx: &Context<Self>) -> Div {
+    fn commit_box(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
         if repo.files.is_empty() {
             if repo.upstream.is_some() || repo.remote.is_some() {
-                return self.sync_box(repo, focused, cx);
+                return self.sync_box(repo, cx);
             }
             let idle = div()
                 .h(px(28.))
@@ -1438,7 +1438,7 @@ impl Review {
                 .text_size(px(12.))
                 .text_color(rgb(palette().faint))
                 .child("Nada para commitar");
-            return self.composer(focused, false, idle);
+            return self.composer(false, idle);
         }
         let scope = if repo.files.iter().any(Change::staged) {
             "Commita as alterações preparadas"
@@ -1490,12 +1490,12 @@ impl Review {
             .when_some(push_label, |d, label| {
                 d.child(action("push", label, cx.listener(|v, _, _, cx| v.push(cx))).ml(px(4.)))
             });
-        self.composer(focused, true, actions)
+        self.composer(true, actions)
     }
 
     /// With everything committed the box offers syncing: a split button whose main half
     /// publishes, pushes or pulls, and whose menu holds every sync command.
-    fn sync_box(&self, repo: &Snapshot, focused: bool, cx: &Context<Self>) -> Div {
+    fn sync_box(&self, repo: &Snapshot, cx: &Context<Self>) -> Div {
         let tracked = repo.upstream.is_some();
         let (glyph, label, description) = if !tracked {
             ("icons/cloud-upload.svg", "Publicar branch", "Envia a branch ao remoto".to_owned())
@@ -1611,7 +1611,7 @@ impl Review {
                     .rounded_none()
                     .dropdown_menu_with_anchor(Anchor::TopRight, menu),
             );
-        self.composer(focused, false, split)
+        self.composer(false, split)
     }
 
     /// The branch switcher: a new branch from HEAD, then the local branches and the
@@ -1727,7 +1727,7 @@ impl Review {
 }
 
 impl Render for Review {
-    fn render(&mut self, w: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let mut panel = div()
             .size_full()
             .min_w_0()
@@ -1785,9 +1785,8 @@ impl Render for Review {
                     }),
             );
         };
-        let focused = self.message.read(cx).focus_handle(cx).is_focused(w);
         panel = panel.child(self.summary(&repo, cx));
-        panel = panel.child(self.commit_box(&repo, focused, cx));
+        panel = panel.child(self.commit_box(&repo, cx));
         if !self.info.is_empty() {
             panel = panel.child(
                 div()

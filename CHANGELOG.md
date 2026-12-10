@@ -26,6 +26,8 @@
 
 ### Interface
 - A barra de título ganhou uma fênix dourada com contornos suaves e o cursor de terminal do ícone oficial do Phoenix.
+- O campo de mensagem do Chat mantém a borda discreta ao receber foco, sem o contorno branco.
+- O campo de mensagem do commit também mantém a borda discreta ao receber foco no painel Git.
 
 ## 0.10
 

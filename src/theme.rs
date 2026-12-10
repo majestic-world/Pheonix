@@ -62,7 +62,6 @@ pub struct Palette {
     pub input: u32,
     pub ring: u32,
     pub composer_border: u32,
-    pub composer_focus: u32,
     pub selected_hover: u32,
     pub graph_line: u32,
     pub rail_dot: u32,
@@ -91,7 +90,7 @@ const DARK: Palette = Palette {
     warning: 0xeacb9e, warning_fill: 0x2b241c, warning_border: 0x3a2f22,
     danger_fill: 0xc94a3f, danger_hover: 0xd95b50, danger_badge: 0x3a1f1d,
     danger_ink: 0xf0907f, unpushed: 0xe8a35a, compare: 0x9bc6b4,
-    input: 0x2e2f37, ring: 0x4a4c58, composer_border: 0x33333b, composer_focus: 0x474253,
+    input: 0x2e2f37, ring: 0x4a4c58, composer_border: 0x33333b,
     selected_hover: 0x2f3038, graph_line: 0x3b3c48, rail_dot: 0x9496a8,
     scrim: 0x05050799,
     track: 0x42434b, thumb: 0xffffff, tick_on: 0x777880, tick_off: 0xa4a5ae,
@@ -165,7 +164,6 @@ const fn harmonize(mut p: Palette) -> Palette {
     p.input = p.line;
     p.ring = p.accent;
     p.composer_border = p.line;
-    p.composer_focus = p.accent;
     p.selected_hover = p.focus;
     p.graph_line = p.line;
     p.rail_dot = p.muted;
@@ -256,7 +254,6 @@ impl Palette {
             blend(self.accent, extreme, 18)
         };
         self.ring = self.accent;
-        self.composer_focus = self.accent;
         self.cursor = self.accent;
         self.cursor_text = self.panel;
         self.selection = blend(self.panel, self.accent, 22);
