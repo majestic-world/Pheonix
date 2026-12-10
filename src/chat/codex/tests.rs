@@ -924,3 +924,24 @@ fn only_a_successful_send_input_transfers_the_receiver_to_the_new_turn() {
         assert_eq!(states, [WorkState::Running, expected], "sendInput {outcome}");
     }
 }
+
+#[test]
+fn rolling_rate_limit_updates_reach_the_chat_as_partial_limits() {
+    use crate::quota::{Reading, Window, WindowKind};
+    let mut d = Driver::new(false, Path::new("."));
+    let (mut io, events) = Wire::test();
+    d.frame(json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+        "limitId":"codex","planType":null,
+        "primary":{"usedPercent":35,"windowDurationMins":300,"resetsAt":1_796_917_535},"secondary":null
+    }}}), &mut io);
+    d.frame(json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+        "limitId":"codex_other","primary":{"usedPercent":90,"windowDurationMins":300}
+    }}}), &mut io);
+    let limits: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event {
+        Event::RateLimits(reading) => Some(reading), _ => None,
+    }).collect();
+    assert_eq!(limits, [Reading { plan: None, windows: vec![Window {
+        kind: WindowKind::FiveHour, used: 35.,
+        resets_at: Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_917_535)),
+    }] }], "another metered bucket is not the plan's limit");
+}

@@ -28,6 +28,7 @@ pub(crate) enum Content {
         view: Entity<ChatView>,
         _closed: Subscription,
         _access: Subscription,
+        _limits: Subscription,
     },
     File {
         path: PathBuf,

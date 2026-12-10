@@ -15,9 +15,10 @@ mod transcript;
 
 use crate::{
     attention::{self, Attention},
-    chat::{Action, ChatSession, Choice, Event, Kind, process::Job},
+    chat::{Action, Agent, ChatSession, Choice, Event, Kind, process::Job},
     chat_image,
     chrome::agent_logo,
+    quota::{Provider, Reading},
     theme::palette,
 };
 use attachments::Attachments;
@@ -44,6 +45,9 @@ pub(crate) enum ChatLifecycle { Closed, RecoverDraft }
 
 /// Requests a new chat with this launch mode; never changes the current session.
 pub struct ChangeAccess(pub bool);
+
+/// Plan limits a running CLI reported, for the app-wide reading.
+pub(crate) struct LiveLimits(pub Provider, pub Reading);
 
 struct Question {
     serial: u64,
@@ -82,6 +86,7 @@ pub struct ChatView {
 
 impl EventEmitter<ChatLifecycle> for ChatView {}
 impl EventEmitter<ChangeAccess> for ChatView {}
+impl EventEmitter<LiveLimits> for ChatView {}
 
 impl ChatView {
     pub fn new(
@@ -319,6 +324,11 @@ impl ChatView {
                 Event::ImageSupport(supported) => self.image_support = Some(supported),
                 Event::Commands(commands) => self.completion.set_commands(commands),
                 Event::ContextUsage { used, total } => self.context_meter.update(used, total),
+                Event::RateLimits(reading) => match self.session.agent {
+                    Agent::Codex => cx.emit(LiveLimits(Provider::Codex, reading)),
+                    Agent::Claude => cx.emit(LiveLimits(Provider::Claude, reading)),
+                    Agent::Omp | Agent::OpenCode => {}
+                },
                 Event::Ready => self.ready = true,
                 Event::SendAccepted => {
                     if std::mem::take(&mut self.awaiting_send) {

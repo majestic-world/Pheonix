@@ -126,6 +126,8 @@ pub(crate) enum Event {
     Commands(Vec<ChatCommand>),
     /// Latest context occupancy, not cumulative usage across model calls.
     ContextUsage { used: Option<u64>, total: Option<u64> },
+    /// Subscription limits the CLI saw; possibly partial, to merge into the last reading.
+    RateLimits(crate::quota::Reading),
     Ready,
     /// The adapter accepted the pending user prompt; autonomous turns only emit Busy.
     SendAccepted,

@@ -368,6 +368,11 @@ impl Protocol for Driver {
                 self.output.reset();
                 io.emit(Event::Busy(false));
             }
+            "rate_limit_event" => {
+                if let Some(reading) = crate::quota::claude::live(&frame["rate_limit_info"]) {
+                    io.emit(Event::RateLimits(reading));
+                }
+            }
             _ => {}
         }
     }

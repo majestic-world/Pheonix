@@ -181,10 +181,14 @@ impl Phoenix {
                             v.change_agent_access(index, event.0, true, w, cx);
                         }
                     });
+                    let limits = cx.subscribe(&view, |v, _, event: &chat_view::LiveLimits, cx| {
+                        v.quotas.live(event.0, event.1.clone(), std::time::Instant::now());
+                        cx.notify();
+                    });
                     self.next += 1;
                     self.tabs.push(tabs::Tab {
                         id: self.next,
-                        content: tabs::Content::Chat { tool: name, view, _closed: closed, _access: access },
+                        content: tabs::Content::Chat { tool: name, view, _closed: closed, _access: access, _limits: limits },
                     });
                     self.activate_tab(self.next, w, cx);
                 }

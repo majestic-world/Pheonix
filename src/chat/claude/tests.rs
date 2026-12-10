@@ -957,3 +957,27 @@ fn server_tool_loop_reports_last_model_iteration_not_message_aggregate() {
         "fallback":{"contextWindow":2000}}}), &mut io);
     assert_eq!(context_events(&events), [(Some(240), None), (Some(240), Some(2000))]);
 }
+
+#[test]
+fn rate_limit_events_report_every_named_window_as_a_percentage() {
+    use crate::quota::{Window, WindowKind};
+    let (mut d, mut io, rx) = driver();
+    d.frame(json!({"type":"rate_limit_event","rate_limit_info":{
+        "status":"allowed_warning","rateLimitType":"five_hour","utilization":0.82,"resetsAt":1_796_916_600,
+        "unifiedWindows":{
+            "seven_day":{"utilization":0.31,"resetsAt":1_797_296_400},
+            "overage":{"utilization":0.5}
+        }
+    }}), &mut io);
+    d.frame(json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed"}}), &mut io);
+    let limits: Vec<_> = events(&rx).into_iter().filter_map(|event| match event {
+        Event::RateLimits(reading) => Some(reading), _ => None,
+    }).collect();
+    let at = |s| Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(s));
+    let [reading] = limits.as_slice() else { panic!("one reading expected: {limits:?}") };
+    assert_eq!(reading.windows.len(), 2);
+    assert_eq!(reading.windows[0].kind, WindowKind::FiveHour);
+    assert!((reading.windows[0].used - 82.).abs() < 0.01);
+    assert_eq!(reading.windows[0].resets_at, at(1_796_916_600));
+    assert!(matches!(&reading.windows[1], Window { kind: WindowKind::Weekly, resets_at, .. } if *resets_at == at(1_797_296_400)));
+}

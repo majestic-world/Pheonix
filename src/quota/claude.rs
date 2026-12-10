@@ -184,3 +184,30 @@ fn timestamp(text: &str) -> Option<SystemTime> {
     let seconds = days * 86_400 + hour * 3600 + minute * 60 + second - offset;
     Some(SystemTime::UNIX_EPOCH + Duration::from_secs(u64::try_from(seconds).ok()?))
 }
+
+/// The `rate_limit_info` of a `rate_limit_event` from Claude Code's stream: the limiting
+/// window at the top, every window in `unifiedWindows` on newer CLIs. Utilization is a
+/// fraction here; reset times are Unix seconds.
+pub(crate) fn live(info: &Value) -> Option<Reading> {
+    let window = |name: &str, value: &Value| {
+        let kind = match name {
+            "five_hour" => WindowKind::FiveHour,
+            "seven_day" => WindowKind::Weekly,
+            "seven_day_opus" => WindowKind::WeeklyModel("Opus"),
+            "seven_day_sonnet" => WindowKind::WeeklyModel("Sonnet"),
+            _ => return None,
+        };
+        Some(Window {
+            kind,
+            used: (value["utilization"].as_f64()? * 100.) as f32,
+            resets_at: value["resetsAt"].as_u64().map(|s| SystemTime::UNIX_EPOCH + Duration::from_secs(s)),
+        })
+    };
+    let top = info["rateLimitType"].as_str().and_then(|name| window(name, info));
+    let unified = info["unifiedWindows"].as_object().into_iter().flatten()
+        .filter_map(|(name, value)| window(name, value));
+    let mut reading = Reading::default();
+    reading.merge(Reading { plan: None, windows: top.into_iter().collect() });
+    reading.merge(Reading { plan: None, windows: unified.collect() });
+    (!reading.windows.is_empty()).then_some(reading)
+}

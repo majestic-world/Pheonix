@@ -594,6 +594,15 @@ impl Driver {
         let id = s(p, "itemId");
         match method {
             "skills/changed" if !self.thread.is_empty() => self.invalidate_skills(io),
+            // Other metered buckets (`limitId`) are not the plan's own limits.
+            "account/rateLimits/updated"
+                if p["rateLimits"]["limitId"].as_str().is_none_or(|id| id == "codex") =>
+            {
+                let reading = crate::quota::codex::reading(&p["rateLimits"]);
+                if !reading.windows.is_empty() || reading.plan.is_some() {
+                    io.emit(Event::RateLimits(reading));
+                }
+            }
             "thread/tokenUsage/updated"
                 if !self.thread.is_empty() && p["threadId"].as_str() == Some(self.thread.as_str()) =>
             {
