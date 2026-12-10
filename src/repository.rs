@@ -488,22 +488,41 @@ fn short_ref(name: &str) -> &str {
         .unwrap_or(name)
 }
 
-/// The branch this one is measured against, with its commit: origin's default branch,
-/// else main/master.
-fn find_base(refs: &[RefEntry], branch: &str) -> Option<(String, String)> {
+/// Refs that can name the repository's main branch, best first: origin's `HEAD` target,
+/// other remotes' `HEAD` targets, then `main` and `master` on origin and locally. Takes
+/// every ref as `(name, symref)`; returns only refs that exist.
+pub(crate) fn main_branch_refs<'a>(refs: &[(&'a str, &'a str)]) -> Vec<&'a str> {
     const CANDIDATES: [&str; 4] = [
         "refs/remotes/origin/main",
         "refs/remotes/origin/master",
         "refs/heads/main",
         "refs/heads/master",
     ];
-    let get = |name: &str| refs.iter().find(|r| r.name == name);
-    let remote_head = get("refs/remotes/origin/HEAD")
-        .filter(|r| !r.symref.is_empty())
-        .and_then(|r| get(&r.symref));
-    remote_head
+    let exists = |name: &str| refs.iter().any(|(n, _)| *n == name);
+    let mut heads: Vec<(&str, &str)> = refs
+        .iter()
+        .filter(|(name, symref)| name.starts_with("refs/remotes/") && name.ends_with("/HEAD") && exists(symref))
+        .copied()
+        .collect();
+    heads.sort_by_key(|(name, _)| *name != "refs/remotes/origin/HEAD");
+    let mut found: Vec<&str> = heads.into_iter().map(|(_, symref)| symref).collect();
+    for candidate in CANDIDATES {
+        if let Some((name, _)) = refs.iter().find(|(n, _)| *n == candidate)
+            && !found.contains(name)
+        {
+            found.push(name);
+        }
+    }
+    found
+}
+
+/// The branch this one is measured against, with its commit: the repository's main
+/// branch (see [`main_branch_refs`]), else the next candidate when this is it.
+fn find_base(refs: &[RefEntry], branch: &str) -> Option<(String, String)> {
+    let pairs: Vec<(&str, &str)> = refs.iter().map(|r| (r.name.as_str(), r.symref.as_str())).collect();
+    main_branch_refs(&pairs)
         .into_iter()
-        .chain(CANDIDATES.iter().filter_map(|name| get(name)))
+        .filter_map(|name| refs.iter().find(|r| r.name == name))
         .map(|r| (short_ref(&r.name).to_owned(), r.oid.clone()))
         .find(|(name, _)| name != branch)
 }

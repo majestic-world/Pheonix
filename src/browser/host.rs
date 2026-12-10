@@ -1,5 +1,5 @@
 use super::{Browser, navigation::Change};
-use crate::{NewPowerShellTab, Phoenix, RunProject, ToggleSettings};
+use crate::{NewPowerShellTab, Phoenix, RunProject, ToggleSettings, search::OpenSearch};
 use async_channel::Sender;
 use gpui::{Action, Context, Focusable as _, Window};
 use std::rc::Rc;
@@ -8,7 +8,7 @@ use webview2_com::{
     Microsoft::Web::WebView2::Win32::*,
 };
 use windows::{Win32::UI::Input::KeyboardAndMouse::{
-    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RWIN,
+    GetKeyState, VIRTUAL_KEY, VK_CONTROL, VK_F1, VK_F3, VK_LWIN, VK_MENU, VK_OEM_COMMA, VK_RWIN,
     VK_SHIFT, VK_T,
 }, core::Result};
 
@@ -17,6 +17,7 @@ pub(super) enum Event {
     NewShell,
     Settings,
     Run,
+    Search,
 }
 
 impl Browser {
@@ -46,13 +47,14 @@ impl Browser {
                 let mut key = 0;
                 args.VirtualKey(&mut key)?;
                 let key = VIRTUAL_KEY(key as u16);
-                if !matches!(key, VK_T | VK_OEM_COMMA | VK_F1) { return Ok(()) }
+                if !matches!(key, VK_T | VK_OEM_COMMA | VK_F1 | VK_F3) { return Ok(()) }
                 let down = |key: VIRTUAL_KEY| GetKeyState(i32::from(key.0)) < 0;
                 if down(VK_MENU) || down(VK_LWIN) || down(VK_RWIN) { return Ok(()) }
                 let event = match (key, down(VK_CONTROL), down(VK_SHIFT)) {
                     (VK_T, true, _) => Event::NewShell,
                     (VK_OEM_COMMA, true, false) => Event::Settings,
                     (VK_F1, false, false) => Event::Run,
+                    (VK_F3, false, false) => Event::Search,
                     _ => return Ok(()),
                 };
                 let mut physical = COREWEBVIEW2_PHYSICAL_KEY_STATUS::default();
@@ -83,6 +85,7 @@ impl Browser {
             Event::NewShell => Box::new(NewPowerShellTab),
             Event::Settings => Box::new(ToggleSettings),
             Event::Run => Box::new(RunProject),
+            Event::Search => Box::new(OpenSearch),
         };
         if self.visible.get() && host.active == tab && w.is_window_active()
             && host.browser.as_ref().is_some_and(|current| Rc::ptr_eq(self, current))

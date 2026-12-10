@@ -334,15 +334,22 @@ impl PatchView {
         let visible = (f32::from(height) / row) as usize;
         let margin = visible.saturating_sub(group.rows) / 2;
         let position = &group.position;
-        let above = DiffLinePosition::new(
-            position.path().clone(),
-            position.side(),
-            position.line().saturating_sub(margin).max(1),
-        );
+        let line = |line: usize| DiffLinePosition::new(position.path().clone(), position.side(), line);
         state.update(cx, |diff, cx| {
-            let target = if diff.has_line(&above) { above } else { position.clone() };
+            // The patch may carry only a few lines of context above the change: start from
+            // the earliest wanted line it holds.
+            let first = position.line().saturating_sub(margin).max(1);
+            let target = (first..position.line()).map(line).find(|above| diff.has_line(above)).unwrap_or_else(|| position.clone());
             diff.scroll_to_line(target, cx);
         });
+    }
+
+    /// Show the first change again, as when the comparison was opened.
+    pub fn reveal_first_again(&mut self, cx: &mut Context<Self>) {
+        if matches!(self.body, Body::Code(_)) {
+            self.reveal_first = true;
+            cx.notify();
+        }
     }
 }
 

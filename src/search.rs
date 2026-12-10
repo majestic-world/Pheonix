@@ -1,7 +1,7 @@
 //! Project search, after IntelliJ's Search Everywhere: one field over the projects and
 //! worktrees listed in the rail, for when there are too many to scan by eye. F3 or the
 //! header's magnifier opens it; Tab switches tabs, Enter opens the selected folder.
-use crate::{Phoenix, modal, theme::palette};
+use crate::{Phoenix, modal, theme::palette, workspace::project_tile};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     Icon, IconName,
@@ -73,7 +73,6 @@ pub(crate) struct Place {
     /// The folder the place opens.
     pub path: PathBuf,
     pub tint: u32,
-    pub ink: u32,
     pub sessions: usize,
 }
 
@@ -266,24 +265,13 @@ impl Search {
         let place = &self.places[i];
         let selected = ix == self.selected;
         let current = place.path == self.current;
+        let branch = |glyph: &'static str| {
+            svg().path(glyph).size(px(14.)).text_color(rgb(if current { place.tint } else { p.muted })).into_any_element()
+        };
         let icon = match place.kind {
-            PlaceKind::Project => div()
-                .size(px(16.))
-                .flex()
-                .items_center()
-                .justify_center()
-                .rounded(px(4.))
-                .bg(rgb(place.tint))
-                .text_size(px(10.))
-                .font_weight(FontWeight::BOLD)
-                .text_color(rgb(place.ink))
-                .child(place.name.chars().find(|c| c.is_alphanumeric()).into_iter().flat_map(char::to_uppercase).collect::<String>())
-                .into_any_element(),
-            kind => svg()
-                .path(if kind == PlaceKind::Primary { "icons/git-branch.svg" } else { "icons/git-fork.svg" })
-                .size(px(14.))
-                .text_color(rgb(if current { place.tint } else { p.muted }))
-                .into_any_element(),
+            PlaceKind::Project => project_tile(&place.name, place.tint).size(px(16.)).into_any_element(),
+            PlaceKind::Primary => branch("icons/git-branch.svg"),
+            PlaceKind::Linked => branch("icons/git-fork.svg"),
         };
         // Where the place sits: its workspace and, for a worktree, its project.
         let context: Vec<&str> = place
@@ -354,14 +342,22 @@ impl Search {
     }
 }
 
+/// Where `query` (lowercase) first appears in `text`, as bytes of `text`, when lowercasing
+/// keeps every character's byte length, so the match maps back onto whole characters.
+fn match_range(text: &str, query: &str) -> Option<Range<usize>> {
+    if query.is_empty() || !text.chars().all(|c| c.to_lowercase().map(char::len_utf8).sum::<usize>() == c.len_utf8()) {
+        return None;
+    }
+    let at = text.to_lowercase().find(query)?;
+    let range = at..at + query.len();
+    (text.is_char_boundary(range.start) && text.is_char_boundary(range.end)).then_some(range)
+}
+
 /// `text` with the first place `query` appears in it emphasized.
 fn marked(text: &str, query: &str) -> AnyElement {
-    let lower = text.to_lowercase();
-    // Lowercasing can change byte lengths outside ASCII; emphasize only when it did not.
-    let at = (!query.is_empty() && lower.len() == text.len()).then(|| lower.find(query)).flatten();
-    match at {
-        Some(at) => StyledText::new(text.to_owned())
-            .with_highlights([(at..at + query.len(), HighlightStyle {
+    match match_range(text, query) {
+        Some(range) => StyledText::new(text.to_owned())
+            .with_highlights([(range, HighlightStyle {
                 color: Some(rgb(palette().accent).into()),
                 font_weight: Some(FontWeight::SEMIBOLD),
                 ..Default::default()
@@ -499,5 +495,18 @@ impl Phoenix {
         let field = search.read(cx).input.focus_handle(cx);
         let back = w.focused(cx).unwrap_or_else(|| self.workspace_focus.clone());
         modal::anchored_form("Pesquisar projetos", px(760.), search.into(), &field, &back, w, cx);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::match_range;
+
+    #[test]
+    fn highlights_only_whole_characters() {
+        assert_eq!(match_range("TaskFlow", "flow"), Some(4..8));
+        assert_eq!(match_range("Ação", "çã"), Some(1..5));
+        // "İ" lowercases to two characters: emphasizing "i" would split it.
+        assert_eq!(match_range("İẞ", "i"), None);
     }
 }

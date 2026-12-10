@@ -583,6 +583,21 @@ fn tile_ink(color: u32) -> u32 {
     if brightness > 150. { 0x1a1a1a } else { 0xffffff }
 }
 
+/// A project's initial on a tile of its color, as the rail and the project search show it.
+pub(crate) fn project_tile(name: &str, tint: u32) -> Div {
+    let initial: String = name.chars().find(|c| c.is_alphanumeric()).into_iter().flat_map(char::to_uppercase).collect();
+    div()
+        .flex()
+        .items_center()
+        .justify_center()
+        .rounded(px(4.))
+        .bg(rgb(tint))
+        .text_size(px(10.))
+        .font_weight(FontWeight::BOLD)
+        .text_color(rgb(tile_ink(tint)))
+        .child(initial)
+}
+
 /// An opaque `0xRRGGBB` for a picked color.
 fn hex_color(color: Hsla) -> u32 {
     let c: Rgba = color.into();
@@ -1136,7 +1151,6 @@ impl Phoenix {
                         root: root.clone(),
                         path: path.to_owned(),
                         tint,
-                        ink: tile_ink(tint),
                         sessions: live,
                     });
                 }
@@ -1149,7 +1163,6 @@ impl Phoenix {
                 root: root.clone(),
                 path: root.clone(),
                 tint,
-                ink: tile_ink(tint),
                 sessions,
             });
             places.extend(trees);
@@ -1226,12 +1239,6 @@ impl Phoenix {
             }))
             // The project's initial on a tile of its color; clicking it picks another color.
             .children(self.project_pickers.get(root).map(|picker| {
-                let initial: String = name
-                    .chars()
-                    .find(|c| c.is_alphanumeric())
-                    .into_iter()
-                    .flat_map(char::to_uppercase)
-                    .collect();
                 div()
                     .id(format!("project-color-{i}"))
                     .relative()
@@ -1248,20 +1255,7 @@ impl Phoenix {
                                 .accessibility_label(format!("Cor do projeto {name}")),
                         ),
                     )
-                    .child(
-                        div()
-                            .absolute()
-                            .inset_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .rounded(px(4.))
-                            .bg(rgb(tint))
-                            .text_size(px(10.))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(rgb(tile_ink(tint)))
-                            .child(initial),
-                    )
+                    .child(project_tile(&name, tint).absolute().inset_0())
             }))
             .child(
                 div()

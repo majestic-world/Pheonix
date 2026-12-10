@@ -346,7 +346,10 @@ impl Phoenix {
     ) {
         let id = if let Some(tab) = self.tabs.iter().find(|t| matches!(&t.content, Content::Diff { root: dir, path, side, .. } if dir == &root && path == &change.path && *side == change.side)) {
             if let Content::Diff { view, .. } = &tab.content {
-                view.update(cx, |v,cx|v.reload(Some(change),cx));
+                view.update(cx, |v, cx| {
+                    v.reload(Some(change), cx);
+                    v.reveal_first_again(cx);
+                });
             }
             tab.id
         } else {

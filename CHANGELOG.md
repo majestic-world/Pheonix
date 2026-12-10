@@ -3,13 +3,13 @@
 ## 0.10
 
 ### Projetos e workspaces
-- Nova pesquisa de projetos, inspirada no Search Everywhere do IntelliJ: abra com **F3** ou com a lupa no cabeçalho, ao lado do navegador. Ela procura entre os projetos e worktrees da lista pelo nome, branch, workspace ou pasta, inclusive os ocultos pelo filtro de favoritos. As abas **Tudo**, **Projetos** e **Worktrees** alternam com Tab; ↑↓ navegam e Enter abre a pasta, expandindo o projeto e o workspace na lista.
+- Nova pesquisa de projetos, inspirada no Search Everywhere do IntelliJ: abra com **F3** (também com foco no terminal, no editor ou no navegador) ou com a lupa no cabeçalho, ao lado do navegador. Ela procura entre os projetos e worktrees da lista pelo nome, branch, workspace ou pasta, inclusive os ocultos pelo filtro de favoritos. As abas **Tudo**, **Projetos** e **Worktrees** alternam com Tab; ↑↓ navegam e Enter abre a pasta, expandindo o projeto e o workspace na lista.
 - Ao remover todos os projetos, a pasta que ficava aberta (como a pasta do usuário) não aparece mais presa na lista. Pastas fora dos projetos só aparecem enquanto têm abas abertas, e o menu de contexto delas ganhou **Fechar pasta**.
 - Sem projetos, os painéis **Arquivos** e **Git** não leem mais a pasta do usuário: mostram “Nenhum projeto aberto” até que um projeto seja adicionado.
 
 ### Git
-- Ao abrir a comparação de um arquivo, a visualização rola até a primeira diferença e a deixa centralizada, com linhas de contexto acima, em vez de começar no topo do arquivo.
-- Novo **Gerenciar branches…** no menu `⋯` do Git: lista as branches locais e as que só existem no remoto, com o último commit e etiquetas como “principal”, “aberta”, “worktree” e “não mesclada”. A lixeira exclui a branch local e, se marcado, também no remoto (GitHub), após uma confirmação que avisa quando há commits fora da principal. A branch principal, a aberta e as abertas em outra worktree ficam protegidas.
+- Ao abrir a comparação de um arquivo, a visualização rola até a primeira diferença e a deixa centralizada, com linhas de contexto acima, em vez de começar no topo do arquivo. Clicar de novo no arquivo volta à primeira diferença.
+- Novo **Gerenciar branches…** no menu `⋯` do Git: lista as branches locais e as que só existem no remoto, com o último commit e etiquetas como “principal”, “aberta”, “worktree” e “não mesclada”. A lixeira exclui a branch local e, se marcado, também no remoto (GitHub), após uma confirmação que avisa quando a branch ou sua cópia remota têm commits fora da principal. A branch principal (inclusive de remotos que não se chamam `origin`), a aberta e as abertas em outra worktree ficam protegidas. Se a branch mudou desde a listagem, ou se a cópia remota avançou desde o último fetch, nada é apagado; uma tag de mesmo nome nunca é atingida.
 
 ## 0.9
 

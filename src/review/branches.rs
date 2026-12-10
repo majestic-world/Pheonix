@@ -5,7 +5,7 @@ use super::Review;
 use crate::{
     dialog::{self, Tone},
     modal,
-    repository::branches::{self, Branch},
+    repository::branches::{self, Branch, BranchRef},
     theme::palette,
     workspace::wash,
 };
@@ -29,10 +29,10 @@ enum Listing {
     Failed(String),
 }
 
-/// The branch whose deletion awaits confirmation, by name, and whether its remote copy
-/// goes too.
+/// The branch whose deletion awaits confirmation, as it was listed, and whether its
+/// remote copy goes too. The deletion refuses if the branch changed since.
 struct Pending {
-    name: String,
+    branch: Branch,
     remote_too: bool,
 }
 
@@ -51,9 +51,12 @@ struct BranchManager {
     _filter: Subscription,
 }
 
-/// How long ago `time` (Unix seconds) was, in words.
-fn ago(time: i64) -> String {
-    let now = SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64);
+fn now() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map_or(0, |d| d.as_secs() as i64)
+}
+
+/// How long before `now` the moment `time` was (both Unix seconds), in words.
+fn ago(time: i64, now: i64) -> String {
     let s = (now - time).max(0);
     let plural = |n: i64, one: &str, many: &str| format!("há {n} {}", if n == 1 { one } else { many });
     match s {
@@ -94,17 +97,17 @@ impl BranchManager {
     }
 
     fn ask(&mut self, branch: &Branch, cx: &mut Context<Self>) {
-        // A branch only on the remote is deleted there; a local one keeps its remote copy
-        // unless the user ticks the box, which starts ticked once the work is merged.
-        self.pending = Some(Pending { name: branch.name(), remote_too: branch.merged && branch.remote.is_some() });
+        // A branch only on the remote is deleted there. A local one keeps its remote copy
+        // unless the user ticks the box, which starts ticked when both copies are merged.
+        let remote_too = branch.merged && branch.deletable_remote().is_some_and(|copy| copy.merged);
+        self.pending = Some(Pending { branch: branch.clone(), remote_too });
         self.status = None;
         cx.notify();
     }
 
     fn delete(&mut self, cx: &mut Context<Self>) {
-        let (Some(pending), Listing::Ready(all)) = (&self.pending, &self.listing) else { return };
-        let Some(branch) = all.iter().find(|b| b.name() == pending.name).cloned() else { return };
-        let remote_too = pending.remote_too;
+        let Some(pending) = &self.pending else { return };
+        let (branch, remote_too) = (pending.branch.clone(), pending.remote_too);
         let root = self.root.clone();
         let (send, receive) = async_channel::bounded(1);
         self.busy = true;
@@ -136,8 +139,9 @@ impl BranchManager {
     fn row(&self, ix: usize, branch: &Branch, cx: &Context<Self>) -> AnyElement {
         let p = palette();
         let name = branch.name();
-        let pending = self.pending.as_ref().filter(|pending| pending.name == name);
-        let glyph = if branch.local.is_some() { "icons/git-branch.svg" } else { "icons/cloud.svg" };
+        let pending = self.pending.as_ref().filter(|pending| pending.branch.id == branch.id);
+        let local = matches!(branch.id, BranchRef::Local(_));
+        let glyph = if local { "icons/git-branch.svg" } else { "icons/cloud.svg" };
         let mut badges = div().flex().items_center().gap(px(4.)).min_w_0();
         if branch.default {
             badges = badges.child(badge("principal", p.accent));
@@ -148,10 +152,10 @@ impl BranchManager {
         if branch.worktree.is_some() {
             badges = badges.child(badge("worktree", p.muted));
         }
-        if let (Some(_), Some(remote)) = (&branch.local, &branch.remote) {
-            badges = badges.child(badge(remote.short(), p.muted));
+        if let (true, Some(copy)) = (local, &branch.remote) {
+            badges = badges.child(badge(copy.branch.short(), p.muted));
         }
-        if branch.local.is_none() {
+        if !local {
             badges = badges.child(badge("só no remoto", p.muted));
         }
         if !branch.merged && !branch.default {
@@ -211,7 +215,7 @@ impl BranchManager {
                             .truncate()
                             .text_size(px(12.))
                             .text_color(rgb(p.faint))
-                            .child(format!("{} · {}", branch.subject, ago(branch.time))),
+                            .child(format!("{} · {}", branch.subject, ago(branch.time, now()))),
                     ),
             )
             .child(action);
@@ -222,27 +226,28 @@ impl BranchManager {
         if !branch.merged {
             warnings.push("Ela tem commits que não estão na branch principal; eles ficarão sem branch.".to_owned());
         }
+        let copy = branch.deletable_remote().filter(|_| local);
+        if let Some(copy) = copy.filter(|copy| !copy.merged) {
+            warnings.push(format!("A cópia em {} tem commits que não estão na branch principal.", copy.branch.short()));
+        }
         if let Some(worktree) = &branch.worktree {
             warnings.push(format!("Aberta em {worktree}."));
         }
-        let remote_choice = match (&branch.local, &branch.remote) {
-            (Some(_), Some(remote)) => Some(
-                Checkbox::new(("branch-remote-too", ix))
-                    .label(format!("Excluir também no remoto ({})", remote.short()))
-                    .checked(pending.remote_too)
-                    .disabled(self.busy)
-                    .on_click(cx.listener(|form, checked: &bool, _, cx| {
-                        if let Some(pending) = &mut form.pending {
-                            pending.remote_too = *checked;
-                        }
-                        cx.notify();
-                    })),
-            ),
-            _ => None,
-        };
-        let question = match (&branch.local, &branch.remote) {
-            (None, Some(remote)) => format!("Excluir {} no remoto? Ela some do GitHub para todos.", remote.short()),
-            _ => format!("Excluir a branch local {name}?"),
+        let remote_choice = copy.map(|copy| {
+            Checkbox::new(("branch-remote-too", ix))
+                .label(format!("Excluir também no remoto ({})", copy.branch.short()))
+                .checked(pending.remote_too)
+                .disabled(self.busy)
+                .on_click(cx.listener(|form, checked: &bool, _, cx| {
+                    if let Some(pending) = &mut form.pending {
+                        pending.remote_too = *checked;
+                    }
+                    cx.notify();
+                }))
+        });
+        let question = match &branch.id {
+            BranchRef::Remote(remote) => format!("Excluir {} no remoto? Ela some do GitHub para todos.", remote.short()),
+            BranchRef::Local(_) => format!("Excluir a branch local {name}?"),
         };
         div()
             .rounded(px(8.))
@@ -321,7 +326,7 @@ impl Render for BranchManager {
         let count = match &self.listing {
             Listing::Ready(all) if all.len() == 1 => "1 branch".to_owned(),
             Listing::Ready(all) => format!("{} branches", all.len()),
-            _ => String::new(),
+            Listing::Loading | Listing::Failed(_) => String::new(),
         };
         div()
             .flex()
@@ -406,14 +411,13 @@ impl Review {
 #[cfg(test)]
 mod tests {
     use super::ago;
-    use std::time::{SystemTime, UNIX_EPOCH};
 
     #[test]
     fn ages_read_in_portuguese_with_singular_and_plural() {
-        let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_secs() as i64;
-        assert_eq!(ago(now), "agora");
-        assert_eq!(ago(now - 60), "há 1 minuto");
-        assert_eq!(ago(now - 3 * 86_400), "há 3 dias");
-        assert_eq!(ago(now - 400 * 86_400), "há 1 ano");
+        let now = 1_700_000_000;
+        assert_eq!(ago(now, now), "agora");
+        assert_eq!(ago(now - 60, now), "há 1 minuto");
+        assert_eq!(ago(now - 3 * 86_400, now), "há 3 dias");
+        assert_eq!(ago(now - 400 * 86_400, now), "há 1 ano");
     }
 }

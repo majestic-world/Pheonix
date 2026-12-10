@@ -536,15 +536,17 @@ impl Phoenix {
             self.explorer = None;
         }
         let inspect = self.show_inspector.unwrap_or(width >= 1000.);
-        // Files and Git read only a project's folders. Without one, the open folder is a
-        // fallback, such as the user's home, and nothing in it is the user's to browse here.
-        let in_project = self.prefs.folders.contains(&self.project_of(&self.directory));
-        let show_files = inspect && in_project && self.prefs.inspector_mode != InspectorMode::Git;
-        let show_git = inspect && in_project && self.prefs.inspector_mode != InspectorMode::Files;
+        // Without projects the open folder is only a fallback, such as the user's home, and
+        // nothing in it is the user's to browse. A folder in the rail (a project's, or one
+        // open outside them with tabs, while projects exist) is.
+        let browsable = self.prefs.folders.contains(&self.project_of(&self.directory))
+            || (!self.prefs.folders.is_empty() && !self.tabs.is_empty());
+        let show_files = inspect && browsable && self.prefs.inspector_mode != InspectorMode::Git;
+        let show_git = inspect && browsable && self.prefs.inspector_mode != InspectorMode::Files;
         let diff = self.active_diff().cloned();
         // The file tree colors files by Git status, so it observes the repository too.
-        let git_observed = in_project && (inspect || (diff.is_some() && !self.launcher_open));
-        if !in_project {
+        let git_observed = browsable && (inspect || (diff.is_some() && !self.launcher_open));
+        if !browsable {
             // A project removed while open leaves no tree watching its folder.
             self.explorer = None;
         }
@@ -886,7 +888,7 @@ impl Phoenix {
                 .flex_none();
             let pane = match (files, git) {
                 (Some(files), Some(git)) => pane.child(card().child(bar).child(files)).child(card().child(git)),
-                (files, git) => pane.child(card().child(bar).children(files).children(git).when(!in_project, |card| {
+                (files, git) => pane.child(card().child(bar).children(files).children(git).when(!browsable, |card| {
                     card.child(
                         div()
                             .id("inspector-empty")
