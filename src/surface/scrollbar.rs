@@ -68,26 +68,38 @@ impl TerminalScrollbar {
 }
 
 impl Phoenix {
-    /// Start dragging the thumb when `p` lands in the gutter; a press on the bare track
-    /// first centers the thumb there. Returns whether the scrollbar took the press.
+    pub(super) fn scrollbar_dragging(&self) -> bool {
+        self.current_terminal().is_some_and(|t| t.focused().scrollbar.dragging())
+    }
+
+    pub(super) fn release_scrollbar(&mut self) {
+        if let Some(terminal) = self.current_terminal_mut() {
+            terminal.focused_mut().scrollbar.release();
+        }
+    }
+
+    /// Start dragging the focused pane's thumb when `p` lands in its gutter; a press on the
+    /// bare track first centers the thumb there. Returns whether the scrollbar took the press.
     pub(super) fn press_scrollbar(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) -> bool {
-        let Some(shown) = self.scrollbar.shown else { return false };
+        let Some(terminal) = self.current_terminal_mut() else { return false };
+        let scrollbar = &mut terminal.focused_mut().scrollbar;
+        let Some(shown) = scrollbar.shown else { return false };
         if !shown.track.contains(&p) {
             return false;
         }
         let y = f32::from(p.y - shown.track.origin.y);
         let on_thumb = (shown.top..shown.top + shown.height).contains(&y);
-        self.scrollbar.grab = Some(if on_thumb { y - shown.top } else { shown.height / 2. });
+        scrollbar.grab = Some(if on_thumb { y - shown.top } else { shown.height / 2. });
         self.drag_scrollbar(p, cx);
         true
     }
 
     pub(super) fn drag_scrollbar(&mut self, p: Point<Pixels>, cx: &mut Context<Self>) {
-        let (Some(shown), Some(grab)) = (self.scrollbar.shown, self.scrollbar.grab) else { return };
+        let Some(pane) = self.current_terminal().map(|t| t.focused()) else { return };
+        let (Some(shown), Some(grab)) = (pane.scrollbar.shown, pane.scrollbar.grab) else { return };
         let top = f32::from(p.y - shown.track.origin.y) - grab;
         let Some(target) = offset_at(f32::from(shown.track.size.height), shown.height, shown.history, top) else { return };
-        let Some(session) = self.session() else { return };
-        let mut t = session.grid.lock().unwrap();
+        let mut t = pane.session.grid.lock().unwrap();
         let current = t.grid().display_offset();
         if target != current {
             t.scroll_display(Scroll::Delta(target as i32 - current as i32));

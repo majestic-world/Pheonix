@@ -3,7 +3,12 @@ mod wheel;
 
 pub(super) use scrollbar::TerminalScrollbar;
 pub(super) use wheel::WheelAccumulator;
-use crate::{Phoenix, Size, theme::{Palette, palette}};
+use crate::{
+    Phoenix, Size,
+    panes::{DividerDrag, DividerGhost, Layout, Pane, Terminal},
+    tabs::Tab,
+    theme::{Palette, palette},
+};
 use alacritty_terminal::grid::{Dimensions, Indexed};
 use alacritty_terminal::index::{Column, Line, Point as CellPoint, Side};
 use alacritty_terminal::selection::{Selection, SelectionType};
@@ -11,6 +16,7 @@ use alacritty_terminal::term::{TermMode, cell::Cell, cell::Flags, color::Colors}
 use alacritty_terminal::vte::ansi::{Color, NamedColor, Rgb};
 use alacritty_terminal::Term;
 use gpui::{prelude::*, *};
+use gpui_kit::component::tooltip::Tooltip;
 use std::collections::{HashMap, HashSet};
 use std::ffi::OsStr;
 use std::fs::{File, OpenOptions};
@@ -335,14 +341,15 @@ impl LinkRow {
 
 #[derive(Clone)]
 struct LinkCell {
-    tab: u64,
+    /// The terminal pane the cell was read from.
+    pane: u64,
     point: CellPoint,
     row: Arc<LinkRow>,
     group: usize,
 }
 
 impl LinkCell {
-    fn new(tab: u64, point: CellPoint, row: Arc<LinkRow>) -> Self {
+    fn new(pane: u64, point: CellPoint, row: Arc<LinkRow>) -> Self {
         // Within an unbroken word all cells have the same candidates. Location suffixes
         // and trailing punctuation can shrink a candidate, so split at those too.
         let mut group = point.column.0;
@@ -352,15 +359,15 @@ impl LinkCell {
                 group -= 1;
             }
         }
-        Self { tab, point, row, group }
+        Self { pane, point, row, group }
     }
 
     fn same_probe(&self, other: &Self) -> bool {
         self.group == other.group && Arc::ptr_eq(&self.row, &other.row)
     }
 
-    fn matches<T>(&self, tab: u64, line: Line, t: &Term<T>) -> bool {
-        self.tab == tab && self.point.line == line && self.row.chars.len() == t.columns()
+    fn matches<T>(&self, pane: u64, line: Line, t: &Term<T>) -> bool {
+        self.pane == pane && self.point.line == line && self.row.chars.len() == t.columns()
             && (t.topmost_line()..=t.bottommost_line()).contains(&line)
             && self.row.chars.iter().zip(&t.grid()[line][..]).all(|(a, b)| *a == b.c)
     }
@@ -374,8 +381,8 @@ struct Resolution {
 }
 
 impl Resolution {
-    fn apply_click<T>(&self, cell: &LinkCell, tab: u64, t: &mut Term<T>) -> Option<&Link> {
-        if !cell.matches(tab, cell.point.line, t) { return None; }
+    fn apply_click<T>(&self, cell: &LinkCell, pane: u64, t: &mut Term<T>) -> Option<&Link> {
+        if !cell.matches(pane, cell.point.line, t) { return None; }
         if self.link.is_none() {
             t.selection = Some(Selection::new(SelectionType::Simple, cell.point, Side::Left));
         }
@@ -401,6 +408,11 @@ impl TerminalLinks {
     fn highlighted(&self) -> Option<(Line, &Link)> {
         let cell = self.hover.as_ref()?;
         Some((cell.point.line, self.cached(cell)?.link.as_ref()?))
+    }
+
+    /// The highlighted link, when it lies in `pane`.
+    fn highlighted_in(&self, pane: u64) -> Option<(Line, &Link)> {
+        self.highlighted().filter(|_| self.hover.as_ref().is_some_and(|cell| cell.pane == pane))
     }
 
     fn next(&self) -> Option<(LinkCell, bool)> {
@@ -628,40 +640,55 @@ fn content_history<T>(t: &Term<T>) -> usize {
     history - blank
 }
 
+/// Pane `id` of the active terminal tab, borrowing only the tabs.
+fn pane_in(tabs: &mut [Tab], active: u64, id: u64) -> Option<&mut Pane> {
+    tabs.iter_mut().find(|t| t.id == active)?.as_terminal_mut()?.pane_mut(id)
+}
+
 impl Phoenix {
+    /// The active terminal's focused pane, and where its grid was last painted.
+    fn focused_grid(&self) -> Option<(u64, Point<Pixels>)> {
+        let pane = self.current_terminal()?.focused();
+        Some((pane.id, pane.origin))
+    }
+
     fn cell_at(&self, p: Point<Pixels>, t: &Term<crate::session::Replies>) -> CellPoint {
+        let origin = self.focused_grid().map_or_else(Point::default, |(_, origin)| origin);
         alacritty_terminal::term::viewport_to_point(
             t.grid().display_offset(),
-            viewport_cell(p, self.origin, self.advance, t.columns(), t.screen_lines()),
+            viewport_cell(p, origin, self.advance, t.columns(), t.screen_lines()),
         )
     }
 
     fn link_point(&self, p: Point<Pixels>, t: &Term<crate::session::Replies>) -> Option<CellPoint> {
-        let x = f32::from(p.x - self.origin.x);
-        let y = f32::from(p.y - self.origin.y);
+        let (_, origin) = self.focused_grid()?;
+        let x = f32::from(p.x - origin.x);
+        let y = f32::from(p.y - origin.y);
         (x >= 0. && y >= 0. && x < self.advance * t.columns() as f32 && y < HEIGHT * t.screen_lines() as f32)
             .then(|| self.cell_at(p, t))
     }
 
     fn link_cell(&self, p: Point<Pixels>) -> Option<LinkCell> {
+        let (pane, _) = self.focused_grid()?;
         let t = self.session()?.grid.lock().unwrap();
         let point = self.link_point(p, &t)?;
         let links = &self.terminal_links;
         let known = [links.hover.as_ref(), links.click.as_ref(), links.cache.as_ref().map(|(key, _)| key)]
-            .into_iter().flatten().find(|cell| cell.matches(self.active, point.line, &t));
+            .into_iter().flatten().find(|cell| cell.matches(pane, point.line, &t));
         if let Some(cell) = known && cell.point == point { return Some(cell.clone()); }
         let row = known.map_or_else(|| {
             let grid_row = &t.grid()[point.line];
             LinkRow::new((0..t.columns()).map(|i| grid_row[Column(i)].c))
         }, |cell| cell.row.clone());
-        Some(LinkCell::new(self.active, point, row))
+        Some(LinkCell::new(pane, point, row))
     }
 
     pub(super) fn hover_link(&mut self, p: Point<Pixels>, held: bool, cx: &mut Context<Self>) {
         let before = self.terminal_links.highlighted().map(|(line, link)| (line, link.columns.start));
         self.terminal_links.pointer = p;
         let visible = !self.settings && !self.launcher_open;
-        if !visible || self.terminal_links.click.as_ref().is_some_and(|c| c.tab != self.active) {
+        let pane = self.focused_grid().map(|(id, _)| id);
+        if !visible || self.terminal_links.click.as_ref().is_some_and(|c| Some(c.pane) != pane) {
             self.terminal_links.click = None;
         }
         self.terminal_links.hover = (held && visible).then(|| self.link_cell(p)).flatten();
@@ -689,9 +716,10 @@ impl Phoenix {
         cx.spawn(async move |this, cx| {
             let (cell, result) = task.await;
             let _ = this.update(cx, |v, cx| {
+                let pane = v.focused_grid().map_or(0, |(id, _)| id);
                 let (current, under_pointer) = if let Some(session) = v.session().filter(|_| !v.settings && !v.launcher_open) {
                     let t = session.grid.lock().unwrap();
-                    (cell.matches(v.active, cell.point.line, &t), v.link_point(v.terminal_links.pointer, &t))
+                    (cell.matches(pane, cell.point.line, &t), v.link_point(v.terminal_links.pointer, &t))
                 } else {
                     (false, None)
                 };
@@ -707,10 +735,11 @@ impl Phoenix {
 
     fn apply_link_click(&mut self, cell: &LinkCell, cx: &mut Context<Self>) {
         if self.settings || self.launcher_open { return; }
+        let Some((pane, _)) = self.focused_grid() else { return };
         let Some(s) = self.session() else { return };
         let mut t = s.grid.lock().unwrap();
         let result = self.terminal_links.cached(cell).expect("resolved click");
-        let Some(link) = result.apply_click(cell, self.active, &mut t) else {
+        let Some(link) = result.apply_click(cell, pane, &mut t) else {
             cx.notify();
             return;
         };
@@ -732,9 +761,15 @@ impl Phoenix {
         }
         cx.notify();
     }
-    pub fn surface(&self, cx: &mut Context<Self>) -> Div {
-        let view = cx.entity();
-        let focus = self.focus.clone();
+
+    /// The terminal area of the active tab: its only pane, or its panes split side by side and
+    /// stacked. Keys go to the focused pane.
+    pub fn surface(&self, scale: f32, cx: &mut Context<Self>) -> Div {
+        let content = match self.current_terminal() {
+            Some(terminal) if terminal.split_count() > 1 => self.split_element(terminal, terminal.layout(), scale, cx),
+            Some(terminal) => self.grid(terminal.focused().id, true, true, cx).into_any_element(),
+            None => Empty.into_any_element(),
+        };
         div()
             .track_focus(&self.focus)
             .key_context("PhoenixTerminal")
@@ -751,15 +786,172 @@ impl Phoenix {
                 }
                 cx.stop_propagation();
             }))
-            .on_scroll(cx.listener(Self::scroll_terminal))
+            .on_action(cx.listener(|v, _: &crate::SplitRight, w, cx| {
+                v.split_terminal(Axis::Horizontal, w, cx);
+                cx.stop_propagation();
+            }))
+            .on_action(cx.listener(|v, _: &crate::SplitDown, w, cx| {
+                v.split_terminal(Axis::Vertical, w, cx);
+                cx.stop_propagation();
+            }))
             .flex_1()
             .min_h_0()
+            .flex()
             .overflow_hidden()
             .when(self.terminal_links.highlighted().is_some(), |d| d.cursor(CursorStyle::PointingHand))
+            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
+                if cx.has_active_drag() || v.scrollbar_dragging() {
+                    // A divider drag resizes panes; the window-wide listener drives the thumb.
+                } else if e.pressed_button == Some(MouseButton::Left) {
+                    v.terminal_links.pointer = e.position;
+                    v.select_at(e.position, false, cx)
+                } else {
+                    v.hover_link(e.position, e.modifiers.control, cx);
+                }
+            }))
+            .on_modifiers_changed(cx.listener(|v, e: &ModifiersChangedEvent, w, cx| {
+                v.hover_link(w.mouse_position(), e.modifiers.control, cx);
+            }))
+            .child(content)
+    }
+
+    fn split_element(&self, terminal: &Terminal, layout: &Layout, scale: f32, cx: &mut Context<Self>) -> AnyElement {
+        match layout {
+            Layout::Pane(id) => match terminal.pane(*id) {
+                Some(pane) => self.pane_frame(pane, *id == terminal.focused().id, scale, cx).into_any_element(),
+                None => Empty.into_any_element(),
+            },
+            Layout::Split { id, axis, ratio, first, second } => {
+                let split = *id;
+                let horizontal = *axis == Axis::Horizontal;
+                let leading = div()
+                    .flex_none()
+                    .flex()
+                    .min_w_0()
+                    .min_h_0()
+                    .when(horizontal, |d| d.h_full().w(relative(*ratio)))
+                    .when(!horizontal, |d| d.w_full().h(relative(*ratio)))
+                    .child(self.split_element(terminal, first, scale, cx));
+                let trailing = div()
+                    .flex_1()
+                    .flex()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(self.split_element(terminal, second, scale, cx));
+                let divider = div()
+                    .id(("pane-divider", split as usize))
+                    .flex_none()
+                    .when(horizontal, |d| d.w(px(6.)).h_full().cursor(CursorStyle::ResizeLeftRight))
+                    .when(!horizontal, |d| d.h(px(6.)).w_full().cursor(CursorStyle::ResizeUpDown))
+                    .on_drag(DividerDrag { split }, |_, _, _, cx| cx.new(|_| DividerGhost));
+                div()
+                    .size_full()
+                    .flex()
+                    .when(!horizontal, |d| d.flex_col())
+                    .min_w_0()
+                    .min_h_0()
+                    .on_drag_move(cx.listener(move |v, e: &DragMoveEvent<DividerDrag>, _, cx| {
+                        if e.drag(cx).split != split { return; }
+                        let (b, p) = (e.bounds, e.event.position);
+                        let ratio = if horizontal {
+                            (p.x - b.origin.x) / b.size.width
+                        } else {
+                            (p.y - b.origin.y) / b.size.height
+                        };
+                        v.resize_split(split, ratio, cx);
+                    }))
+                    .child(leading)
+                    .child(divider)
+                    .child(trailing)
+                    .into_any_element()
+            }
+        }
+    }
+
+    /// A pane among others: a header naming its program, with its split and close buttons,
+    /// over its grid. The focused pane is outlined in the accent color.
+    fn pane_frame(&self, pane: &Pane, focused: bool, scale: f32, cx: &mut Context<Self>) -> Stateful<Div> {
+        let id = pane.id;
+        let p = palette();
+        let logo = if pane.tool == crate::run::TAB {
+            svg().path("icons/play.svg").size(px(13.)).flex_none().text_color(rgb(p.muted)).into_any_element()
+        } else {
+            crate::chrome::agent_logo(pane.tool, 13., scale).into_any_element()
+        };
+        let button = |name: &'static str, label: &'static str, path: &'static str| {
+            div()
+                .id((name, id as usize))
+                .role(Role::Button)
+                .aria_label(label)
+                .tab_index(0)
+                .size(px(20.))
+                .flex_none()
+                .flex()
+                .items_center()
+                .justify_center()
+                .rounded(px(4.))
+                .cursor_pointer()
+                .hover(|d| d.bg(rgb(p.line)))
+                .focus_visible(|d| d.bg(rgb(p.focus)))
+                .tooltip(move |w, cx| Tooltip::new(label).build(w, cx))
+                .child(svg().path(path).size(px(13.)).text_color(rgb(p.muted)))
+        };
+        let header = div()
+            .h(px(26.))
+            .flex_none()
+            .flex()
+            .items_center()
+            .gap(px(6.))
+            .pl(px(8.))
+            .pr(px(3.))
+            .text_size(px(12.))
+            .bg(rgb(if focused { p.selected } else { p.raised }))
+            .on_mouse_down(MouseButton::Left, cx.listener(move |v, _, w, cx| v.focus_pane(id, w, cx)))
+            .child(logo)
+            .child(div().min_w_0().truncate().text_color(rgb(if focused { p.text } else { p.muted })).child(pane.tool))
+            .child(div().flex_none().text_color(rgb(p.faint)).child(format!("#{id}")))
+            .when(!pane.session.running(), |d| d.child(div().flex_none().text_color(rgb(p.faint)).child("encerrada")))
+            .child(div().flex_1())
+            .child(button("pane-split-right", "Dividir à direita (Ctrl+\\)", "icons/columns-2.svg")
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    v.focus_pane(id, w, cx);
+                    v.split_terminal(Axis::Horizontal, w, cx);
+                })))
+            .child(button("pane-split-down", "Dividir abaixo (Ctrl+Shift+\\)", "icons/rows-2.svg")
+                .on_click(cx.listener(move |v, _, w, cx| {
+                    v.focus_pane(id, w, cx);
+                    v.split_terminal(Axis::Vertical, w, cx);
+                })))
+            .child(button("pane-close", "Fechar painel", "icons/x.svg")
+                .on_click(cx.listener(move |v, _, w, cx| v.close_pane(id, w, cx))));
+        div()
+            .id(("terminal-pane", id as usize))
+            .role(Role::Group)
+            .aria_label(format!("Painel {} #{id}", pane.tool))
+            .size_full()
+            .flex()
+            .flex_col()
+            .min_w_0()
+            .min_h_0()
+            .overflow_hidden()
+            .rounded(px(6.))
+            .border_1()
+            .border_color(rgb(if focused { p.accent } else { p.line }))
+            .child(header)
+            .child(div().flex_1().min_h_0().flex().p(px(4.)).child(self.grid(id, focused, false, cx)))
+    }
+
+    /// The cells of pane `id`. `single` when it fills the tab, so new tabs open at its size.
+    fn grid(&self, id: u64, focused: bool, single: bool, cx: &mut Context<Self>) -> Div {
+        let view = cx.entity();
+        let focus = self.focus.clone();
+        div()
+            .size_full()
+            .on_scroll(cx.listener(move |v, e: &ScrollEvent, w, cx| v.scroll_terminal(id, e, w, cx)))
             .on_mouse_down(
                 MouseButton::Left,
-                cx.listener(|v, e: &MouseDownEvent, w, cx| {
-                    w.focus(&v.focus, cx);
+                cx.listener(move |v, e: &MouseDownEvent, w, cx| {
+                    v.focus_pane(id, w, cx);
                     if v.press_scrollbar(e.position, cx) {
                         return;
                     }
@@ -775,256 +967,241 @@ impl Phoenix {
                     v.select_at(e.position, true, cx)
                 }),
             )
-            .on_mouse_move(cx.listener(|v, e: &MouseMoveEvent, _, cx| {
-                if v.scrollbar.dragging() {
-                    // The window-wide listener the canvas registers drives the thumb.
-                } else if e.pressed_button == Some(MouseButton::Left) {
-                    v.terminal_links.pointer = e.position;
-                    v.select_at(e.position, false, cx)
-                } else {
-                    v.hover_link(e.position, e.modifiers.control, cx);
-                }
-            }))
-            .on_modifiers_changed(cx.listener(|v, e: &ModifiersChangedEvent, w, cx| {
-                v.hover_link(w.mouse_position(), e.modifiers.control, cx);
-            }))
             .child(
                 canvas(
                     |_, _, _| (),
                     move |b, _, w, cx| {
-                        w.handle_input(&focus, ElementInputHandler::new(b, view.clone()), cx);
-                        // Window-wide, so the thumb follows the pointer outside the terminal too.
-                        let drag = view.clone();
-                        w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
-                            if phase != DispatchPhase::Bubble { return; }
-                            drag.update(cx, |v, cx| {
-                                if !v.scrollbar.dragging() { return; }
-                                if e.pressed_button == Some(MouseButton::Left) {
-                                    v.drag_scrollbar(e.position, cx);
-                                } else {
-                                    v.scrollbar.release();
+                        if focused {
+                            w.handle_input(&focus, ElementInputHandler::new(b, view.clone()), cx);
+                            // Window-wide, so the thumb follows the pointer outside the terminal too.
+                            let drag = view.clone();
+                            w.on_mouse_event(move |e: &MouseMoveEvent, phase, _, cx| {
+                                if phase != DispatchPhase::Bubble { return; }
+                                drag.update(cx, |v, cx| {
+                                    if !v.scrollbar_dragging() { return; }
+                                    if e.pressed_button == Some(MouseButton::Left) {
+                                        v.drag_scrollbar(e.position, cx);
+                                    } else {
+                                        v.release_scrollbar();
+                                    }
+                                });
+                            });
+                            let release = view.clone();
+                            w.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
+                                if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
+                                    release.update(cx, |v, _| v.release_scrollbar());
                                 }
                             });
-                        });
-                        let release = view.clone();
-                        w.on_mouse_event(move |e: &MouseUpEvent, phase, _, cx| {
-                            if phase == DispatchPhase::Bubble && e.button == MouseButton::Left {
-                                release.update(cx, |v, _| v.scrollbar.release());
-                            }
-                        });
-                        view.update(cx, |v, cx| {
-                            v.scrollbar.hide();
-                            let fs = px(15.);
-                            let cw = w.text_system().layout_width(
-                                w.text_system().resolve_font(&font(FACE)),
-                                fs,
-                                'M',
-                            );
-                            v.origin = b.origin;
-                            v.advance = cw.into();
-                            let cols = ((b.size.width - px(scrollbar::GUTTER)) / cw).floor().max(2.) as usize;
-                            let rows = (b.size.height / px(HEIGHT)).floor().max(2.) as usize;
-                            let size = Size(cols, rows);
-                            if (cols, rows) != (v.size.0, v.size.1) {
-                                if let Some(s) = v.session()
-                                    && let Err(e) = s.resize(size)
-                                {
-                                    v.notice = e.to_string();
-                                    return;
-                                }
-                                v.size = size;
-                            }
-                            let mut frame = std::mem::take(&mut v.terminal_frame);
-                            frame.clear();
-                            let Some(s) = v.session() else {
-                                v.terminal_frame = frame;
-                                return;
-                            };
-                            // Copy the visible cells and release the grid at once: the reader
-                            // thread parses program output under the same lock.
-                            let (offset, selection, cursor, term_colors, screen, history) = {
-                                let t = s.grid.lock().unwrap();
-                                let content = t.renderable_content();
-                                let state = (
-                                    content.display_offset,
-                                    content.selection,
-                                    content.mode.contains(TermMode::SHOW_CURSOR).then_some(content.cursor.point),
-                                    *content.colors,
-                                    t.screen_lines(),
-                                    content_history(&t),
-                                );
-                                frame.extend(content.display_iter.map(|it| Indexed { point: it.point, cell: it.cell.clone() }));
-                                state
-                            };
-                            let scale = w.scale_factor();
-                            let snap = |p: Pixels| px((f32::from(p) * scale).round() / scale);
-                            // Adjacent rectangles must share a physical pixel edge, even at
-                            // fractional DPI. `x` counts cells and `y` eighths of the row.
-                            let corner = |x: f32, row: i32, y: u8| {
-                                point(
-                                    snap(b.origin.x + cw * x),
-                                    snap(b.origin.y + px(HEIGHT) * (row as f32 + f32::from(y) / 8.)),
-                                )
-                            };
-                            let at = |col: usize, row: i32| {
-                                b.origin + point(cw * col as f32, px(HEIGHT) * row as f32)
-                            };
-                            let p = palette();
-                            let resolve = |c| color(c, &p, &term_colors);
-                            let offset = offset as i32;
-                            let colors = |it: &Indexed<Cell>| {
-                                let (fg, bg) = if it.cell.flags.contains(Flags::INVERSE) {
-                                    (it.cell.bg, it.cell.fg)
-                                } else {
-                                    (it.cell.fg, it.cell.bg)
-                                };
-                                let (mut fg, mut bg) = cell_colors(fg, bg, &p, &term_colors);
-                                if it.cell.flags.contains(Flags::DIM) {
-                                    fg = faint(fg, bg);
-                                }
-                                if selection.is_some_and(|r| r.contains(it.point)) {
-                                    bg = p.selection;
-                                }
-                                if cursor == Some(it.point) {
-                                    fg = p.cursor_text;
-                                    bg = resolve(Color::Named(NamedColor::Cursor));
-                                }
-                                (fg, bg)
-                            };
-                            // Backgrounds first, one rectangle per band of equal neighbors, so
-                            // block glyphs and text always land on top of them.
-                            let default_bg = p.panel;
-                            let mut band: Option<(i32, usize, usize, u32)> = None;
-                            let mut paint_band = |(row, start, end, bg): (i32, usize, usize, u32)| {
-                                w.paint_quad(fill(
-                                    Bounds::from_corners(
-                                        corner(start as f32, row, 0),
-                                        corner(end as f32, row, 8),
-                                    ),
-                                    rgb(bg),
-                                ))
-                            };
-                            for it in &frame {
-                                let row = it.point.line.0 + offset;
-                                let col = it.point.column.0;
-                                let (_, bg) = colors(it);
-                                if let Some((r, _, end, c)) = &mut band
-                                    && (*r, *end, *c) == (row, col, bg)
-                                {
-                                    *end += 1;
-                                    continue;
-                                }
-                                if let Some(done) = band.take() {
-                                    paint_band(done);
-                                }
-                                if bg != default_bg {
-                                    band = Some((row, col, col + 1, bg));
-                                }
-                            }
-                            if let Some(done) = band {
-                                paint_band(done);
-                            }
-                            let mut batch: Option<Batch> = None;
-                            let flush = |batch: Batch, w: &mut Window, cx: &mut App| {
-                                paint_text(
-                                    batch.text,
-                                    at(batch.start, batch.row),
-                                    batch.fg,
-                                    batch.style,
-                                    fs,
-                                    cw,
-                                    w,
-                                    cx,
-                                )
-                            };
-                            let highlighted = v.terminal_links.highlighted();
-                            for it in &frame {
-                                let cell = &it.cell;
-                                let col = it.point.column.0;
-                                let row = it.point.line.0 + offset;
-                                let (fg, _) = colors(it);
-                                if let Some((line, link)) = highlighted
-                                    && line == it.point.line
-                                    && link.columns.contains(&col)
-                                {
-                                    w.paint_quad(fill(
-                                        Bounds::new(
-                                            at(col, row) + point(px(0.), px(HEIGHT - 3.)),
-                                            gpui::size(cw, px(1.)),
-                                        ),
-                                        rgb(fg),
-                                    ));
-                                }
-                                if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
-                                    continue;
-                                }
-                                let blank = cell.c == ' ' || cell.flags.contains(Flags::HIDDEN);
-                                let solid = !blank
-                                    && cell.zerowidth().is_none()
-                                    && (block_rects(cell.c, |x, y, right, bottom| {
-                                        let left = col as f32 + f32::from(x) / 8.;
-                                        let right = col as f32 + f32::from(right) / 8.;
-                                        w.paint_quad(fill(
-                                            Bounds::from_corners(
-                                                corner(left, row, y),
-                                                corner(right, row, bottom),
-                                            ),
-                                            rgb(fg),
-                                        ));
-                                    }) || paint_box(
-                                        cell.c,
-                                        Bounds::from_corners(corner(col as f32, row, 0), corner(col as f32 + 1., row, 8)),
-                                        scale,
-                                        fg,
-                                        w,
-                                    ));
-                                if blank || solid {
-                                    // Nothing to shape here, but a run may continue past it.
-                                    if let Some(run) = &mut batch
-                                        && (run.row, run.end) == (row, col)
-                                    {
-                                        run.end += 1;
-                                        run.gap += 1;
-                                    }
-                                    continue;
-                                }
-                                let style = cell.flags & (Flags::BOLD | Flags::ITALIC);
-                                if cell.zerowidth().is_none()
-                                    && !cell.flags.contains(Flags::WIDE_CHAR)
-                                    && uniform(cell.c)
-                                {
-                                    if let Some(run) = &mut batch
-                                        && (run.row, run.end, run.fg, run.style) == (row, col, fg, style)
-                                    {
-                                        run.push(cell.c);
-                                    } else if let Some(done) =
-                                        batch.replace(Batch::new(row, col, fg, style, cell.c))
-                                    {
-                                        flush(done, w, cx);
-                                    }
-                                    continue;
-                                }
-                                if let Some(done) = batch.take() {
-                                    flush(done, w, cx);
-                                }
-                                // Wide, combined and fallback-font glyphs keep a cell of their own.
-                                let mut text = cell.c.to_string();
-                                if let Some(extra) = cell.zerowidth() {
-                                    text.extend(extra);
-                                }
-                                let span = if cell.flags.contains(Flags::WIDE_CHAR) { cw * 2. } else { cw };
-                                paint_glyph(text, at(col, row), fg, style, fs, span, w, cx);
-                            }
-                            if let Some(done) = batch {
-                                flush(done, w, cx);
-                            }
-                            v.terminal_frame = frame;
-                            v.scrollbar.paint(b, screen, history, offset as usize, p.ring, w);
-                        });
+                        }
+                        view.update(cx, |v, cx| v.paint_pane(id, single, b, w, cx));
                     },
                 )
                 .size_full(),
             )
+    }
+
+    fn paint_pane(&mut self, id: u64, single: bool, b: Bounds<Pixels>, w: &mut Window, cx: &mut App) {
+        let fs = px(15.);
+        let cw = w.text_system().layout_width(w.text_system().resolve_font(&font(FACE)), fs, 'M');
+        self.advance = cw.into();
+        let cols = ((b.size.width - px(scrollbar::GUTTER)) / cw).floor().max(2.) as usize;
+        let rows = (b.size.height / px(HEIGHT)).floor().max(2.) as usize;
+        let size = Size(cols, rows);
+        if single {
+            self.size = size;
+        }
+        let Some(pane) = pane_in(&mut self.tabs, self.active, id) else { return };
+        pane.origin = b.origin;
+        pane.scrollbar.hide();
+        if (cols, rows) != (pane.size.0, pane.size.1) {
+            if let Err(e) = pane.session.resize(size) {
+                self.notice = e.to_string();
+                return;
+            }
+            pane.size = size;
+        }
+        let mut frame = std::mem::take(&mut self.terminal_frame);
+        frame.clear();
+        // Copy the visible cells and release the grid at once: the reader
+        // thread parses program output under the same lock.
+        let (offset, selection, cursor, term_colors, screen, history) = {
+            let t = pane.session.grid.lock().unwrap();
+            let content = t.renderable_content();
+            let state = (
+                content.display_offset,
+                content.selection,
+                content.mode.contains(TermMode::SHOW_CURSOR).then_some(content.cursor.point),
+                *content.colors,
+                t.screen_lines(),
+                content_history(&t),
+            );
+            frame.extend(content.display_iter.map(|it| Indexed { point: it.point, cell: it.cell.clone() }));
+            state
+        };
+        let scale = w.scale_factor();
+        let snap = |p: Pixels| px((f32::from(p) * scale).round() / scale);
+        // Adjacent rectangles must share a physical pixel edge, even at
+        // fractional DPI. `x` counts cells and `y` eighths of the row.
+        let corner = |x: f32, row: i32, y: u8| {
+            point(
+                snap(b.origin.x + cw * x),
+                snap(b.origin.y + px(HEIGHT) * (row as f32 + f32::from(y) / 8.)),
+            )
+        };
+        let at = |col: usize, row: i32| {
+            b.origin + point(cw * col as f32, px(HEIGHT) * row as f32)
+        };
+        let p = palette();
+        let resolve = |c| color(c, &p, &term_colors);
+        let offset = offset as i32;
+        let colors = |it: &Indexed<Cell>| {
+            let (fg, bg) = if it.cell.flags.contains(Flags::INVERSE) {
+                (it.cell.bg, it.cell.fg)
+            } else {
+                (it.cell.fg, it.cell.bg)
+            };
+            let (mut fg, mut bg) = cell_colors(fg, bg, &p, &term_colors);
+            if it.cell.flags.contains(Flags::DIM) {
+                fg = faint(fg, bg);
+            }
+            if selection.is_some_and(|r| r.contains(it.point)) {
+                bg = p.selection;
+            }
+            if cursor == Some(it.point) {
+                fg = p.cursor_text;
+                bg = resolve(Color::Named(NamedColor::Cursor));
+            }
+            (fg, bg)
+        };
+        // Backgrounds first, one rectangle per band of equal neighbors, so
+        // block glyphs and text always land on top of them.
+        let default_bg = p.panel;
+        let mut band: Option<(i32, usize, usize, u32)> = None;
+        let mut paint_band = |(row, start, end, bg): (i32, usize, usize, u32)| {
+            w.paint_quad(fill(
+                Bounds::from_corners(
+                    corner(start as f32, row, 0),
+                    corner(end as f32, row, 8),
+                ),
+                rgb(bg),
+            ))
+        };
+        for it in &frame {
+            let row = it.point.line.0 + offset;
+            let col = it.point.column.0;
+            let (_, bg) = colors(it);
+            if let Some((r, _, end, c)) = &mut band
+                && (*r, *end, *c) == (row, col, bg)
+            {
+                *end += 1;
+                continue;
+            }
+            if let Some(done) = band.take() {
+                paint_band(done);
+            }
+            if bg != default_bg {
+                band = Some((row, col, col + 1, bg));
+            }
+        }
+        if let Some(done) = band {
+            paint_band(done);
+        }
+        let mut batch: Option<Batch> = None;
+        let flush = |batch: Batch, w: &mut Window, cx: &mut App| {
+            paint_text(
+                batch.text,
+                at(batch.start, batch.row),
+                batch.fg,
+                batch.style,
+                fs,
+                cw,
+                w,
+                cx,
+            )
+        };
+        let highlighted = self.terminal_links.highlighted_in(id);
+        for it in &frame {
+            let cell = &it.cell;
+            let col = it.point.column.0;
+            let row = it.point.line.0 + offset;
+            let (fg, _) = colors(it);
+            if let Some((line, link)) = highlighted
+                && line == it.point.line
+                && link.columns.contains(&col)
+            {
+                w.paint_quad(fill(
+                    Bounds::new(
+                        at(col, row) + point(px(0.), px(HEIGHT - 3.)),
+                        gpui::size(cw, px(1.)),
+                    ),
+                    rgb(fg),
+                ));
+            }
+            if cell.flags.contains(Flags::WIDE_CHAR_SPACER) {
+                continue;
+            }
+            let blank = cell.c == ' ' || cell.flags.contains(Flags::HIDDEN);
+            let solid = !blank
+                && cell.zerowidth().is_none()
+                && (block_rects(cell.c, |x, y, right, bottom| {
+                    let left = col as f32 + f32::from(x) / 8.;
+                    let right = col as f32 + f32::from(right) / 8.;
+                    w.paint_quad(fill(
+                        Bounds::from_corners(
+                            corner(left, row, y),
+                            corner(right, row, bottom),
+                        ),
+                        rgb(fg),
+                    ));
+                }) || paint_box(
+                    cell.c,
+                    Bounds::from_corners(corner(col as f32, row, 0), corner(col as f32 + 1., row, 8)),
+                    scale,
+                    fg,
+                    w,
+                ));
+            if blank || solid {
+                // Nothing to shape here, but a run may continue past it.
+                if let Some(run) = &mut batch
+                    && (run.row, run.end) == (row, col)
+                {
+                    run.end += 1;
+                    run.gap += 1;
+                }
+                continue;
+            }
+            let style = cell.flags & (Flags::BOLD | Flags::ITALIC);
+            if cell.zerowidth().is_none()
+                && !cell.flags.contains(Flags::WIDE_CHAR)
+                && uniform(cell.c)
+            {
+                if let Some(run) = &mut batch
+                    && (run.row, run.end, run.fg, run.style) == (row, col, fg, style)
+                {
+                    run.push(cell.c);
+                } else if let Some(done) =
+                    batch.replace(Batch::new(row, col, fg, style, cell.c))
+                {
+                    flush(done, w, cx);
+                }
+                continue;
+            }
+            if let Some(done) = batch.take() {
+                flush(done, w, cx);
+            }
+            // Wide, combined and fallback-font glyphs keep a cell of their own.
+            let mut text = cell.c.to_string();
+            if let Some(extra) = cell.zerowidth() {
+                text.extend(extra);
+            }
+            let span = if cell.flags.contains(Flags::WIDE_CHAR) { cw * 2. } else { cw };
+            paint_glyph(text, at(col, row), fg, style, fs, span, w, cx);
+        }
+        if let Some(done) = batch {
+            flush(done, w, cx);
+        }
+        self.terminal_frame = frame;
+        pane.scrollbar.paint(b, screen, history, offset as usize, p.ring, w);
     }
 }
 

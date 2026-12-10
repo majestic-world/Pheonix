@@ -564,7 +564,7 @@ impl Phoenix {
         // A parked session can be on a disconnected share. Never resolve its
         // directory in the window thread; an unknown/new session is not safe to stop.
         let sessions: Vec<_> = self.tab_groups().filter(|(_, tabs)| tabs.iter().any(|tab|
-            matches!(tab.content, Content::Terminal { .. } | Content::Chat { .. })))
+            matches!(tab.content, Content::Terminal(_) | Content::Chat { .. })))
             .map(|(dir, _)| dir.to_owned()).collect();
         let path = tree.path.clone();
         let resolve = cx.background_spawn(async move {

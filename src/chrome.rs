@@ -180,8 +180,10 @@ fn workspace_tab(
             true,
             !view.read(cx).running(),
         ),
-        Content::Terminal { tool, session } => {
-            let exit = session.exit.lock().unwrap();
+        Content::Terminal(terminal) => {
+            let primary = terminal.primary();
+            let tool = &primary.tool;
+            let exit = primary.session.exit.lock().unwrap();
             let exited = exit.is_some();
             let state = exit.as_deref().unwrap_or("Em execução");
             (
@@ -275,6 +277,7 @@ fn workspace_tab(
         )
         .context_menu({
             let this = cx.weak_entity();
+            let terminal = matches!(tab.content, Content::Terminal(_));
             move |menu: PopupMenu, _, _| {
                 let item = |label: &'static str, glyph: &'static str, which: Closing, enabled: bool| {
                     let this = this.clone();
@@ -283,7 +286,21 @@ fn workspace_tab(
                         let _ = this.update(cx, |v, cx| v.close_tabs(id, which, w, cx));
                     })
                 };
+                let split = |label: &'static str, glyph: &'static str, axis: Axis| {
+                    let this = this.clone();
+                    menu_entry(label, glyph, Entry::Normal).on_click(move |_, w, cx| {
+                        let _ = this.update(cx, |v, cx| {
+                            v.activate_tab(id, w, cx);
+                            v.split_terminal(axis, w, cx);
+                        });
+                    })
+                };
                 menu.min_w(px(220.))
+                    .when(terminal, |menu| {
+                        menu.item(split("Dividir à direita", "icons/columns-2.svg", Axis::Horizontal))
+                            .item(split("Dividir abaixo", "icons/rows-2.svg", Axis::Vertical))
+                            .separator()
+                    })
                     .item(item("Fechar", "icons/x.svg", Closing::This, true))
                     .item(item("Fechar outras", "icons/copy-x.svg", Closing::Others, count > 1))
                     .item(item(
@@ -744,7 +761,7 @@ impl Phoenix {
             body.role(Role::Group)
                 .aria_label("Área do terminal")
                 .p_2()
-                .child(self.surface(cx))
+                .child(self.surface(w.scale_factor(), cx))
         };
         let center = div()
             .h_full()

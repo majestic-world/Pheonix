@@ -1,5 +1,5 @@
 use super::{HEIGHT, Phoenix, viewport_cell};
-use crate::tabs::Content;
+use crate::tabs::Tab;
 use alacritty_terminal::{grid::{Dimensions, Scroll}, term::TermMode};
 use gpui::{Context, Modifiers, ScrollDelta, ScrollEvent, Window};
 
@@ -70,7 +70,7 @@ pub(crate) struct WheelAccumulator {
 }
 
 impl WheelAccumulator {
-    fn lines(&mut self, tab: u64, route: Route, event: &ScrollEvent, page: usize) -> i32 {
+    fn lines(&mut self, pane: u64, route: Route, event: &ScrollEvent, page: usize) -> i32 {
         let delta = match event.delta {
             ScrollDelta::Lines(p) => if event.modifiers.shift && p.y == 0. { p.x } else { p.y },
             ScrollDelta::Pixels(p) => {
@@ -78,8 +78,8 @@ impl WheelAccumulator {
                 (if event.modifiers.shift && y == 0. { f32::from(p.x) } else { y }) / HEIGHT
             }
         };
-        if self.owner != Some((tab, route)) {
-            self.owner = Some((tab, route));
+        if self.owner != Some((pane, route)) {
+            self.owner = Some((pane, route));
             self.partial = 0.;
         }
         // Windows' "one screen at a time" wheel setting can arrive as u32::MAX lines.
@@ -91,19 +91,22 @@ impl WheelAccumulator {
 }
 
 impl Phoenix {
-    pub(super) fn scroll_terminal(&mut self, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
-        let Some(tab) = self.tabs.iter().find(|tab| tab.id == self.active) else { return };
-        let Content::Terminal { tool, session } = &tab.content else { return };
+    /// The wheel scrolls the pane under the pointer, focused or not.
+    pub(super) fn scroll_terminal(&mut self, id: u64, event: &ScrollEvent, _: &mut Window, cx: &mut Context<Self>) {
+        let active = self.active;
+        let tab = self.tabs.iter().find(|tab| tab.id == active);
+        let Some(pane) = tab.and_then(Tab::as_terminal).and_then(|t| t.pane(id)) else { return };
+        let session = &pane.session;
         let mut term = session.grid.lock().unwrap();
-        let route = Route::for_mode(*term.mode(), event.modifiers.shift, *tool == "Oh My Pi");
-        let lines = self.wheel.lines(tab.id, route, event, term.screen_lines());
+        let route = Route::for_mode(*term.mode(), event.modifiers.shift, pane.tool == "Oh My Pi");
+        let lines = self.wheel.lines(id, route, event, term.screen_lines());
         if lines == 0 { return; }
         if route == Route::Local {
             let offset = term.grid().display_offset();
             term.scroll_display(Scroll::Delta(lines));
             if term.grid().display_offset() != offset { cx.notify(); }
         } else {
-            let cell = viewport_cell(event.position, self.origin, self.advance, term.columns(), term.screen_lines());
+            let cell = viewport_cell(event.position, pane.origin, self.advance, term.columns(), term.screen_lines());
             drop(term); // send follows the live cursor and takes the grid lock itself.
             session.send(route.bytes(lines, cell.column.0 + 1, cell.line + 1, event.modifiers));
         }

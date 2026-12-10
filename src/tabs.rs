@@ -1,11 +1,12 @@
 use crate::{
-    Phoenix, Session,
+    Phoenix, Session, Size,
     browser::Browser,
     chat::process::Job,
     chat_view::ChatView,
     document::{Document, DocumentChanged},
     files::{Kind, kind},
     modal::confirm,
+    panes::{Pane, Terminal},
     patch_view::PatchView,
     repository::{Change, Side, Snapshot},
 };
@@ -19,10 +20,7 @@ pub(crate) struct Tab {
 
 pub(crate) enum Content {
     Browser(BrowserTab),
-    Terminal {
-        tool: &'static str,
-        session: Session,
-    },
+    Terminal(Terminal),
     Chat {
         tool: &'static str,
         view: Entity<ChatView>,
@@ -186,34 +184,45 @@ fn retain_selected<T>(
 }
 
 impl Tab {
-    pub fn terminal(id: u64, tool: &'static str, session: Session) -> Self {
+    /// A terminal tab whose first pane shares the tab's id.
+    pub fn terminal(id: u64, tool: &'static str, session: Session, size: Size) -> Self {
         Self {
             id,
-            content: Content::Terminal { tool, session },
+            content: Content::Terminal(Terminal::new(Pane::new(id, tool, session, size))),
         }
     }
-    fn as_terminal(&self) -> Option<(&'static str, &Session)> {
+    pub(crate) fn as_terminal(&self) -> Option<&Terminal> {
         match &self.content {
-            Content::Terminal { tool, session } => Some((tool, session)),
+            Content::Terminal(terminal) => Some(terminal),
             _ => None,
         }
     }
-    fn session_job<'a>(&'a self, cx: &'a App) -> Option<(&'static str, &'a Arc<Job>, bool)> {
-        match &self.content {
-            Content::Terminal { tool, session } => Some((tool, &session.job, session.running())),
+    pub(crate) fn as_terminal_mut(&mut self) -> Option<&mut Terminal> {
+        match &mut self.content {
+            Content::Terminal(terminal) => Some(terminal),
+            _ => None,
+        }
+    }
+    /// Every process the tab runs: one per terminal pane, or its chat. The id is the pane's,
+    /// or the tab's for a chat.
+    fn session_jobs<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (u64, &'static str, &'a Arc<Job>, bool)> + 'a {
+        let panes = self.as_terminal().map_or(&[][..], Terminal::panes);
+        let chat = match &self.content {
             Content::Chat { tool, view, .. } => {
                 let chat = view.read(cx);
-                Some((tool, chat.job(), chat.running()))
+                Some((self.id, *tool, chat.job(), chat.running()))
             }
             _ => None,
-        }
+        };
+        panes.iter().map(|pane| (pane.id, pane.tool, &pane.session.job, pane.session.running())).chain(chat)
     }
 
     /// Only on a destructive action: the launcher can exit before the last worker in
     /// its job. An unavailable membership count is not permission to stop that tree.
     fn session_to_stop(&self, cx: &App) -> Option<&'static str> {
-        let (tool, job, running) = self.session_job(cx)?;
-        (running || job.has_active_members().unwrap_or(true)).then_some(tool)
+        self.session_jobs(cx)
+            .find(|(_, _, job, running)| *running || job.has_active_members().unwrap_or(true))
+            .map(|(_, tool, ..)| tool)
     }
 
     pub(crate) fn unsaved_path(&self, cx: &App) -> Option<&Path> {
@@ -262,19 +271,31 @@ impl Phoenix {
         }
     }
 
+    pub(crate) fn current_terminal(&self) -> Option<&Terminal> {
+        self.current_tab()?.as_terminal()
+    }
+    pub(crate) fn current_terminal_mut(&mut self) -> Option<&mut Terminal> {
+        let active = self.active;
+        self.tabs.iter_mut().find(|t| t.id == active)?.as_terminal_mut()
+    }
+    /// The session of the active terminal's focused pane: keys, pastes and links go there.
     pub(crate) fn session(&self) -> Option<&Session> {
-        self.current_tab()?.as_terminal().map(|(_, s)| s)
+        self.current_terminal().map(|terminal| &terminal.focused().session)
+    }
+    /// The open pane `id`, in any project.
+    pub(crate) fn find_pane(&self, id: u64) -> Option<&Pane> {
+        self.tab_groups().flat_map(|(_, tabs)| tabs).filter_map(Tab::as_terminal).find_map(|t| t.pane(id))
     }
 
     pub(crate) fn sync_terminal_focus(&mut self, window: &Window) {
-        let next = (window.is_window_active() && self.focus.is_focused(window)
-            && !self.settings && !self.launcher_open && self.session().is_some()).then_some(self.active);
+        let next = (window.is_window_active() && self.focus.is_focused(window) && !self.settings && !self.launcher_open)
+            .then(|| self.current_terminal().map(|terminal| terminal.focused().id))
+            .flatten();
         if next == self.focused_terminal { return; }
         if let Some(old) = std::mem::replace(&mut self.focused_terminal, next)
-            && let Some((_, session)) = self.tab_groups().flat_map(|(_, tabs)| tabs)
-                .find(|tab| tab.id == old).and_then(Tab::as_terminal)
+            && let Some(pane) = self.find_pane(old)
         {
-            session.report_focus(false);
+            pane.session.report_focus(false);
         }
         if next.is_some() && let Some(session) = self.session() {
             session.report_focus(true);
@@ -297,15 +318,15 @@ impl Phoenix {
     }
     /// Every open terminal, parked projects included, follows a new scrollback preference.
     pub(crate) fn set_terminal_history(&self, lines: usize) {
-        for tab in self.tab_groups().flat_map(|(_, tabs)| tabs) {
-            if let Some((_, session)) = tab.as_terminal() {
-                session.set_history(lines);
+        for terminal in self.tab_groups().flat_map(|(_, tabs)| tabs).filter_map(Tab::as_terminal) {
+            for pane in terminal.panes() {
+                pane.session.set_history(lines);
             }
         }
     }
     pub(crate) fn session_jobs<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = (&'a Path, u64, &'static str, &'a Arc<Job>, bool)> + 'a {
         self.tab_groups().flat_map(move |(dir, tabs)| {
-            tabs.iter().filter_map(move |t| t.session_job(cx).map(|(n, job, live)| (dir, t.id, n, job, live)))
+            tabs.iter().flat_map(move |t| t.session_jobs(cx).map(move |(id, n, job, live)| (dir, id, n, job, live)))
         })
     }
     /// Cheap launcher status for rendering. Destructive paths use `sessions_to_stop`.
@@ -465,11 +486,6 @@ impl Phoenix {
         self.settings = false;
         self.composing.clear();
         self.notice.clear();
-        if let Some(s) = self.session()
-            && let Err(e) = s.resize(self.size)
-        {
-            self.notice = e.to_string();
-        }
         if let Some(view) = self.active_chat().cloned() {
             view.update(cx, |chat, cx| chat.focus(w, cx));
         } else if let Some(document) = self.active_document() {

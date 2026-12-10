@@ -14,6 +14,7 @@ mod file_icons;
 mod files;
 mod input;
 mod installer;
+mod panes;
 mod paste;
 mod patch_view;
 mod modal;
@@ -46,7 +47,7 @@ use std::{
     collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
 };
-actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab, ToggleSettings, RunProject]);
+actions!(terminal, [ForwardTab, BackwardTab, NewPowerShellTab, ToggleSettings, RunProject, SplitRight, SplitDown]);
 
 const TOOLS: &[(&str, &str)] = &[
     ("PowerShell", "pwsh"),
@@ -68,16 +69,17 @@ enum InspectorMode {
 struct Phoenix {
     browser: Option<std::rc::Rc<browser::Browser>>,
     focus: FocusHandle,
+    /// The pane whose program was last told it has keyboard focus.
     focused_terminal: Option<u64>,
     directory: PathBuf,
     workspace_focus: FocusHandle,
     size: Size,
     composing: String,
-    origin: Point<Pixels>,
+    /// Width of one terminal cell, the same in every pane.
     advance: f32,
     terminal_links: surface::TerminalLinks,
+    /// Wheel motion accumulated per pane.
     wheel: surface::WheelAccumulator,
-    scrollbar: surface::TerminalScrollbar,
     /// Visible terminal cells copied each frame, kept to reuse the allocation.
     terminal_frame: Vec<alacritty_terminal::grid::Indexed<alacritty_terminal::term::cell::Cell>>,
     prefs: workspace::Profile,
@@ -129,36 +131,46 @@ impl Phoenix {
         self.launch_mode(index, self.prefs.agent_chat, w, cx);
     }
 
-    fn launch_mode(&mut self, index: usize, chat: bool, w: &mut Window, cx: &mut Context<Self>) {
-        if self.removing.as_ref().is_some_and(|p| {
+    /// Whether the open folder is a worktree being removed; nothing new may start in it.
+    pub(crate) fn removing_here(&mut self, cx: &mut Context<Self>) -> bool {
+        let removing = self.removing.as_ref().is_some_and(|p| {
             self.directory
                 .ancestors()
                 .any(|a| same_file::is_same_file(a, p).unwrap_or(true))
-        }) {
+        });
+        if removing {
             self.notice = "Aguarde a remoção da worktree.".into();
             cx.notify();
-            return;
         }
-        let (name, default) = TOOLS[index];
-        let mut fallback = None;
-        let program: std::ffi::OsString = match &self.prefs.programs[index] {
-            Some(path) => path.clone().into(),
+        removing
+    }
+
+    /// The executable for `TOOLS[index]`, and a notice when PowerShell fell back to the
+    /// other family.
+    pub(crate) fn program(&self, index: usize) -> (std::ffi::OsString, Option<String>) {
+        let (_, default) = TOOLS[index];
+        match &self.prefs.programs[index] {
+            Some(path) => (path.clone().into(), None),
             // The PowerShell tab follows the chosen family, found again at every launch.
             None if index == 0 => match shell::resolve(self.prefs.powershell) {
                 Some((family, exe)) => {
-                    if let Some(chosen) = self.prefs.powershell.filter(|c| *c != family) {
-                        fallback = Some(format!(
-                            "{} não foi encontrado; usando {}.",
-                            chosen.title(),
-                            family.title()
-                        ));
-                    }
-                    exe.into()
+                    let fallback = self.prefs.powershell.filter(|c| *c != family).map(|chosen| {
+                        format!("{} não foi encontrado; usando {}.", chosen.title(), family.title())
+                    });
+                    (exe.into(), fallback)
                 }
-                None => default.into(),
+                None => (default.into(), None),
             },
-            None => default.into(),
-        };
+            None => (default.into(), None),
+        }
+    }
+
+    fn launch_mode(&mut self, index: usize, chat: bool, w: &mut Window, cx: &mut Context<Self>) {
+        if self.removing_here(cx) {
+            return;
+        }
+        let (name, default) = TOOLS[index];
+        let (program, fallback) = self.program(index);
         let agent = chat::Agent::for_command(default);
         let full_access = self.prefs.has_full_access(default);
         if chat && let Some(agent) = agent {
@@ -199,13 +211,14 @@ impl Phoenix {
             cx.notify();
             return;
         }
-        let opened = Session::open(&program, &self.directory, self.size, agent.filter(|_| full_access), self.prefs.terminal_history);
+        let size = self.size;
+        let opened = Session::open(&program, &self.directory, size, agent.filter(|_| full_access), self.prefs.terminal_history);
         match opened {
             Ok(session) => {
                 self.next += 1;
                 let id = self.next;
                 self.watch_terminal(id, name, &session, true, w, cx);
-                self.tabs.push(tabs::Tab::terminal(id, name, session));
+                self.tabs.push(tabs::Tab::terminal(id, name, session, size));
                 self.activate_tab(id, w, cx);
                 if let Some(message) = fallback { self.notice = message; }
             }
@@ -216,7 +229,7 @@ impl Phoenix {
         cx.notify();
     }
 
-    /// Repaint tab `id` as its terminal changes. With `alert`, an unattended exit or a
+    /// Repaint pane `id` as its terminal changes. With `alert`, an unattended exit or a
     /// bell asks for the user's attention.
     pub(crate) fn watch_terminal(
         &self, id: u64, name: &'static str, session: &Session, alert: bool,
@@ -230,12 +243,13 @@ impl Phoenix {
             while updates.recv().await.is_ok() {
                 if this
                     .update_in(cx, |v, window, cx| {
-                        let visible = v.active == id && !v.settings && !v.launcher_open;
+                        let visible = !v.settings && !v.launcher_open
+                            && v.current_terminal().is_some_and(|t| t.pane(id).is_some());
                         let just_exited = !announced_exit && exit.lock().unwrap().is_some();
                         announced_exit |= just_exited;
                         let rang = bell.swap(false, std::sync::atomic::Ordering::Relaxed);
-                        if alert && (just_exited || rang) && v.tab_groups().any(|(_, tabs)| tabs.iter().any(|tab| tab.id == id)) {
-                            // Closing a tab stops its process; that is not an unattended exit.
+                        if alert && (just_exited || rang) && v.find_pane(id).is_some() {
+                            // Closing a tab or pane stops its process; that is not an unattended exit.
                             let event = if just_exited { attention::Attention::Exited } else { attention::Attention::Bell };
                             attention::notify(window, name, event);
                         }
@@ -395,6 +409,10 @@ fn main() {
                 KeyBinding::new("ctrl-s", document::SaveDocument, Some("PhoenixDocument")),
                 KeyBinding::new("tab", ForwardTab, Some("PhoenixTerminal")),
                 KeyBinding::new("shift-tab", BackwardTab, Some("PhoenixTerminal")),
+                // Orca's split chords, with Ctrl for Cmd.
+                KeyBinding::new("ctrl-\\", SplitRight, Some("PhoenixTerminal")),
+                KeyBinding::new("ctrl-shift-\\", SplitDown, Some("PhoenixTerminal")),
+                KeyBinding::new("ctrl-|", SplitDown, Some("PhoenixTerminal")),
             ]);
             search::bind_keys(cx);
             cx.on_window_closed(|cx, _| {
@@ -483,12 +501,10 @@ fn main() {
                         update_notice: Default::default(),
                         size: Size(80, 24),
                         composing: String::new(),
-                        origin: Point::default(),
                         project_pickers: HashMap::new(),
                         advance: 8.,
                         terminal_links: surface::TerminalLinks::default(),
                         wheel: Default::default(),
-                        scrollbar: Default::default(),
                         terminal_frame: Vec::new(),
                     };
                     phoenix.load_all_trees(cx);

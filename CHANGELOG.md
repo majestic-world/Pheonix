@@ -8,6 +8,9 @@
 - Os limites do Claude continuam aparecendo depois que o login do Claude Code vence: o Phoenix usa o login da Anthropic do Oh My Pi, que ele mantém em dia. Quem usa o Claude pelo Oh My Pi não precisa mais abrir o Claude Code para os números voltarem.
 - Em **Preferências → Agentes → Limites de uso**, desligue a consulta de cada provedor; o Phoenix deixa de consultá-lo e apaga os dados guardados.
 
+### Terminal
+- As abas de terminal podem ser divididas em painéis, como no Orca: `Ctrl+\` abre um PowerShell à direita e `Ctrl+Shift+\` abaixo, também pelo botão direito na aba. Cada painel tem o próprio shell, um cabeçalho com os botões de dividir e fechar, e as divisões podem ser aninhadas e redimensionadas arrastando a faixa entre os painéis. As divisões não são restauradas ao reabrir o Phoenix.
+
 ### Preferências
 - A página de Preferências agora é dividida nas abas **Geral**, **Agentes**, **Terminal** e **Aparência**, em vez de uma lista longa. A última aba usada volta ao reabrir a página, e cada aba guarda a própria rolagem.
 - O topo das Preferências deixou de mostrar o caminho completo do arquivo e ganhou **Abrir pasta**, que abre no Explorador a pasta onde o Phoenix guarda seus dados.

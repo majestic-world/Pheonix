@@ -7,7 +7,7 @@ use crate::{
     chat::process::Job,
     dialog::{self, Tone},
     modal, shell,
-    tabs::{Content, Tab},
+    tabs::Tab,
     theme::palette,
     workspace::{Entry, menu_entry},
 };
@@ -291,15 +291,13 @@ fn ant_targets(text: &str) -> Vec<String> {
 }
 
 impl Phoenix {
+    /// A run lives in the first pane of its tab, which shares the tab's id.
     fn run_tab_open(&self, tab: u64) -> bool {
-        self.tab_groups().any(|(_, tabs)| tabs.iter().any(|t| t.id == tab))
+        self.find_pane(tab).is_some()
     }
 
     fn run_session(&self, tab: u64) -> Option<&Session> {
-        self.tab_groups().flat_map(|(_, tabs)| tabs).find(|t| t.id == tab).and_then(|t| match &t.content {
-            Content::Terminal { session, .. } => Some(session),
-            _ => None,
-        })
+        self.find_pane(tab).map(|pane| &pane.session)
     }
 
     /// The open folder's last run, while its tab is open.
@@ -321,12 +319,14 @@ impl Phoenix {
         let dir = self.directory.clone();
         let line = config.command_line(|file| dir.join(file).is_file());
         // The last run's app may hold the files this build rewrites.
-        let tab = self.runs.remove(&dir).map(|run| run.tab).filter(|&id| self.tabs.iter().any(|t| t.id == id));
+        let tab = self.runs.remove(&dir).map(|run| run.tab)
+            .filter(|&id| self.tabs.iter().filter_map(Tab::as_terminal).any(|t| t.pane(id).is_some()));
         if let Some(session) = tab.and_then(|id| self.run_session(id)) {
             session.job.stop();
         }
         let args = [OsStr::new("-NoLogo"), OsStr::new("-NoProfile"), OsStr::new("-Command"), OsStr::new(&line)];
-        let session = match Session::run(shell.as_os_str(), &args, &dir, self.size, self.prefs.terminal_history) {
+        let size = self.size;
+        let session = match Session::run(shell.as_os_str(), &args, &dir, size, self.prefs.terminal_history) {
             Ok(session) => session,
             Err(error) => {
                 self.notice = format!("Executar {}: {error:#}", config.name);
@@ -339,11 +339,12 @@ impl Phoenix {
             self.next
         });
         self.watch_terminal(id, TAB, &session, false, w, cx);
-        match self.tabs.iter_mut().find(|t| t.id == id) {
+        let pane = self.tabs.iter_mut().filter_map(Tab::as_terminal_mut).find_map(|t| t.pane_mut(id));
+        match pane {
             // The last run's session goes with its content.
-            Some(tab) => tab.content = Content::Terminal { tool: TAB, session },
+            Some(pane) => pane.replace(session, size),
             None => {
-                self.tabs.push(Tab::terminal(id, TAB, session));
+                self.tabs.push(Tab::terminal(id, TAB, session, size));
                 // The run opens in the background; with no tab in view, the launcher stays.
                 if self.active == 0 {
                     self.launcher_open = true;
