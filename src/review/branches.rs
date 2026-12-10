@@ -73,9 +73,11 @@ fn badge(label: impl Into<SharedString>, ink: u32) -> Div {
     div()
         .flex_none()
         .px(px(6.))
+        .py(px(1.))
         .rounded(px(4.))
         .bg(wash(ink, 0.14))
-        .text_size(px(11.))
+        .text_size(px(12.))
+        .line_height(px(16.))
         .text_color(rgb(ink))
         .child(label.into())
 }
@@ -211,11 +213,13 @@ impl BranchManager {
                     )
                     .child(
                         div()
+                            .flex()
+                            .gap(px(4.))
                             .min_w_0()
-                            .truncate()
-                            .text_size(px(12.))
+                            .text_size(px(13.))
                             .text_color(rgb(p.faint))
-                            .child(format!("{} · {}", branch.subject, ago(branch.time, now()))),
+                            .child(div().flex_shrink(1.).min_w_0().truncate().child(branch.subject.clone()))
+                            .child(div().flex_none().child(format!("· {}", ago(branch.time, now())))),
                     ),
             )
             .child(action);
@@ -335,7 +339,7 @@ impl Render for BranchManager {
                 "icons/git-branch.svg",
                 Tone::Accent,
                 "Gerenciar branches",
-                "Exclua branches que não usa mais, aqui e no remoto. A principal fica protegida.",
+                "Exclua branches sem uso, aqui e no remoto. A principal fica protegida.",
                 Some(Box::new(|_, w, cx| modal::cancel(w, cx))),
             ))
             .child(

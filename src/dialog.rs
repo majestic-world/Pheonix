@@ -46,7 +46,8 @@ pub(crate) fn badge(glyph: &'static str, tone: Tone) -> Div {
         .child(svg().path(glyph).size(px(17.)).text_color(rgb(ink)))
 }
 
-/// Glyph, title and what the dialog does. With `close`, a close button sits at the right.
+/// Glyph, title and what the dialog does; title and a one-line detail span exactly the
+/// glyph's height. With `close`, a close button sits at the right.
 pub(crate) fn header(
     glyph: &'static str,
     tone: Tone,
@@ -67,12 +68,12 @@ pub(crate) fn header(
             div()
                 .flex_1()
                 .min_w_0()
+                .min_h(px(34.))
                 .flex()
                 .flex_col()
-                .gap(px(4.))
-                .pt(px(1.))
-                .child(div().text_size(px(15.)).font_weight(FontWeight::SEMIBOLD).child(title.into()))
-                .child(div().text_size(px(12.5)).line_height(px(18.)).text_color(rgb(p.muted)).child(detail.into())),
+                .justify_center()
+                .child(div().text_size(px(15.)).line_height(px(18.)).font_weight(FontWeight::SEMIBOLD).child(title.into()))
+                .child(div().text_size(px(12.5)).line_height(px(16.)).text_color(rgb(p.muted)).child(detail.into())),
         )
         .when_some(close, |d, close| {
             d.child(
