@@ -3,7 +3,7 @@
 ## 0.13
 
 ### Git
-- Na lista **Commits**, o ponto e a mensagem aparecem em violeta para commits enviados e em azul para commits ainda não enviados. Os não enviados também têm uma seta azul.
+- Na lista **Commits**, o ponto e a mensagem aparecem em azul para commits enviados e em violeta para commits ainda não enviados. Os não enviados também têm uma seta violeta.
 
 ## 0.12
 
