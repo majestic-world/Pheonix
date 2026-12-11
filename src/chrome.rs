@@ -1,6 +1,7 @@
 use crate::{
     InspectorMode, Phoenix, TOOLS,
     explorer::Explorer,
+    panes::DividerGhost,
     review::Review,
     tabs::{Closing, Content, Tab},
     theme::*,
@@ -28,6 +29,18 @@ const TOOL_SVGS: [&str; TOOLS.len()] = [
 ];
 /// Launcher tiles, tinted toward each mark's brand color.
 const TOOL_TILES: [u32; TOOLS.len()] = [0x1b2536, 0x2b2c33, 0x30231e, 0x272a3d, 0x242424];
+
+const INSPECTOR_DIVIDER: f32 = 8.;
+const INSPECTOR_CARD_BASIS: f32 = 240.;
+
+struct InspectorDividerDrag;
+
+fn inspector_split_share(height: Pixels, pointer_y: Pixels) -> Option<f32> {
+    // Keep both cards usable; distribute only the space beyond their common basis.
+    let extra = height - px(INSPECTOR_DIVIDER + 2. * INSPECTOR_CARD_BASIS);
+    let leading = pointer_y - px(INSPECTOR_DIVIDER / 2. + INSPECTOR_CARD_BASIS);
+    (extra > px(0.)).then(|| (leading / extra).clamp(0., 1.))
+}
 
 thread_local! {
     static TOOL_LOGOS: RefCell<HashMap<(usize, u32, Option<u32>), Arc<Image>>> = RefCell::default();
@@ -829,6 +842,7 @@ impl Phoenix {
         }
         layout = layout.child(center);
         if inspect {
+            let split = show_files && show_git;
             let mut segments = div()
                 .flex_1()
                 .flex()
@@ -859,7 +873,7 @@ impl Phoenix {
                         .items_center()
                         .rounded(px(7.))
                         .h(px(28.))
-                        .px(px(12.))
+                        .px(px(if split { 6. } else { 12. }))
                         .border_1()
                         .border_color(rgb(if on { palette().line } else { palette().frame }))
                         .text_color(rgb(if on { palette().text } else { palette().muted }))
@@ -884,7 +898,22 @@ impl Phoenix {
                 .px_2()
                 .border_b_1()
                 .border_color(rgb(palette().line))
-                .child(segments);
+                .gap(px(4.))
+                .child(segments)
+                .when(split, |bar| {
+                    bar.child(
+                        tool_button(
+                            "inspector-reset-split", "Restaurar divisão padrão",
+                            "icons/rotate-ccw.svg", self.inspector_files_share != 0.5,
+                        )
+                        .on_click(cx.listener(|v, _, _, cx| {
+                            if v.inspector_files_share != 0.5 {
+                                v.inspector_files_share = 0.5;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                });
             let section = || div().flex().flex_col().flex_1().min_h_0().overflow_hidden();
             let card = || {
                 div()
@@ -912,12 +941,39 @@ impl Phoenix {
             let pane = div()
                 .flex()
                 .flex_col()
-                .gap(px(8.))
                 .h_full()
                 .w(px((width * 0.25).clamp(275., 355.)))
                 .flex_none();
             let pane = match (files, git) {
-                (Some(files), Some(git)) => pane.child(card().child(bar).child(files)).child(card().child(git)),
+                (Some(files), Some(git)) => {
+                    let share = self.inspector_files_share;
+                    let sized_card = |share| card().flex_basis(px(INSPECTOR_CARD_BASIS)).flex_grow(share);
+                    let divider = div()
+                        .id("inspector-divider")
+                        .role(Role::Group)
+                        .aria_label("Redimensionar Arquivos e Git")
+                        .h(px(INSPECTOR_DIVIDER))
+                        .flex_none()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .cursor(CursorStyle::ResizeUpDown)
+                        .hover(|d| d.bg(rgb(palette().line)))
+                        .tooltip(|w, cx| Tooltip::new("Arraste para redimensionar Arquivos e Git").build(w, cx))
+                        .on_drag(InspectorDividerDrag, |_, _, _, cx| cx.new(|_| DividerGhost))
+                        .child(div().w(px(32.)).h(px(2.)).rounded_full().bg(rgb(palette().faint)));
+                    pane.on_drag_move(cx.listener(|v, e: &DragMoveEvent<InspectorDividerDrag>, _, cx| {
+                        if let Some(share) = inspector_split_share(e.bounds.size.height, e.event.position.y - e.bounds.origin.y)
+                            && share != v.inspector_files_share
+                        {
+                            v.inspector_files_share = share;
+                            cx.notify();
+                        }
+                    }))
+                    .child(sized_card(share).child(bar).child(files))
+                    .child(divider)
+                    .child(sized_card(1. - share).child(git))
+                }
                 (files, git) => pane.child(card().child(bar).children(files).children(git).when(!browsable, |card| {
                     card.child(
                         div()
@@ -967,5 +1023,25 @@ impl Phoenix {
                 .children(self.creator_overlay(cx))
                 .children(crate::modal::overlay(cx)),
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{inspector_split_share, px};
+
+    #[test]
+    fn inspector_split_stops_before_either_card_loses_its_reserved_height() {
+        let height = px(888.);
+        assert_eq!(inspector_split_share(height, px(100.)), Some(0.));
+        assert_eq!(inspector_split_share(height, px(344.)), Some(0.25));
+        assert_eq!(inspector_split_share(height, px(544.)), Some(0.75));
+        assert_eq!(inspector_split_share(height, px(800.)), Some(1.));
+    }
+
+    #[test]
+    fn inspector_split_has_no_drag_range_when_there_is_only_room_for_the_cards() {
+        assert_eq!(inspector_split_share(px(488.), px(244.)), None);
+        assert_eq!(inspector_split_share(px(400.), px(200.)), None);
     }
 }

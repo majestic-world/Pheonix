@@ -114,6 +114,8 @@ struct Phoenix {
     context_folder: Option<PathBuf>,
     show_nav: Option<bool>,
     show_inspector: Option<bool>,
+    /// Share of the available inspector space given to Files, kept only in this window.
+    inspector_files_share: f32,
     /// Projects whose worktrees are hidden in the rail; the rest show them.
     collapsed_projects: HashSet<PathBuf>,
     /// Workspaces whose projects are hidden in the rail, by name.
@@ -488,6 +490,7 @@ fn main() {
                         context_folder: None,
                         show_nav: None,
                         show_inspector: None,
+                        inspector_files_share: 0.5,
                         collapsed_projects: HashSet::new(),
                         collapsed_workspaces: HashSet::new(),
                         creator: None,

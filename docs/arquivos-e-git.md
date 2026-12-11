@@ -1,6 +1,7 @@
 # Arquivos e Git
 
 - O painel direito começa em **Arquivos**. Escolha **Git** para ver só o Git ou **Split** para ver os arquivos acima e o Git abaixo. A IDE lembra a última escolha para todos os projetos e sessões, inclusive depois de fechar e reabrir.
+- No modo **Split**, arraste a divisória para cima ou para baixo para ajustar a altura de **Arquivos** e **Git**. Use **Restaurar divisão padrão**, ao lado de **Split**, para voltar a duas metades iguais. O ajuste de altura não é salvo ao reabrir a IDE.
 - Na árvore, nas abas e na lista de alterações do Git, o ícone considera primeiro a pasta pai e o nome, depois o nome isolado (como `Makefile`) e a extensão. Por exemplo, `.github/workflows` tem um ícone próprio. Pastas mudam de ícone ao expandir ou recolher. Os ícones já vêm com o Phoenix e funcionam sem internet.
 - Em **Preferências → Aparência → Ícones de arquivos e pastas**, escolha **Por tipo (padrão)** ou **Clássico** para usar ícones de contorno. A escolha vale para todos os projetos e é mantida ao reabrir a IDE.
 - Em **Arquivos**, clique em um arquivo para abri-lo em uma aba central. Arquivos de texto UTF-8 de até 1 MiB abrem no editor: `Ctrl+S` ou **Salvar** gravam o arquivo mantendo as quebras de linha e o BOM originais, e fechar uma aba com alterações não salvas pede confirmação. Arquivos maiores mostram os primeiros 16 KiB, somente leitura. Clicar novamente no mesmo caminho seleciona a aba já aberta. O editor e o diff usam as mesmas cores de sintaxe para Rust, JavaScript, TypeScript (inclusive JSX/TSX), JSON, Python, PHP, HTML, CSS e TOML.

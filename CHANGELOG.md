@@ -4,6 +4,7 @@
 
 ### Git
 - Na lista **Commits**, o ponto e a mensagem aparecem em azul para commits enviados e em violeta para commits ainda não enviados. Os não enviados também têm uma seta violeta.
+- No modo **Split**, arraste a divisória entre **Arquivos** e **Git** para ajustar a altura dos painéis. **Restaurar divisão padrão** volta às duas metades iguais. O ajuste de altura não é salvo.
 
 ## 0.12
 
