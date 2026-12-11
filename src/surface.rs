@@ -1005,7 +1005,8 @@ impl Phoenix {
                 v.split_terminal(Axis::Vertical, w, cx);
                 cx.stop_propagation();
             }))
-            .flex_1()
+            // GPUI lays out cached views as separate roots, without a flex parent.
+            .size_full()
             .min_w_0()
             .min_h_0()
             .flex()

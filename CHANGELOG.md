@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.12
+
+### Terminal
+- As abas de PowerShell e Oh My Pi voltam a mostrar o terminal assim que o programa produz saída, sem ficar em branco ao abrir ou reabrir uma sessão.
+
 ## 0.11
 
 ### Limites de uso
