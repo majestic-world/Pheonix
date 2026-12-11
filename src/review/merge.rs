@@ -1,5 +1,5 @@
 use super::Review;
-use crate::{dialog::{self, Tone}, modal, repository::{self, Snapshot}, theme::palette, workspace::{Entry, menu_entry}};
+use crate::{dialog::{self, Tone}, modal, repository::{self, MergePush, Snapshot}, theme::palette, workspace::{Entry, menu_entry}};
 use gpui::{prelude::*, *};
 use gpui_kit::component::{
     Disableable,
@@ -16,7 +16,48 @@ struct MergeForm {
     picker_focus: FocusHandle,
     cancel_focus: FocusHandle,
     picker_open: bool,
-    status: Option<String>,
+    status: Option<MergeStatus>,
+}
+
+enum MergeStatus {
+    Running(String),
+    Finished { message: String, push: PushAction },
+}
+
+enum PushAction {
+    None,
+    Unavailable(String),
+    Ready { plan: MergePush, error: Option<String> },
+    Sending(String),
+}
+
+impl PushAction {
+    fn button(&self, cx: &Context<MergeForm>) -> Option<Button> {
+        let sending = match self {
+            Self::Ready { .. } => false,
+            Self::Sending(_) => true,
+            Self::None | Self::Unavailable(_) => return None,
+        };
+        Some(Button::new("push-merge-target").secondary().label("Fazer push")
+            .disabled(sending).when(!sending, |b| b.cursor_pointer())
+            .on_click(cx.listener(|form, _, _, cx| form.push_target(cx))))
+    }
+
+    fn hint(&self) -> Option<String> {
+        match self {
+            Self::None => None,
+            Self::Unavailable(reason) => Some(reason.clone()),
+            Self::Ready { plan, .. } => Some(format!("Destino do push: {}.", plan.destination())),
+            Self::Sending(destination) => Some(format!("Destino do push: {destination}.")),
+        }
+    }
+
+    fn error(&self) -> Option<&str> {
+        match self {
+            Self::Ready { error, .. } => error.as_deref(),
+            Self::None | Self::Unavailable(_) | Self::Sending(_) => None,
+        }
+    }
 }
 
 fn same_source(before: &Snapshot, after: &Snapshot) -> bool {
@@ -136,23 +177,64 @@ impl MergeForm {
             let checkout_id = self.source.checkout_id;
             let (root, source, target) = (self.source.root.clone(), self.source.branch.clone(), target.to_owned());
             let progress = format!("Verificando o merge de {source} em {target}…");
-            self.status = Some(progress.clone());
+            self.status = Some(MergeStatus::Running(progress.clone()));
             v.info = progress;
             v.modify(cx, move || {
-                let result = repository::merge_into(&folder, &root, checkout_id, &source, &target);
-                let message = match &result {
-                    Ok(message) => message.clone(),
-                    Err(error) => error.to_string(),
-                };
-                let _ = send.try_send(message);
-                result
+                match repository::merge_into(&folder, &root, checkout_id, &source, &target) {
+                    Ok(outcome) => {
+                        let message = outcome.message.clone();
+                        let push = match outcome.push {
+                            Ok(plan) => PushAction::Ready { plan, error: None },
+                            Err(reason) => PushAction::Unavailable(reason),
+                        };
+                        let _ = send.try_send(MergeStatus::Finished { message: outcome.message, push });
+                        Ok(message)
+                    }
+                    Err(error) => {
+                        let _ = send.try_send(MergeStatus::Finished {
+                            message: error.to_string(), push: PushAction::None,
+                        });
+                        Err(error)
+                    }
+                }
             });
         });
         if self.status.is_none() { return; }
         window.focus(&self.cancel_focus, cx);
         cx.spawn(async move |form, cx| {
-            if let Ok(message) = receive.recv().await {
-                let _ = form.update(cx, |form, cx| { form.status = Some(message); cx.notify(); });
+            if let Ok(status) = receive.recv().await {
+                let _ = form.update(cx, |form, cx| { form.status = Some(status); cx.notify(); });
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    fn push_target(&mut self, cx: &mut Context<Self>) {
+        let Some(MergeStatus::Finished { push, .. }) = &mut self.status else { return };
+        let PushAction::Ready { plan, .. } = push else { return };
+        let plan = plan.clone();
+        *push = PushAction::Sending(plan.destination());
+        let (send, receive) = async_channel::bounded(1);
+        self.review.update(cx, |review, cx| {
+            review.info.clear();
+            review.modify(cx, move || {
+                let result = plan.send();
+                let status = match &result {
+                    Ok(()) => PushAction::None,
+                    Err(error) => PushAction::Ready { plan, error: Some(format!("Não foi possível fazer push: {error}")) },
+                };
+                let _ = send.try_send(status);
+                result.map(|()| String::new())
+            });
+        });
+        cx.spawn(async move |form, cx| {
+            if let Ok(result) = receive.recv().await {
+                let _ = form.update(cx, |form, cx| {
+                    if let Some(MergeStatus::Finished { push, .. }) = &mut form.status {
+                        *push = result;
+                        cx.notify();
+                    }
+                });
             }
         }).detach();
         cx.notify();
@@ -164,14 +246,24 @@ impl Render for MergeForm {
         let p = palette();
         let close: Box<dyn Fn(&ClickEvent, &mut Window, &mut App)> = Box::new(|_, w, cx| modal::cancel(w, cx));
         if let Some(status) = &self.status {
+            let (message, push) = match status {
+                MergeStatus::Running(message) => (message, None),
+                MergeStatus::Finished { message, push } => (message, Some(push)),
+            };
             return div().flex().flex_col()
                 .child(dialog::header("icons/git-merge.svg", Tone::Accent, "Merge local",
                     "Resultado da verificação e do merge.", Some(close)))
                 .child(dialog::body()
-                    .child(div().id("merge-result").role(Role::Status).aria_label(status.clone())
-                        .max_h(px(220.)).overflow_y_scrollbar().line_height(px(19.)).child(status.clone())))
+                    .child(div().id("merge-result").role(Role::Status).aria_label(message.clone())
+                        .h_auto().max_h(px(220.)).overflow_y_scrollbar().line_height(px(19.)).child(message.clone()))
+                    .children(push.and_then(PushAction::hint).map(dialog::hint))
+                    .when_some(push.and_then(PushAction::error), |body, error| {
+                        body.child(div().id("merge-push-error").role(Role::Status).aria_label(error.to_owned())
+                            .h_auto().max_h(px(120.)).overflow_y_scrollbar().child(dialog::error(error.to_owned())))
+                    }))
                 .child(dialog::footer()
-                    .child(Button::new("close-merge").primary().label("Fechar").accessibility_label("Fechar resultado do merge")
+                    .children(push.and_then(|action| action.button(cx)))
+                    .child(Button::new("close-merge").primary().label("OK")
                         .cursor_pointer().track_focus(&self.cancel_focus).on_click(|_, w, cx| modal::cancel(w, cx))));
         }
         let available = choices(&self.source, self.review.read(cx), cx);
@@ -234,7 +326,7 @@ impl Render for MergeForm {
                 .child(source.unwrap_or("HEAD desconectado").to_owned()));
         div().flex().flex_col()
             .child(dialog::header("icons/git-merge.svg", Tone::Accent, "Merge local",
-                "Integre os commits da origem sem trocar de branch ou fazer push.", Some(close)))
+                "Integre os commits da origem sem trocar de branch. O push é opcional depois do merge.", Some(close)))
             .child(dialog::body()
                 .child(dialog::field("Origem", origin))
                 .child(dialog::field("Destino", div().flex().flex_col().gap(px(7.))

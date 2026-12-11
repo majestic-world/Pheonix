@@ -19,7 +19,7 @@ pub mod branches;
 mod merge;
 pub use discard::CheckoutId;
 use discard::DiskVersion;
-pub use merge::merge_into;
+pub(crate) use merge::{MergePush, merge_into};
 
 fn git(dir: &Path) -> Command {
     let mut command = git_globbing(dir);

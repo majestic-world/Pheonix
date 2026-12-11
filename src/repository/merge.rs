@@ -2,6 +2,7 @@ use super::{git_globbing, output};
 use crate::chat::process::{command_output, spawn_command};
 use anyhow::{Context, Result, bail, ensure};
 use std::{
+    fmt,
     fs,
     io::{ErrorKind, Read, Write},
     path::{Path, PathBuf},
@@ -159,19 +160,106 @@ mod policy;
 
 mod materialize;
 
-/// Integrate only committed history into another local branch. No checkout,
-/// temporary worktree, network transport or merge state is involved.
-pub fn merge_into(folder: &Path, shown_root: &Path, shown_id: super::CheckoutId, source: &str, target: &str) -> Result<String> {
-    let _guard = super::checkout_guard(folder)?;
-    let paths = value(folder, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
-    let (root, admin) = paths.split_once('\n').context("Git não identificou a worktree.")?;
-    let root = Path::new(root.trim_end_matches('\r'));
-    ensure!(same_file::is_same_file(root, shown_root)? && super::CheckoutId::read(Path::new(admin))? == shown_id,
-        "O repositório da pasta selecionada mudou. Atualize o painel antes de fazer merge.");
-    merge(root, source, target).map_err(|e| anyhow::anyhow!("Não foi possível fazer o merge local: {e:#}"))
+#[derive(Debug)]
+pub(crate) struct MergeOutcome {
+    pub message: String,
+    pub push: Result<MergePush, String>,
 }
 
-fn merge(dir: &Path, source: &str, target: &str) -> Result<String> {
+#[derive(Clone)]
+pub(crate) struct MergePush {
+    root: PathBuf,
+    checkout_id: super::CheckoutId,
+    local_ref: String,
+    tip: String,
+    upstream: PushUpstream,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct PushUpstream {
+    remote: String,
+    reference: String,
+    url: String,
+}
+
+impl fmt::Debug for MergePush {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("MergePush").field("destination", &self.destination()).finish_non_exhaustive()
+    }
+}
+
+fn push_target(dir: &Path, local_ref: &str, tip: &str) -> Result<PushUpstream> {
+    let refs = value(dir, &[
+        "for-each-ref",
+        "--format=%(refname)%00%(symref)%00%(objectname)%00%(upstream:remotename)%00%(upstream:remoteref)",
+        "--", local_ref,
+    ])?;
+    let (current, remote, remote_ref) = refs.lines().find_map(|line| {
+        let mut fields = line.split('\0');
+        if fields.next()? != local_ref || fields.next()? != "" {
+            return None;
+        }
+        Some((fields.next()?, fields.next()?, fields.next()?))
+    }).context("A branch de destino não está mais disponível.")?;
+    ensure!(current == tip, "A branch de destino mudou desde o merge. Confira os commits antes de enviar.");
+    ensure!(!remote.is_empty() && remote != "." && remote_ref.starts_with("refs/heads/"),
+        "A branch de destino não acompanha uma branch remota. Nenhum push será feito aqui.");
+    let url = value(dir, &["remote", "get-url", "--push", "--all", "--", remote])
+        .context("O remoto configurado para a branch de destino não está disponível.")?;
+    ensure!(url.lines().count() == 1, "O remoto tem mais de um endereço de push. Confira a configuração antes de enviar.");
+    Ok(PushUpstream { remote: remote.to_owned(), reference: remote_ref.to_owned(), url })
+}
+
+impl MergePush {
+    pub fn destination(&self) -> String {
+        format!("{}/{}", self.upstream.remote, &self.upstream.reference["refs/heads/".len()..])
+    }
+
+    pub fn send(&self) -> Result<()> {
+        checked_root(&self.root, &self.root, self.checkout_id)?;
+        let upstream = push_target(&self.root, &self.local_ref, &self.tip)?;
+        ensure!(upstream == self.upstream,
+            "O upstream da branch de destino mudou desde o merge. Confira o remoto antes de enviar.");
+        // Pin the approved commit even if the local branch moves after validation.
+        // Explicit refs bypass push.default and remote.<name>.push; do not add tags or submodules.
+        let refspec = format!("{}:{}", self.tip, upstream.reference);
+        let no_mirror = format!("remote.{}.mirror=false", upstream.remote);
+        output(git_globbing(&self.root), &[
+            "-c", &no_mirror, "push", "--no-force", "--no-follow-tags", "--recurse-submodules=no",
+            "--", &upstream.remote, &refspec,
+        ])?;
+        Ok(())
+    }
+}
+
+fn checked_root(folder: &Path, shown_root: &Path, shown_id: super::CheckoutId) -> Result<PathBuf> {
+    let paths = value(folder, &["rev-parse", "--show-toplevel", "--absolute-git-dir"])?;
+    let (root, admin) = paths.split_once('\n').context("Git não identificou a worktree.")?;
+    let root = PathBuf::from(root.trim_end_matches('\r'));
+    ensure!(same_file::is_same_file(&root, shown_root)? && super::CheckoutId::read(Path::new(admin))? == shown_id,
+        "O repositório da pasta selecionada mudou. Atualize o painel Git.");
+    Ok(root)
+}
+
+/// Integrate only committed history into another local branch. The returned push is
+/// a separate, optional operation; the merge itself never uses network transport.
+pub(crate) fn merge_into(
+    folder: &Path, shown_root: &Path, shown_id: super::CheckoutId, source: &str, target: &str,
+) -> Result<MergeOutcome> {
+    let _guard = super::checkout_guard(folder)?;
+    let root = checked_root(folder, shown_root, shown_id)?;
+    let (message, tip) = merge(&root, source, target)
+        .map_err(|e| anyhow::anyhow!("Não foi possível fazer o merge local: {e:#}"))?;
+    let push = (|| {
+        let tip = tip.context("Confira a worktree de destino antes de fazer push.")?;
+        let local_ref = format!("refs/heads/{target}");
+        let upstream = push_target(&root, &local_ref, &tip)?;
+        Ok::<_, anyhow::Error>(MergePush { root, checkout_id: shown_id, local_ref, tip, upstream })
+    })().map_err(|error| error.to_string());
+    Ok(MergeOutcome { message, push })
+}
+
+fn merge(dir: &Path, source: &str, target: &str) -> Result<(String, Option<String>)> {
     ensure!(source != target, "Escolha um destino diferente da branch de origem.");
     let source_ref = format!("refs/heads/{source}");
     let target_ref = format!("refs/heads/{target}");
@@ -182,16 +270,16 @@ fn merge(dir: &Path, source: &str, target: &str) -> Result<String> {
     ensure!(base.status.success(), "Não foi possível comparar as branches: {}", String::from_utf8_lossy(&base.stderr).trim());
     let base = std::str::from_utf8(&base.stdout)?.trim_end();
     if base == from {
-        return Ok(format!("{target} já contém os commits de {source}."));
+        return Ok((format!("{target} já contém os commits de {source}."), Some(into)));
     }
     let common = PathBuf::from(value(dir, &["rev-parse", "--path-format=absolute", "--git-common-dir"])?);
     let worktree = checkout(dir, &target_ref)?;
     if let Some(path) = worktree.as_deref() {
         check_worktree(path, &common, &target_ref)?;
     }
-    let new = &*policy::merge_tip(dir, worktree.as_deref(), &from, &into, source, target, base == into)?;
+    let new = policy::merge_tip(dir, worktree.as_deref(), &from, &into, source, target, base == into)?;
     let (tx_dir, dest) = worktree.as_deref().map_or((dir, target_ref.as_str()), |w| (w, "HEAD"));
-    let tx = Transaction::prepare(tx_dir, &source_ref, &from, dest, &into, new)?;
+    let tx = Transaction::prepare(tx_dir, &source_ref, &from, dest, &into, &new)?;
     check_head(dir, &source_ref)?;
     let (current_source, current_target) = branch_tips(dir, &source_ref, &target_ref)?;
     ensure!(current_source == from && current_target == into,
@@ -200,7 +288,7 @@ fn merge(dir: &Path, source: &str, target: &str) -> Result<String> {
     ensure!(checkout(dir, &target_ref)? == worktree, "A worktree de destino mudou. Atualize o painel Git.");
     let cleanup_warning = if let Some(path) = worktree.as_deref() {
         check_worktree(path, &common, &target_ref)?;
-        materialize::advance_files(path, &into, new).with_context(|| format!(
+        materialize::advance_files(path, &into, &new).with_context(|| format!(
             "Não foi possível atualizar a worktree de {target} em {} ({into} → {new})", path.display()))?
     } else { None };
     let warning = cleanup_warning.map(|message| format!(" {message}")).unwrap_or_default();
@@ -218,9 +306,9 @@ fn merge(dir: &Path, source: &str, target: &str) -> Result<String> {
     match checkout(dir, &target_ref) {
         Ok(None) if worktree.is_none() => (),
         Ok(Some(path)) if check_worktree(&path, &common, &target_ref).is_ok() => (),
-        _ => return Ok(format!("O merge em {target} foi publicado, mas a worktree de destino mudou durante a operação. Confira `git status` nela antes de continuar; nenhum reset foi feito.{warning}")),
+        _ => return Ok((format!("O merge em {target} foi publicado, mas a worktree de destino mudou durante a operação. Confira `git status` nela antes de continuar; nenhum reset foi feito.{warning}"), None)),
     }
-    Ok(format!("Merge local concluído: {source} → {target}.{warning}"))
+    Ok((format!("Merge local concluído: {source} → {target}.{warning}"), Some(new.into_owned())))
 }
 
 #[cfg(test)]
@@ -230,9 +318,90 @@ mod tests {
     use std::{fs, path::Path, sync::mpsc, thread, time::Duration};
     use tempfile::{TempDir, tempdir};
 
-    pub(super) fn merge_into(dir: &Path, shown_root: &Path, source: &str, target: &str) -> Result<String> {
+    pub(super) fn merge_into(dir: &Path, shown_root: &Path, source: &str, target: &str) -> Result<super::MergeOutcome> {
         let admin = text(shown_root, &["rev-parse", "--absolute-git-dir"])?;
         super::merge_into(dir, shown_root, super::super::CheckoutId::read(Path::new(&admin))?, source, target)
+    }
+
+    fn tracked_repo() -> Result<(TempDir, TempDir)> {
+        let local = repo()?;
+        let remote = tempdir()?;
+        let dir = local.path();
+        run(remote.path(), &["init", "--bare", "-b", "release"])?;
+        run(dir, &["remote", "add", "origin", remote.path().to_str().unwrap()])?;
+        run(dir, &["push", "-u", "origin", "main:release"])?;
+        run(dir, &["push", "origin", "main:dev"])?;
+        Ok((local, remote))
+    }
+
+    #[test]
+    fn merge_push_sends_only_the_reviewed_destination_without_switching_worktrees() -> Result<()> {
+        let (local, remote) = tracked_repo()?;
+        let dev = local.path();
+        let main = open_branch(dev, "main")?;
+        let old = text(remote.path(), &["rev-parse", "refs/heads/release"])?;
+        let new = commit_file(dev, "feature", "incoming")?;
+        run(dev, &["config", "remote.origin.push", "refs/heads/dev:refs/heads/dev"])?;
+        run(dev, &["config", "remote.origin.mirror", "true"])?;
+        run(dev, &["config", "push.followTags", "true"])?;
+        run(dev, &["tag", "-a", "local-tag", "-m", "local-only"])?;
+        let result = merge_into(dev, dev, "dev", "main")?;
+        assert_eq!(text(remote.path(), &["rev-parse", "refs/heads/release"])?, old);
+        let push = result.push.expect("target has an upstream");
+        assert_eq!(push.destination(), "origin/release");
+        push.send()?;
+        assert_eq!(text(remote.path(), &["rev-parse", "refs/heads/release"])?, new);
+        assert_eq!(text(remote.path(), &["rev-parse", "refs/heads/dev"])?, old);
+        assert!(text(remote.path(), &["show-ref", "--verify", "refs/tags/local-tag"]).is_err());
+        assert_eq!(text(dev, &["branch", "--show-current"])?, "dev");
+        assert_eq!(text(main.path(), &["branch", "--show-current"])?, "main");
+        assert_eq!(text(dev, &["rev-parse", "refs/remotes/origin/release"])?, new);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_push_refuses_changed_local_tip_or_upstream() -> Result<()> {
+        let (local, remote) = tracked_repo()?;
+        let dev = local.path();
+        let before = run(remote.path(), &["show-ref"])?;
+        commit_file(dev, "feature", "incoming")?;
+        let push = merge_into(dev, dev, "dev", "main")?.push.expect("target has an upstream");
+        run(dev, &["branch", "--set-upstream-to=origin/dev", "main"])?;
+        assert!(push.send().unwrap_err().to_string().contains("upstream"));
+        run(dev, &["branch", "--set-upstream-to=origin/release", "main"])?;
+        run(dev, &["remote", "set-url", "--push", "origin", "."])?;
+        assert!(push.send().unwrap_err().to_string().contains("upstream"));
+        run(dev, &["config", "--unset", "remote.origin.pushurl"])?;
+        run(dev, &["update-ref", "refs/heads/main", "refs/remotes/origin/release"])?;
+        assert!(push.send().unwrap_err().to_string().contains("desde o merge"));
+        assert_eq!(run(remote.path(), &["show-ref"])?, before);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_push_does_not_force_over_a_remote_advance() -> Result<()> {
+        let (local, remote) = tracked_repo()?;
+        let dev = local.path();
+        let other = open_branch(dev, "main")?;
+        let advance = commit_file(other.path(), "remote-only", "advanced elsewhere")?;
+        run(other.path(), &["push", "origin", "main:release"])?;
+        run(other.path(), &["reset", "--hard", "HEAD^"])?;
+        commit_file(dev, "feature", "incoming")?;
+        let push = merge_into(dev, dev, "dev", "main")?.push.expect("target has an upstream");
+        assert!(push.send().is_err());
+        assert_eq!(text(remote.path(), &["rev-parse", "refs/heads/release"])?, advance);
+        Ok(())
+    }
+
+    #[test]
+    fn merge_without_a_target_upstream_stays_local() -> Result<()> {
+        let local = repo()?;
+        let dev = local.path();
+        let incoming = commit_file(dev, "feature", "incoming")?;
+        let result = merge_into(dev, dev, "dev", "main")?;
+        assert!(result.push.unwrap_err().contains("não acompanha uma branch remota"));
+        assert_eq!(text(dev, &["rev-parse", "refs/heads/main"])?, incoming);
+        Ok(())
     }
 
     #[test]
@@ -347,7 +516,7 @@ mod tests {
         assert!(run(main, &["status", "--porcelain"])?.is_empty());
         assert!(!dev.join("target-only").exists());
         let refs = run(main, &["show-ref"])?;
-        assert!(merge_into(dev, dev, "dev", "main")?.contains("já contém"));
+        assert!(merge_into(dev, dev, "dev", "main")?.message.contains("já contém"));
         assert_eq!(run(main, &["show-ref"])?, refs);
         Ok(())
     }

@@ -234,7 +234,7 @@ fn locked_filter_residue_is_reported_without_misrepresenting_a_published_merge()
         let residue = Path::new(cwd.trim_end()).join("residue");
         let _held = fs::File::options().read(true).write(true).create_new(true).share_mode(1).open(&residue)?;
         fs::write(release, "")?;
-        let message = merge.join().unwrap()?;
+        let message = merge.join().unwrap()?.message;
         assert!(message.contains("limpar") && residue.exists(), "{message}");
         assert_eq!(text(main.path(), &["rev-parse", "HEAD"])?, tip);
         assert_eq!(fs::read(main.path().join("doc"))?, b"incoming");
