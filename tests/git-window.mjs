@@ -141,7 +141,9 @@ export async function verifyParkedGitQueue(computer, executable, { switchBranch 
       writeFile(join(a, 'vanishing.txt'), 'edit queued for preparation'),
       writeFile(join(a, 'other.txt'), 'selected from the subfolder'),
       writeFile(join(b, 'selected.txt'), 'Beta edit'),
-      writeFile(join(prefs, 'projects.json'), JSON.stringify({ folders: [a, sub, b], current: a, inspector_mode: 'git' })),
+      writeFile(join(prefs, 'projects.json'), JSON.stringify({
+        folders: [a, sub, b], current: a, inspector_mode: 'git', claude_limits: false, codex_limits: false,
+      })),
       writeFile(join(hooks, 'pre-push'), [
         '#!/bin/sh',
         'dir=$(git rev-parse --absolute-git-dir) || exit 1',
@@ -196,6 +198,8 @@ export async function verifyParkedGitQueue(computer, executable, { switchBranch 
     };
     await pressButton(win, 'Publicar branch');
     await until(async () => (await readFile(join(a, '.git', 'push-started'), 'utf8').catch(() => '')) === 'waiting', 'The local push did not reach its hook');
+    assert.equal((await get('Publicar branch', 'button')).enabled, false);
+    assert.doesNotMatch(await win.ax(), /Publicando branch|Enviando commits/);
     if (switchBranch) {
       await pressButton(win, 'Trocar de branch');
       await (await get('queued-branch')).click();

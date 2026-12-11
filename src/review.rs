@@ -11,10 +11,11 @@ use crate::{
     modal::confirm,
     repository::{self, Change, Snapshot, Stat},
     theme::{git_status, palette},
-    workspace::{Entry, action, copy_with_check, copyable, menu_entry, pill, primary_action, wash},
+    workspace::{Entry, copy_with_check, copyable, menu_entry, pill, primary_action, wash},
 };
 use anyhow::Result;
 use gpui::{prelude::*, *};
+use gpui_kit::base::{A11yDisabledExt as _, Disableable};
 use gpui_kit::component::{
     Icon, IconName, Sizable,
     button::{Button, ButtonVariants},
@@ -173,6 +174,8 @@ pub struct Review {
     predicted: bool,
     /// A commit has reserved a slot, including while its confirmation is open.
     commit_waiting: bool,
+    /// A push is queued, running, or waiting for the snapshot to reflect its result.
+    push_pending: bool,
     /// Keep a background result/draft available when the user returns to this project.
     unseen_result: bool,
     read_failed: bool,
@@ -263,6 +266,7 @@ impl Review {
             queue: WriteQueue::default(),
             predicted: false,
             commit_waiting: false,
+            push_pending: false,
             unseen_result: false,
             read_failed: false,
             revision: 0,
@@ -429,6 +433,7 @@ impl Review {
                     v.refresh(cx);
                     return;
                 }
+                v.push_pending = false;
                 match result {
                     Ok((repo, watcher)) => {
                         if std::mem::take(&mut v.read_failed) {
@@ -741,24 +746,20 @@ impl Review {
     }
 
     fn push(&mut self, cx: &mut Context<Self>) {
+        if self.push_pending {
+            return;
+        }
         let Some(repo) = &self.repo else { return };
         let root = repo.root.clone();
         let branch = repo.branch.clone();
         let publish = repo.upstream.is_none().then(|| repo.remote.clone()).flatten();
-        let published = publish.is_some();
-        self.info = if published {
-            "Publicando branch…".into()
-        } else {
-            "Enviando commits…".into()
-        };
+        self.push_pending = true;
+        self.info.clear();
         self.modify(cx, move || {
             repository::push(&root, &branch, publish.as_deref())?;
-            Ok(if published {
-                "Branch publicada.".into()
-            } else {
-                "Commits enviados.".into()
-            })
+            Ok(String::new())
         });
+        cx.notify();
     }
 
     fn pull(&mut self, cx: &mut Context<Self>) {
@@ -1488,7 +1489,16 @@ impl Review {
                 )
             })
             .when_some(push_label, |d, label| {
-                d.child(action("push", label, cx.listener(|v, _, _, cx| v.push(cx))).ml(px(4.)))
+                d.child(
+                    Button::new("push")
+                        .xsmall()
+                        .h(px(28.))
+                        .px(px(10.))
+                        .ml(px(4.))
+                        .label(label)
+                        .disabled(self.push_pending)
+                        .on_click(cx.listener(|v, _, _, cx| v.push(cx))),
+                )
             });
         self.composer(true, actions)
     }
@@ -1514,7 +1524,7 @@ impl Review {
         };
         let idle = tracked && repo.ahead == 0 && repo.behind == 0;
         let pulls = tracked && repo.ahead == 0 && repo.behind > 0;
-        let enabled = !idle && !self.busy;
+        let enabled = !idle && !self.busy && !self.push_pending;
         let main = div()
             .id("push")
             .role(Role::Button)
@@ -1554,8 +1564,10 @@ impl Review {
                         .text_color(rgb(if enabled { palette().unpushed } else { palette().faint }))
                         .child(format!("↑{}", repo.ahead)),
                 )
-            });
+            })
+            .a11y_disabled(!enabled);
         let this = cx.weak_entity();
+        let push_pending = self.push_pending;
         let menu = move |menu: PopupMenu, _: &mut Window, _: &mut Context<PopupMenu>| {
             let item = |label: &'static str,
                         icon: &'static str,
@@ -1569,7 +1581,7 @@ impl Review {
                 if tracked { "Push" } else { "Publicar branch" },
                 "icons/arrow-up.svg",
                 Review::push,
-            ));
+            ).disabled(push_pending));
             let menu = if tracked {
                 menu.item(item("Pull", "icons/arrow-down.svg", Review::pull))
             } else {
@@ -1793,6 +1805,7 @@ impl Render for Review {
                     .id("git-notice")
                     .role(Role::Status)
                     .aria_label(self.info.clone())
+                    .h_auto()
                     .max_h(px(84.))
                     .overflow_y_scrollbar()
                     .flex_shrink_0()
