@@ -58,6 +58,8 @@ pub struct Palette {
     pub danger_badge: u32,
     pub danger_ink: u32,
     pub unpushed: u32,
+    pub commit_pushed: u32,
+    pub commit_unpushed: u32,
     pub compare: u32,
     pub input: u32,
     pub ring: u32,
@@ -90,6 +92,7 @@ const DARK: Palette = Palette {
     warning: 0xeacb9e, warning_fill: 0x2b241c, warning_border: 0x3a2f22,
     danger_fill: 0xc94a3f, danger_hover: 0xd95b50, danger_badge: 0x3a1f1d,
     danger_ink: 0xf0907f, unpushed: 0xe8a35a, compare: 0x9bc6b4,
+    commit_pushed: 0xb995f4, commit_unpushed: 0x77bafa,
     input: 0x2e2f37, ring: 0x4a4c58, composer_border: 0x33333b,
     selected_hover: 0x2f3038, graph_line: 0x3b3c48, rail_dot: 0x9496a8,
     scrim: 0x05050799,
@@ -107,7 +110,8 @@ const LIGHT: Palette = harmonize(Palette {
     line: 0xcfcdd9, focus: 0xded8f1, text: 0x24212e, muted: 0x575264, faint: 0x6c6778,
     accent: 0x6346a4, accent_hover: 0x50328e, accent_soft: 0xece7f7,
     git_added: 0x206545, git_modified: 0x80560e, git_deleted: 0xa33841,
-    git_renamed: 0x225b99, git_conflict: 0x8d3688, light: true, ..DARK
+    git_renamed: 0x225b99, git_conflict: 0x8d3688,
+    commit_pushed: 0x6942aa, commit_unpushed: 0x1f5b9f, light: true, ..DARK
 });
 const CONTRAST: Palette = harmonize(Palette {
     frame: 0x000000, panel: 0x080808, raised: 0x161616, selected: 0x333333,
@@ -417,13 +421,15 @@ mod tests {
     }
 
     #[test]
-    fn control_labels_and_terminal_text_remain_legible() {
+    fn control_labels_commit_subjects_and_terminal_text_remain_legible() {
         for theme in AppearanceTheme::ALL {
             let p = theme.colors();
             for (fg, bg) in [
                 (p.muted, p.raised), (p.accent, p.accent_soft), (p.panel, p.accent),
                 (p.text, p.focus), (p.terminal_text, p.panel), (p.cursor_text, p.cursor),
                 (p.terminal_text, p.selection), (p.warning, p.warning_fill),
+                (p.commit_pushed, p.panel), (p.commit_pushed, p.raised),
+                (p.commit_unpushed, p.panel), (p.commit_unpushed, p.raised),
             ] {
                 assert!(contrast(fg, bg) >= 4.5, "{theme:?}: #{fg:06x} on #{bg:06x}");
             }

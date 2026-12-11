@@ -127,15 +127,19 @@ impl Review {
         let commit = &history[index];
         let open = self.open_commit.as_deref() == Some(commit.sha.as_str());
         let (first, last) = (index == 0, index + 1 == history.len());
-        let dot = if commit.local { palette().unpushed } else { palette().accent };
+        let p = palette();
+        let (tint, status) = if commit.local {
+            (p.commit_unpushed, "Ainda não enviado")
+        } else {
+            (p.commit_pushed, "Enviado")
+        };
         let tip: SharedString = format!(
-            "{}\n{} <{}>\n{} · {}{}",
+            "{}\n{} <{}>\n{} · {}\n{status}",
             commit.subject,
             commit.author,
             commit.email,
             commit.short(),
             commit.date,
-            if commit.local { "\nAinda não enviado" } else { "" }
         )
         .into();
         // A rail through every commit, with a dot on each; HEAD's dot is a ring.
@@ -162,8 +166,8 @@ impl Review {
                     .size(px(9.))
                     .rounded_full()
                     .border_2()
-                    .border_color(rgb(dot))
-                    .bg(rgb(if first { palette().panel } else { dot })),
+                    .border_color(rgb(tint))
+                    .bg(rgb(if first { p.panel } else { tint })),
             );
         let refs = commit.refs.iter().take(2).map(|name| {
             let remote = name.contains('/') && !name.starts_with("tag: ");
@@ -182,7 +186,7 @@ impl Review {
         div()
             .id(("git-commit", index))
             .role(Role::Button)
-            .aria_label(format!("Commit {}: {}", commit.short(), commit.subject))
+            .aria_label(format!("Commit {}: {}. {status}", commit.short(), commit.subject))
             .aria_expanded(open)
             .relative()
             .w_full()
@@ -203,7 +207,7 @@ impl Review {
                     .min_w_0()
                     .flex_shrink(1.)
                     .truncate()
-                    .text_color(rgb(palette().text))
+                    .text_color(rgb(tint))
                     .when(first, |d| d.font_weight(FontWeight::MEDIUM))
                     .child(commit.subject.clone()),
             )
@@ -225,7 +229,7 @@ impl Review {
                         .path("icons/arrow-up.svg")
                         .size(px(12.))
                         .flex_none()
-                        .text_color(rgb(palette().unpushed)),
+                        .text_color(rgb(tint)),
                 )
             })
             .context_menu(move |menu: PopupMenu, _, _| {
@@ -317,7 +321,7 @@ impl Review {
                     1 => "1 commit ainda não enviado".to_owned(),
                     n => format!("{n} commits ainda não enviados"),
                 };
-                let unpushed = palette().unpushed;
+                let unpushed = palette().commit_unpushed;
                 d.child(
                     pill(Some("icons/arrow-up.svg"), unpushed, wash(unpushed, 0.14))
                         .id("git-unpushed")
