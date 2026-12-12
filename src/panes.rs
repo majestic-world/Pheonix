@@ -291,8 +291,7 @@ impl Phoenix {
         self.sync_terminal_focus(w, cx);
     }
 
-    /// Close pane `id` of the active terminal, asking first while its program runs. The last
-    /// pane closes the tab.
+    /// Confirm only for running agents. The last pane closes the tab.
     pub(crate) fn close_pane(&mut self, id: u64, w: &mut Window, cx: &mut Context<Self>) {
         let tab = self.active;
         let Some(terminal) = self.current_terminal() else { return };
@@ -301,7 +300,7 @@ impl Phoenix {
         }
         let Some(pane) = terminal.pane(id) else { return };
         let session = &pane.session;
-        if session.running() || session.job.has_active_members().unwrap_or(true) {
+        if crate::is_agent_tool(pane.tool) && (session.running() || session.job.has_active_members().unwrap_or(true)) {
             confirm(
                 "Fechar o painel em execução?",
                 &format!("A sessão {} #{id} será encerrada em {}.", pane.tool, self.directory.display()),

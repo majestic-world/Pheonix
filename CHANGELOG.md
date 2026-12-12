@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.14
+
+### Terminal
+- Abas e painéis do PowerShell fecham sem confirmação, mesmo com comandos em execução. Só sessões de agentes em execução pedem confirmação ao fechar.
+
 ## 0.13
 
 ### Git

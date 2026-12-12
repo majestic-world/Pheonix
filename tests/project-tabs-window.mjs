@@ -76,7 +76,15 @@ async function fixtureControls(computer, pid) {
     }, `Missing accessible control: ${title}`);
     return node;
   };
-  return { win, get, center: node => centerOf(win, node) };
+  // Reattach a cached inspector before looking up tree rows through UI Automation.
+  const revealFiles = async title => {
+    if (!(await win.find({ role: 'button', title })).some(row => row.title === title)) {
+      await pressButton(win, 'Git');
+      await pressButton(win, 'Arquivos');
+    }
+    await pressButton(win, title);
+  };
+  return { win, get, revealFiles, center: node => centerOf(win, node) };
 }
 
 async function closeFixture(app, profile) {
@@ -235,7 +243,8 @@ export async function verifyDocumentPreviews(computer, executable) {
 
 export async function verifyProjectSafety(computer, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix project safety '));
-  const repo = join(profile, 'repo'), linked = join(profile, 'linked');
+  const checkouts = join(profile, 'checkouts');
+  const repo = join(profile, 'repo'), linked = join(checkouts, 'linked');
   const registered = join(linked, 'component'), draft = join(registered, 'draft.txt');
   const settings = join(profile, 'Phoenix IDE');
   const launcher = join(profile, 'short-launcher.cmd'), worker = join(profile, 'worker.pid');
@@ -244,7 +253,7 @@ export async function verifyProjectSafety(computer, executable) {
   const original = 'Tracked text on disk', edited = 'Draft survives both removal attempts';
   let app;
   try {
-    await Promise.all([mkdir(settings), mkdir(join(repo, 'component'), { recursive: true })]);
+    await Promise.all([mkdir(settings), mkdir(checkouts), mkdir(join(repo, 'component'), { recursive: true })]);
     git(repo, 'init', '--template=', '-b', 'main');
     await writeFile(join(repo, 'component', 'draft.txt'), original);
     git(repo, 'add', '--', 'component/draft.txt');
@@ -256,10 +265,10 @@ export async function verifyProjectSafety(computer, executable) {
       'exit /b %errorlevel%',
     ].join('\r\n'));
     await writeFile(join(settings, 'projects.json'), JSON.stringify({
-      folders: [registered], current: registered, inspector_mode: 'files', programs: [launcher],
+      folders: [registered, checkouts], current: registered, inspector_mode: 'files', programs: [null, launcher],
     }));
     app = spawn(executable, [], { cwd: registered, env, stdio: 'ignore' });
-    const { win, get, center } = await fixtureControls(computer, app.pid);
+    const { win, get, center, revealFiles } = await fixtureControls(computer, app.pid);
     const linkedRow = 'Abrir: linked (safety)';
     const warning = `Salve ou feche o arquivo com alterações não salvas antes de continuar: ${draft}`;
 
@@ -283,9 +292,8 @@ export async function verifyProjectSafety(computer, executable) {
     assert.equal(await readFile(`${stem}.draft`, 'utf8'), 'new fixture value');
     assert.equal(await readFile(`${stem}.original`, 'utf8'), 'old fixture value');
     await rm(recovery, { recursive: true });
-    await pressButton(win, 'Abrir: component');
-
-    await pressButton(win, 'draft.txt');
+    await pressButton(win, linkedRow);
+    await revealFiles('draft.txt');
     await win.click(...await center(await get('Editor de documento', 'group')));
     await win.press('ctrl+a');
     await win.type(edited);
@@ -302,8 +310,10 @@ export async function verifyProjectSafety(computer, executable) {
     // Removing this entry, unlike removing component itself, cannot affect its target's tab.
     const shortcut = join(linked, 'component-shortcut');
     await symlink(registered, shortcut, 'junction');
-    await pressButton(win, linkedRow);
+    // The worktree row opens component itself. Browse its parent from a separate project.
+    await pressButton(win, 'Abrir: checkouts');
     await until(async () => !(await win.find({ title: warning })).length, 'Old worktree warning did not clear');
+    await revealFiles('linked');
     await win.click(...await center(await get('component-shortcut', 'button')), { button: 'right' });
     await (await get('Mover para a Lixeira')).click();
     await get('Mover para a Lixeira?');
@@ -317,24 +327,28 @@ export async function verifyProjectSafety(computer, executable) {
     await get(warning);
     assert.equal(await readFile(draft, 'utf8'), original);
 
-    await pressButton(win, 'Abrir: component');
+    await pressButton(win, linkedRow);
     await get('Arquivo: draft.txt', 'button');
     await pressButton(win, 'Salvar');
     await until(async () => (await readFile(draft, 'utf8')) === edited, 'Restored tab did not save its original draft');
 
-    // Only the worker remains: neither Git nor the launcher's exit status can tell
-    // whether closing this tab would terminate a running process.
-    // Saving removes the focused Save button. Use the tab-bar action instead of
-    // assuming that a shortcut still targets a mounted focus context.
+    // Saving removes the focused Save button. Open a terminal to restore shortcut focus.
     await openPowerShellTab(win);
     await get('Sessão 2: PowerShell', 'button');
+    await win.press('ctrl+2');
+    await get('Sessão 3: Codex', 'button');
+    await pressButton(win, 'Fechar aba 2');
+    await until(async () => !(await win.find({ title: 'Sessão 2: PowerShell' })).length,
+      'PowerShell should close without confirmation');
+
+    // The agent still needs confirmation if its launcher exited but a worker remains.
     let pid;
     await until(async () => {
       pid = Number(await readFile(worker, 'utf8').catch(() => ''));
       return pid > 0;
     }, 'The launcher did not start its isolated worker');
-    await until(() => win.expect('The selected PowerShell tab #2 shows its encerrada badge.'), 'The launcher must exit before testing the worker');
-    await pressButton(win, 'Fechar aba 2');
+    await until(() => win.expect('The selected Codex tab #3 shows its encerrada badge.'), 'The launcher must exit before testing the worker');
+    await pressButton(win, 'Fechar aba 3');
     await get('Encerrar sessão', 'button');
     await pressButton(win, 'Cancelar');
     await pressButton(win, 'Abrir: repo (main)');
@@ -374,15 +388,7 @@ export async function verifySaveCopy(computer, executable) {
       folders: [root], current: root, inspector_mode: 'files',
     }));
     app = spawn(executable, [], { cwd: profile, env: gitEnvironment(profile), stdio: 'ignore' });
-    const { win, get, center } = await fixtureControls(computer, app.pid);
-    // Reattach a cached inspector before looking up tree rows through UI Automation.
-    const revealFiles = async title => {
-      if (!(await win.find({ role: 'button', title })).some(row => row.title === title)) {
-        await pressButton(win, 'Git');
-        await pressButton(win, 'Arquivos');
-      }
-      await pressButton(win, title);
-    };
+    const { win, get, center, revealFiles } = await fixtureControls(computer, app.pid);
     await revealFiles('notes');
     await pressButton(win, 'draft.txt');
     await win.click(...await center(await get('Editor de documento', 'group')));

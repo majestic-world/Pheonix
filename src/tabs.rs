@@ -219,9 +219,11 @@ impl Tab {
 
     /// Only on a destructive action: the launcher can exit before the last worker in
     /// its job. An unavailable membership count is not permission to stop that tree.
-    fn sessions_to_stop<'a>(&'a self, cx: &'a App) -> impl Iterator<Item = String> + 'a {
+    fn sessions_to_stop<'a>(
+        &'a self, cx: &'a App, include: impl Fn(&str) -> bool + 'a,
+    ) -> impl Iterator<Item = String> + 'a {
         self.session_jobs(cx)
-            .filter(|(_, _, job, running)| *running || job.has_active_members().unwrap_or(true))
+            .filter(move |(_, tool, job, running)| include(tool) && (*running || job.has_active_members().unwrap_or(true)))
             .map(|(id, tool, ..)| format!("{tool} #{id}"))
     }
 
@@ -343,7 +345,7 @@ impl Phoenix {
         &'a self, cx: &'a App, includes: impl Fn(&Path) -> bool + 'a,
     ) -> impl Iterator<Item = (&'a Path, String)> + 'a {
         self.tab_groups().filter(move |(dir, _)| includes(dir)).flat_map(move |(dir, tabs)| {
-            tabs.iter().flat_map(move |tab| tab.sessions_to_stop(cx).map(move |name| (dir, name)))
+            tabs.iter().flat_map(move |tab| tab.sessions_to_stop(cx, |_| true).map(move |name| (dir, name)))
         })
     }
     pub(crate) fn active_chat(&self) -> Option<&Entity<ChatView>> {
@@ -507,7 +509,7 @@ impl Phoenix {
         let Some(tab) = self.tabs.iter().find(|t| t.id == id) else {
             return;
         };
-        let sessions: Vec<_> = tab.sessions_to_stop(cx).collect();
+        let sessions: Vec<_> = tab.sessions_to_stop(cx, crate::is_agent_tool).collect();
         if !sessions.is_empty() {
             let (title, description, action) = if sessions.len() == 1 {
                 ("Fechar a sessão em execução?", format!("{} será encerrada em {}.", sessions[0], self.directory.display()), "Encerrar sessão")
@@ -539,7 +541,7 @@ impl Phoenix {
             self.remove_tab(id, w, cx);
         }
     }
-    /// Close several tabs at once, asking once when sessions or unsaved files would be lost.
+    /// Close several tabs at once, asking once for running agents or unsaved files.
     pub(crate) fn close_tabs(&mut self, id: u64, which: Closing, w: &mut Window, cx: &mut Context<Self>) {
         let Some(at) = self.tabs.iter().position(|t| t.id == id) else {
             return;
@@ -563,7 +565,7 @@ impl Phoenix {
         let keep = (!matches!(which, Closing::All)).then_some(id);
         let mut losses = Vec::new();
         for tab in self.tabs.iter().filter(|t| ids.contains(&t.id)) {
-            losses.extend(tab.sessions_to_stop(cx).map(|session| format!("Sessão {session} será encerrada")));
+            losses.extend(tab.sessions_to_stop(cx, crate::is_agent_tool).map(|session| format!("Sessão {session} será encerrada")));
             if let Content::File { title, view, .. } = &tab.content
                 && view.read(cx).dirty()
             {

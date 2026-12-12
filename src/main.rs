@@ -57,6 +57,10 @@ const TOOLS: &[(&str, &str)] = &[
     ("OpenCode", "opencode2"),
 ];
 
+fn is_agent_tool(tool: &str) -> bool {
+    TOOLS.iter().any(|&(name, command)| name == tool && chat::Agent::for_command(command).is_some())
+}
+
 #[derive(Clone, Copy, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "snake_case")]
 enum InspectorMode {
