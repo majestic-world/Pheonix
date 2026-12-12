@@ -373,13 +373,14 @@ export async function verifySaveCopy(computer, executable) {
   const profile = await mkdtemp(join(tmpdir(), 'Phoenix copy '));
   const root = join(profile, 'project'), notes = join(root, 'notes'), archived = join(profile, 'archive');
   const settings = join(profile, 'Phoenix IDE'), draft = join(notes, 'draft.txt');
-  const original = 'Original on disk', recovered = 'Draft from a removed directory';
+  const recovered = 'Draft from a removed directory', recreated = 'Recreated draft';
+  const original = `#${recovered}`;
   let app;
   try {
     await Promise.all([mkdir(settings), mkdir(join(profile, 'Desktop')), mkdir(notes, { recursive: true })]);
     await writeFile(draft, original);
     const single = join(root, 'single.txt');
-    await writeFile(single, original);
+    await writeFile(single, `#${recreated}`);
     // A second name for the same fixture file also requires safe copy publication,
     // even if this machine's volume itself supports transacted replacements.
     const alias = join(profile, 'second-name.txt');
@@ -389,11 +390,17 @@ export async function verifySaveCopy(computer, executable) {
     }));
     app = spawn(executable, [], { cwd: profile, env: gitEnvironment(profile), stdio: 'ignore' });
     const { win, get, center, revealFiles } = await fixtureControls(computer, app.pid);
+    // Modified shortcuts can switch focus on Windows. Remove the leading # without
+    // modifiers and wait for the dirty editor before changing anything on disk.
+    const removeMarker = async () => {
+      await win.click(...await center(await get('Editor de documento', 'group')));
+      await win.press('home');
+      await win.press('delete');
+      await get('Salvar', 'button');
+    };
     await revealFiles('notes');
     await pressButton(win, 'draft.txt');
-    await win.click(...await center(await get('Editor de documento', 'group')));
-    await win.press('ctrl+a');
-    await win.type(recovered);
+    await removeMarker();
     await pressButton(win, 'Salvar');
     const openPicker = async () => {
       await pressButton(win, 'Salvar uma cópia');
@@ -449,10 +456,21 @@ export async function verifySaveCopy(computer, executable) {
     await get('O destino já existe. Nenhum arquivo foi substituído.');
     assert.equal(await readFile(occupied, 'utf8'), 'A different writer');
     await originalIntact();
+    // Publication is atomic: wait for the file, not for the contents to change.
+    const assertPublished = async (path, expected) => {
+      await until(async () => {
+        const text = await readFile(path, 'utf8').catch(error => {
+          if (error.code !== 'ENOENT') throw error;
+          return null;
+        });
+        if (text === null) return false;
+        assert.equal(text, expected);
+        return true;
+      }, `Missing published file: ${path}`);
+    };
     const copy = join(profile, 'recovered.txt');
     await exportDraft(copy);
-    await until(async () => (await readFile(copy, 'utf8').catch(() => null)) === recovered,
-      'The recovered copy must contain the unsaved editor contents');
+    await assertPublished(copy, recovered);
     await originalIntact();
     await pressButton(win, 'Fechar aba 1');
     await get('Descartar alterações?');
@@ -461,9 +479,7 @@ export async function verifySaveCopy(computer, executable) {
     // Only the leaf is missing. Recreating it uses the original name, but a
     // different writer claiming that name first must still win without replacement.
     await revealFiles('single.txt');
-    await win.click(...await center(await get('Editor de documento', 'group')));
-    await win.press('ctrl+a');
-    await win.type('Recreated draft');
+    await removeMarker();
     await rm(single);
     await pressButton(win, 'Salvar');
     await get('Recriar arquivo', 'button');
@@ -474,8 +490,7 @@ export async function verifySaveCopy(computer, executable) {
     await rm(single);
     await pressButton(win, 'Sobrescrever');
     await pressButton(win, 'Recriar arquivo');
-    await until(async () => (await readFile(single, 'utf8').catch(() => null)) === 'Recreated draft',
-      'Recreate must publish the missing leaf at its original name');
+    await assertPublished(single, recreated);
     return 'Missing parents export a copy without consuming the draft; missing files can be recreated without replacing a concurrent writer';
   } finally {
     await closeFixture(app, profile);
