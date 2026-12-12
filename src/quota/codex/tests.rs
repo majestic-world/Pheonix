@@ -28,11 +28,12 @@ fn a_chatgpt_login_reports_windows_classified_by_their_length() {
         Some(chatgpt()),
         Some(json!({"id":3,"result":{"rateLimits":{
             "limitId":"codex","planType":"plus",
+            "credits":{"hasCredits":true,"unlimited":false,"balance":"42.50"},
             "primary":{"usedPercent":31,"windowDurationMins":300,"resetsAt":1_796_917_535},
             "secondary":{"usedPercent":12,"windowDurationMins":10080,"resetsAt":1_797_191_987}
         }}})),
     ]);
-    assert_eq!(outcome, Outcome::Ready(Reading { plan: Some("Plus".into()), windows: vec![
+    assert_eq!(outcome, Outcome::Ready(Reading { credits: Some(Credits::Balance(42.5)), plan: Some("Plus".into()), windows: vec![
         Window { kind: WindowKind::FiveHour, used: 31., resets_at: at(1_796_917_535) },
         Window { kind: WindowKind::Weekly, used: 12., resets_at: at(1_797_191_987) },
     ] }));
@@ -41,13 +42,45 @@ fn a_chatgpt_login_reports_windows_classified_by_their_length() {
 }
 
 #[test]
+fn credit_labels_group_whole_credits_without_rounding_up() {
+    for (balance, label) in [
+        (0.5, "< 1 crédito"), (1., "1 crédito"), (999.04, "999 créditos"), (1_000., "1.000 créditos"),
+        (6_639.99, "6.639 créditos"), (999_950., "999.950 créditos"), (1_250_001., "1.250.001 créditos"),
+    ] {
+        assert_eq!(Credits::Balance(balance).label(), label);
+    }
+}
+
+#[test]
+fn only_an_exhausted_five_hour_window_switches_to_available_credits() {
+    let mut current = reading(&json!({
+        "primary":{"usedPercent":100,"windowDurationMins":10080},
+        "credits":{"hasCredits":true,"unlimited":false,"balance":"42.50"}
+    }));
+    assert_eq!(current.credits.unwrap().label(), "42 créditos");
+    assert_eq!(current.footer_credits(), None);
+    let usage = |used| reading(&json!({"secondary":{"usedPercent":used,"windowDurationMins":300}}));
+    current.merge(usage(99.9));
+    assert_eq!(current.footer_credits(), None);
+    current.merge(usage(100.));
+    assert_eq!(current.footer_credits().unwrap().label(), "42 créditos");
+    current.merge(reading(&json!({"credits":{"hasCredits":false,"unlimited":false,"balance":"0"}})));
+    assert_eq!(current.footer_credits(), None);
+    assert_eq!(current.credits.unwrap().label(), "0 créditos");
+    current.merge(reading(&json!({"credits":{"hasCredits":true,"unlimited":true}})));
+    assert_eq!(current.footer_credits().unwrap().label(), "Créditos ilimitados");
+    current.merge(usage(0.));
+    assert_eq!(current.footer_credits(), None);
+}
+
+#[test]
 fn a_weekly_only_plan_is_never_labelled_as_the_five_hour_window() {
     let snapshot = json!({"primary":{"usedPercent":40,"windowDurationMins":10080,"resetsAt":null},"secondary":null,"planType":"pro"});
-    assert_eq!(reading(&snapshot), Reading { plan: Some("Pro".into()), windows: vec![
+    assert_eq!(reading(&snapshot), Reading { credits: None, plan: Some("Pro".into()), windows: vec![
         Window { kind: WindowKind::Weekly, used: 40., resets_at: None },
     ] });
     let odd = json!({"primary":{"usedPercent":5,"windowDurationMins":1440},"secondary":{"usedPercent":9},"planType":"unknown"});
-    assert_eq!(reading(&odd), Reading { plan: None, windows: vec![
+    assert_eq!(reading(&odd), Reading { credits: None, plan: None, windows: vec![
         Window { kind: WindowKind::Other(1440), used: 5., resets_at: None },
     ] }, "a window of unknown length cannot be labelled and is left out");
 }
@@ -73,7 +106,7 @@ fn an_invalid_renewal_preserves_the_window_without_a_date() {
                 "primary":{"usedPercent":32,"windowDurationMins":300,"resetsAt":reset}
             }}})),
         ]);
-        assert_eq!(outcome, Outcome::Ready(Reading { plan: Some("Plus".into()), windows: vec![
+        assert_eq!(outcome, Outcome::Ready(Reading { credits: None, plan: Some("Plus".into()), windows: vec![
             Window { kind: WindowKind::FiveHour, used: 32., resets_at: None },
         ] }));
     }
@@ -138,7 +171,7 @@ fn a_valid_reply_with_no_windows_still_confirms_the_account_plan() {
             Some(chatgpt()),
             Some(json!({"id":3,"result":{"rateLimits":rate_limits}})),
         ]);
-        assert_eq!(outcome, Outcome::Ready(Reading { plan: Some("Plus".into()), windows: Vec::new() }));
+        assert_eq!(outcome, Outcome::Ready(Reading { credits: None, plan: Some("Plus".into()), windows: Vec::new() }));
     }
 }
 

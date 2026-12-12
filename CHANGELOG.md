@@ -2,6 +2,9 @@
 
 ## 0.14
 
+### Limites de uso
+- O painel mostra o saldo do Codex sem casas decimais, como **6.639 créditos**. Se o limite de 5 horas acabar e ainda houver créditos, o rodapé mostra o saldo no lugar de 100%.
+
 ### Agentes
 - Em **Preferências → Geral**, ative **Retomar sessões de agentes** para reabrir as conversas do último projeto ao iniciar o Phoenix. As dos demais projetos só são retomadas quando você os abre. A opção vem desligada.
 

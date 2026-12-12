@@ -8,6 +8,7 @@
   - **Atualizações**: a versão instalada e **Verificar agora**. Veja [Atualizações](atualizacoes.md).
   - **Worktrees**: a pasta das novas worktrees (`%USERPROFILE%\phoenix` por padrão).
 - **Agentes**
+  - **Créditos do Codex**: consulte o saldo em **Limites de uso**. Quando a janela de 5 horas se esgota e há créditos disponíveis, o rodapé mostra o saldo em vez de 100%. O painel mantém os percentuais e os horários de renovação.
   - **Agentes e ferramentas**: cada linha reúne o ícone, o caminho do executável e, para os agentes, a opção **Acesso completo**. Use a pasta para escolher um executável e **Usar PATH** para voltar à busca automática. Para PowerShell, **Automático** volta a respeitar a família escolhida.
     O acesso completo vem desligado e vale para novas sessões do agente em todos os projetos. No OpenCode, aplica-se apenas ao terminal. Quando ativado, o agente pode executar comandos e acessar arquivos e rede com as permissões da sua conta. Trocar o acesso pelo chat abre uma nova conversa; para revogá-lo em um processo já aberto, encerre a aba.
   - **Limites de uso**: **Consultar limites do Claude** e **Consultar limites do Codex** vêm ligadas. O Claude é consultado em `api.anthropic.com` com o login do Claude Code ou, quando ele vence, com o login da Anthropic do Oh My Pi; o Codex, pelo próprio Codex CLI com o login do ChatGPT. Desligar um provedor tira o chip e a linha dele, interrompe as consultas e apaga o que estava guardado; ligar de novo consulta na hora. Com os dois desligados, o botão **Limites** some do rodapé.

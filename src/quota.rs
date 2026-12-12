@@ -189,9 +189,35 @@ pub(crate) fn local_time(at: SystemTime) -> Option<LocalTime> {
     Some(LocalTime { day: local.wDay, month: local.wMonth, hour: local.wHour, minute: local.wMinute })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) enum Credits {
+    Balance(f64),
+    Available,
+    Unlimited,
+}
+
+impl Credits {
+    fn label(self) -> String {
+        match self {
+            Self::Unlimited => "Créditos ilimitados".into(),
+            Self::Available => "Créditos disponíveis".into(),
+            Self::Balance(n) if n > 0. && n < 1. => "< 1 crédito".into(),
+            Self::Balance(n) => {
+                let mut amount = n.trunc().to_string();
+                for i in (1..=amount.len()).rev().step_by(3).skip(1) {
+                    amount.insert(i, '.');
+                }
+                let unit = if amount == "1" { "crédito" } else { "créditos" };
+                format!("{amount} {unit}")
+            }
+        }
+    }
+}
+
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct Reading {
     pub plan: Option<String>,
+    pub credits: Option<Credits>,
     pub windows: Vec<Window>,
 }
 
@@ -202,6 +228,9 @@ impl Reading {
         if update.plan.is_some() {
             self.plan = update.plan;
         }
+        if update.credits.is_some() {
+            self.credits = update.credits;
+        }
         for window in update.windows {
             match self.windows.iter_mut().find(|w| w.kind == window.kind) {
                 Some(known) => *known = Window { resets_at: window.resets_at.or(known.resets_at), ..window },
@@ -209,6 +238,11 @@ impl Reading {
             }
         }
         self.windows.sort_by(|a, b| a.kind.partial_cmp(&b.kind).unwrap_or(Ordering::Equal));
+    }
+
+    fn footer_credits(&self) -> Option<Credits> {
+        let credits = self.credits.filter(|c| *c != Credits::Balance(0.))?;
+        self.windows.iter().any(|w| w.kind == WindowKind::FiveHour && w.used >= 100.).then_some(credits)
     }
 
     /// The window closest to its cap.

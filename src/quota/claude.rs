@@ -245,7 +245,7 @@ fn interpret(status: u16, retry_after: Option<&str>, body: &[u8], now: SystemTim
         resets_at: window["resets_at"].as_str().and_then(timestamp),
     })).collect();
     let mut reading = Reading::default();
-    reading.merge(Reading { plan: None, windows });
+    reading.merge(Reading { plan: None, credits: None, windows });
     Outcome::Ready(reading)
 }
 
@@ -353,7 +353,7 @@ pub(crate) fn live(info: &Value) -> Option<Reading> {
     let unified = info["unifiedWindows"].as_object().into_iter().flatten()
         .filter_map(|(name, value)| window(name, value));
     let mut reading = Reading::default();
-    reading.merge(Reading { plan: None, windows: top.into_iter().collect() });
-    reading.merge(Reading { plan: None, windows: unified.collect() });
+    reading.merge(Reading { plan: None, credits: None, windows: top.into_iter().collect() });
+    reading.merge(Reading { plan: None, credits: None, windows: unified.collect() });
     (!reading.windows.is_empty()).then_some(reading)
 }

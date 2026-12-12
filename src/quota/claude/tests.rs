@@ -21,7 +21,7 @@ fn the_usage_reply_reads_percentages_and_only_named_model_windows() {
         "extra_usage":{"utilization":null}
     }).to_string();
     let now = at(NOW).unwrap();
-    assert_eq!(interpret(200, None, body.as_bytes(), now), Outcome::Ready(Reading { plan: None, windows: vec![
+    assert_eq!(interpret(200, None, body.as_bytes(), now), Outcome::Ready(Reading { credits: None, plan: None, windows: vec![
         Window { kind: WindowKind::FiveHour, used: 12., resets_at: at(1_796_916_600) },
         Window { kind: WindowKind::Weekly, used: 31.5, resets_at: at(1_797_296_400) },
         Window { kind: WindowKind::WeeklyModel("Opus"), used: 80., resets_at: None },

@@ -1,5 +1,5 @@
 //! Codex limits, read from a short-lived `codex app-server` with the CLI's own login.
-use super::{Outcome, Reading, Window, WindowKind};
+use super::{Credits, Outcome, Reading, Window, WindowKind};
 use crate::chat::{process::{Job, PipedChild}, resolve_agent, spawn_resolved_agent};
 use serde_json::{Value, json};
 use std::{
@@ -237,8 +237,19 @@ pub(crate) fn reading(snapshot: &Value) -> Reading {
 
 fn reading_with_windows(snapshot: &Value, windows: Vec<Window>) -> Reading {
     let mut reading = Reading::default();
-    reading.merge(Reading { plan: plan(&snapshot["planType"]), windows });
+    reading.merge(Reading { plan: plan(&snapshot["planType"]), credits: credits(&snapshot["credits"]), windows });
     reading
+}
+
+fn credits(value: &Value) -> Option<Credits> {
+    if value["unlimited"] == true { return Some(Credits::Unlimited); }
+    if value["hasCredits"] == false { return Some(Credits::Balance(0.)); }
+    let balance = &value["balance"];
+    if balance.is_null() {
+        return (value["hasCredits"] == true).then_some(Credits::Available);
+    }
+    let amount = balance.as_f64().or_else(|| balance.as_str()?.trim().parse().ok())?;
+    (amount.is_finite() && amount >= 0.).then_some(Credits::Balance(amount))
 }
 
 fn parsed_windows(snapshot: &Value) -> impl Iterator<Item = Result<Window, ()>> + '_ {

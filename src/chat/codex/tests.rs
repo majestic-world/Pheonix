@@ -981,11 +981,15 @@ fn rolling_rate_limit_updates_reach_the_chat_as_partial_limits() {
     d.frame(json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
         "limitId":"codex_other","primary":{"usedPercent":90,"windowDurationMins":300}
     }}}), &mut io);
+    d.frame(json!({"method":"account/rateLimits/updated","params":{"rateLimits":{
+        "limitId":"codex","credits":{"hasCredits":true,"unlimited":false,"balance":"42.5"}
+    }}}), &mut io);
     let limits: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).filter_map(|event| match event {
         Event::RateLimits(reading) => Some(reading), _ => None,
     }).collect();
-    assert_eq!(limits, [Reading { plan: None, windows: vec![Window {
+    assert_eq!(limits, [Reading { credits: None, plan: None, windows: vec![Window {
         kind: WindowKind::FiveHour, used: 35.,
         resets_at: Some(std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_796_917_535)),
-    }] }], "another metered bucket is not the plan's limit");
+    }] }, Reading { credits: Some(crate::quota::Credits::Balance(42.5)), ..Reading::default() }],
+        "credit-only updates count, but another metered bucket does not");
 }

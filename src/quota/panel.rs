@@ -242,18 +242,26 @@ impl Phoenix {
         }
         let mut summary = Vec::new();
         let chips = enabled.into_iter().map(|provider| {
-            let tightest = match self.quotas.state(provider) {
-                State::Ready { reading, .. } => reading.tightest(),
+            let shown = match self.quotas.state(provider) {
+                State::Ready { reading, .. } => match reading.footer_credits() {
+                    Some(credits) => Some((credits.label(), palette().accent)),
+                    None => reading.tightest().map(|w| (format!("{}%", w.percent()), tone(w.used))),
+                },
                 _ => None,
             };
-            let shown = tightest.map(|w| format!("{}%", w.percent()));
-            summary.push(format!("{} {}", provider.name(), shown.as_deref().unwrap_or("sem dados")));
+            let (text, color) = match shown {
+                Some((text, color)) => {
+                    summary.push(format!("{} {text}", provider.name()));
+                    (text, color)
+                }
+                None => {
+                    summary.push(format!("{} sem dados", provider.name()));
+                    ("—".into(), palette().faint)
+                }
+            };
             div().flex().items_center().gap(px(4.))
                 .child(div().text_color(rgb(palette().muted)).child(provider.name()))
-                .child(match (tightest, shown) {
-                    (Some(window), Some(shown)) => div().text_color(rgb(tone(window.used))).child(shown),
-                    _ => div().text_color(rgb(palette().faint)).child("—"),
-                })
+                .child(div().text_color(rgb(color)).child(text))
         }).collect::<Vec<_>>();
         Some(div().id("limits").role(Role::Button).aria_label(format!("Limites de uso: {}", summary.join(", ")))
             .tab_index(0).cursor_pointer().flex_none().flex().items_center()
@@ -346,11 +354,18 @@ impl LimitsPanel {
         let body = match state {
             State::Disabled => div(),
             State::Pending => note("Carregando…".into(), p.muted),
-            State::Ready { reading, .. } if reading.windows.is_empty() => {
+            State::Ready { reading, .. } if reading.windows.is_empty() && reading.credits.is_none() => {
                 note("O provedor não informou janelas de limite.".into(), p.muted)
             }
-            State::Ready { reading, .. } => div().flex().flex_col().gap(px(8.)).children(
-                reading.windows.iter().enumerate().map(|(j, window)| window_row(provider, j, window, clock))),
+            State::Ready { reading, .. } => div().flex().flex_col().gap(px(8.))
+                .children(reading.windows.iter().enumerate().map(|(j, window)| window_row(provider, j, window, clock)))
+                .when_some(reading.credits, |d, credits| {
+                    let label = credits.label();
+                    d.child(div().id("codex-credits").role(Role::Group).aria_label(format!("Saldo: {label}"))
+                        .flex().items_center().gap(px(10.))
+                        .child(div().w(px(104.)).text_color(rgb(p.muted)).child("Saldo"))
+                        .child(div().font_weight(FontWeight::MEDIUM).child(label)))
+                }),
             State::SignedOut(hint) => note(match hint {
                 Some(hint) => format!("Não conectado. {hint}"),
                 None => "Não conectado.".into(),

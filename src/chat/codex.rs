@@ -602,7 +602,7 @@ impl Driver {
                 if p["rateLimits"]["limitId"].as_str().is_none_or(|id| id == "codex") =>
             {
                 let reading = crate::quota::codex::reading(&p["rateLimits"]);
-                if !reading.windows.is_empty() || reading.plan.is_some() {
+                if !reading.windows.is_empty() || reading.plan.is_some() || reading.credits.is_some() {
                     io.emit(Event::RateLimits(reading));
                 }
             }

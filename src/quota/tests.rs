@@ -8,7 +8,7 @@ fn window(kind: WindowKind, used: f32) -> Window {
 }
 
 fn ready(windows: Vec<Window>) -> Outcome {
-    Outcome::Ready(Reading { plan: None, windows })
+    Outcome::Ready(Reading { credits: None, plan: None, windows })
 }
 
 /// Answers a query actually started by the scheduler, as a source would.
@@ -55,7 +55,7 @@ fn returning_to_the_window_uses_the_latest_live_codex_update() {
     let mut quotas = Quotas::new([false, true]);
     let query = one_query(quotas.due(start, true));
     quotas.complete(query, ready(vec![]), start);
-    quotas.live(Provider::Codex, Reading { plan: None, windows: vec![window(WindowKind::Weekly, 41.)] }, start + 10 * MIN);
+    quotas.live(Provider::Codex, Reading { credits: None, plan: None, windows: vec![window(WindowKind::Weekly, 41.)] }, start + 10 * MIN);
     assert!(quotas.activated(start + 14 * MIN).is_empty());
     assert_eq!(quotas.activated(start + 15 * MIN), [Provider::Codex]);
 }
@@ -97,12 +97,12 @@ fn a_partial_live_update_keeps_absent_windows_and_postpones_the_codex_query() {
     let start = Instant::now();
     let mut quotas = Quotas::new([true, true]);
     quotas.due(start, true);
-    let mut first = Reading { plan: Some("Plus".into()), windows: vec![
+    let mut first = Reading { credits: None, plan: Some("Plus".into()), windows: vec![
         window(WindowKind::FiveHour, 20.), window(WindowKind::Weekly, 40.),
     ] };
     answer(&mut quotas, Provider::Codex, Outcome::Ready(first.clone()), start);
     answer(&mut quotas, Provider::Claude, ready(vec![]), start);
-    quotas.live(Provider::Codex, Reading { plan: None, windows: vec![window(WindowKind::FiveHour, 35.)] }, start + 10 * MIN);
+    quotas.live(Provider::Codex, Reading { credits: None, plan: None, windows: vec![window(WindowKind::FiveHour, 35.)] }, start + 10 * MIN);
     first.windows[0].used = 35.;
     let mut renewing = first.clone();
     let State::Ready { reading, .. } = quotas.state(Provider::Codex) else { panic!("{:?}", quotas.state(Provider::Codex)) };
@@ -110,10 +110,10 @@ fn a_partial_live_update_keeps_absent_windows_and_postpones_the_codex_query() {
     assert_eq!(quotas.due(start + 15 * MIN, true), [Provider::Claude], "a live reading is as good as a query");
     assert_eq!(quotas.due(start + 25 * MIN, true), [Provider::Codex]);
     let reset = SystemTime::UNIX_EPOCH + Duration::from_secs(1_800_000_000);
-    answer(&mut quotas, Provider::Codex, Outcome::Ready(Reading { plan: None, windows: vec![
+    answer(&mut quotas, Provider::Codex, Outcome::Ready(Reading { credits: None, plan: None, windows: vec![
         Window { resets_at: Some(reset), ..window(WindowKind::Weekly, 41.) },
     ] }), start + 25 * MIN);
-    quotas.live(Provider::Codex, Reading { plan: None, windows: vec![window(WindowKind::Weekly, 42.)] }, start + 26 * MIN);
+    quotas.live(Provider::Codex, Reading { credits: None, plan: None, windows: vec![window(WindowKind::Weekly, 42.)] }, start + 26 * MIN);
     renewing.windows = vec![Window { resets_at: Some(reset), ..window(WindowKind::Weekly, 42.) }];
     renewing.plan = None;
     let State::Ready { reading, .. } = quotas.state(Provider::Codex) else { unreachable!() };
@@ -123,7 +123,7 @@ fn a_partial_live_update_keeps_absent_windows_and_postpones_the_codex_query() {
 #[test]
 fn a_live_update_without_a_prior_reading_becomes_the_reading() {
     let mut quotas = Quotas::new([true, true]);
-    let update = Reading { plan: None, windows: vec![window(WindowKind::Weekly, 5.)] };
+    let update = Reading { credits: None, plan: None, windows: vec![window(WindowKind::Weekly, 5.)] };
     quotas.live(Provider::Claude, update.clone(), Instant::now());
     assert!(matches!(quotas.state(Provider::Claude), State::Ready { reading, .. } if *reading == update));
 }
@@ -154,7 +154,7 @@ fn disabling_a_provider_drops_its_reading_queries_and_live_updates() {
     quotas.due(start, true);
     quotas.set_enabled(Provider::Claude, false);
     answer(&mut quotas, Provider::Claude, ready(vec![window(WindowKind::Weekly, 50.)]), start);
-    quotas.live(Provider::Claude, Reading { plan: None, windows: vec![window(WindowKind::Weekly, 60.)] }, start);
+    quotas.live(Provider::Claude, Reading { credits: None, plan: None, windows: vec![window(WindowKind::Weekly, 60.)] }, start);
     assert_eq!(quotas.state(Provider::Claude), &State::Disabled);
     assert_eq!(quotas.rows(), [Provider::Codex]);
     assert!(quotas.refresh(start + 20 * MIN).iter().all(|q| q.provider == Provider::Codex));
@@ -189,7 +189,7 @@ fn a_late_429_keeps_the_full_retry_after_without_replacing_a_new_generation_read
     let old = one_query(quotas.due(start, true));
     quotas.set_enabled(provider, false);
     quotas.set_enabled(provider, true);
-    let live = Reading { plan: None, windows: vec![window(WindowKind::Weekly, 30.)] };
+    let live = Reading { credits: None, plan: None, windows: vec![window(WindowKind::Weekly, 30.)] };
     quotas.live(provider, live.clone(), start + MIN);
     let wait = Duration::from_secs(u64::MAX);
     quotas.complete(old, Outcome::Failed { message: "limitado".into(), retry_after: Some(wait) }, start + MIN);
@@ -223,14 +223,17 @@ fn query_completion_keeps_only_the_fields_touched_by_newer_chat_events_over_its_
     let reset = SystemTime::UNIX_EPOCH + 60 * MIN;
     let newer_reset = reset + MIN;
     quotas.live(provider, Reading {
+        credits: None,
         plan: Some("Pro".into()),
         windows: vec![Window { resets_at: Some(newer_reset), ..window(WindowKind::FiveHour, 50.) }],
     }, start);
     quotas.live(provider, Reading {
+        credits: None,
         plan: None,
         windows: vec![window(WindowKind::FiveHour, 55.), window(WindowKind::Weekly, 40.)],
     }, start + MIN);
     quotas.complete(query, Outcome::Ready(Reading {
+        credits: None,
         plan: Some("Plus".into()),
         windows: vec![
             Window { resets_at: Some(reset), ..window(WindowKind::FiveHour, 10.) },
@@ -241,6 +244,7 @@ fn query_completion_keeps_only_the_fields_touched_by_newer_chat_events_over_its_
 
     let State::Ready { reading, .. } = quotas.state(provider) else { panic!("limits weren't measured") };
     assert_eq!(reading, &Reading {
+        credits: None,
         plan: Some("Pro".into()),
         windows: vec![
             Window { resets_at: Some(newer_reset), ..window(WindowKind::FiveHour, 55.) },
@@ -261,7 +265,7 @@ fn a_query_losing_access_cannot_erase_limits_just_reported_by_chat() {
         let provider = Provider::Claude;
         let mut quotas = Quotas::new([true, false]);
         let query = one_query(quotas.due(start, true));
-        let original = Reading { plan: None, windows: vec![window(WindowKind::Weekly, 35.)] };
+        let original = Reading { credits: None, plan: None, windows: vec![window(WindowKind::Weekly, 35.)] };
         quotas.live(provider, original.clone(), start + MIN);
         quotas.complete(query, outcome, start + 2 * MIN);
         assert!(matches!(quotas.state(provider), State::Ready { reading, at, .. }
@@ -276,17 +280,17 @@ fn omp_readings_do_not_mix_with_claude_chat_or_supersede_a_chat_event_in_flight(
     let start = Instant::now();
     let provider = Provider::Claude;
     let mut quotas = Quotas::new([true, false]);
-    let omp = Reading { plan: Some("Max".into()), windows: vec![window(WindowKind::Weekly, 76.)] };
+    let omp = Reading { credits: None, plan: Some("Max".into()), windows: vec![window(WindowKind::Weekly, 76.)] };
     let first = one_query(quotas.due(start, true));
     quotas.complete(first, Outcome::ReadyClaudeFallback(omp.clone()), start);
     assert!(matches!(quotas.state(provider), State::Ready { reading, claude_fallback: true, .. } if *reading == omp));
 
-    let live = Reading { plan: None, windows: vec![window(WindowKind::FiveHour, 18.)] };
+    let live = Reading { credits: None, plan: None, windows: vec![window(WindowKind::FiveHour, 18.)] };
     quotas.live(provider, live.clone(), start + MIN);
     assert!(matches!(quotas.state(provider), State::Ready { reading, claude_fallback: false, .. } if *reading == live));
 
     let query = one_query(quotas.refresh(start + 5 * MIN));
-    let event = Reading { plan: None, windows: vec![window(WindowKind::FiveHour, 21.)] };
+    let event = Reading { credits: None, plan: None, windows: vec![window(WindowKind::FiveHour, 21.)] };
     quotas.live(provider, event.clone(), start + 6 * MIN);
     quotas.complete(query, Outcome::ReadyClaudeFallback(omp), start + 7 * MIN);
     assert!(matches!(quotas.state(provider), State::Ready { reading, claude_fallback: false, .. } if *reading == event));
@@ -302,6 +306,7 @@ fn normalized_measurements_sort_before_unavailable_and_nan_cannot_hide_a_known_w
     assert_eq!(quotas.rows(), [Provider::Codex, Provider::Claude]);
 
     quotas.live(Provider::Codex, Reading {
+        credits: None,
         plan: None,
         windows: vec![window(WindowKind::FiveHour, 79.9), window(WindowKind::Weekly, f32::NAN)],
     }, start + MIN);
@@ -330,6 +335,7 @@ fn switching_project_logins_discards_a_pending_reading_from_the_previous_project
     let mut quotas = Quotas::new([true, false]);
     let previous = quotas.due(now, true).pop().unwrap();
     quotas.live(Provider::Claude, Reading {
+        credits: None,
         plan: None,
         windows: vec![window(WindowKind::Weekly, 85.)],
     }, now);
