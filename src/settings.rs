@@ -189,7 +189,21 @@ impl Phoenix {
                     }
                 })));
         }
-        modes
+        let label = "Retomar sessões de agentes";
+        let on = self.prefs.resume_agents;
+        modes.child(div().flex().items_center().gap(px(12.))
+            .border_t_1().border_color(rgb(palette().line)).pt(px(12.))
+            .child(div().flex_1().min_w_0().flex().flex_col().gap(px(3.))
+                .child(div().text_size(px(14.)).child(label))
+                .child(div().text_size(px(12.)).text_color(rgb(palette().muted))
+                    .child("Ao reabrir o Phoenix, retome os agentes do último projeto. Os demais só iniciam quando você abrir cada projeto.")))
+            .child(preference_switch("resume-agents", label, on, palette().accent)
+                .on_click(cx.listener(move |v, _, _, cx| {
+                    v.prefs.resume_agents = !on;
+                    if on { v.prefs.pending_agents.clear(); }
+                    v.persist();
+                    cx.notify();
+                }))))
     }
 
     /// Below the agent interface: the installed version and a check for a newer one.

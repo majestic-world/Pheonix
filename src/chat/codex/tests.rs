@@ -30,12 +30,56 @@ fn full_access_is_negotiated_at_thread_start_and_checked_before_ready() {
         assert_eq!(io.ready, ready);
         assert_eq!(io.closed, !ready);
         if ready {
+            assert_eq!(io.session_id(), Some("thread"));
             io.test_frames();
             d.action(Action::Send("test".into()), &mut io);
             let turn = io.test_frames().pop().unwrap();
             assert_eq!(turn["params"]["approvalPolicy"], if effective { "never" } else { "on-request" });
             assert!(turn["params"].get("sandboxPolicy").is_none(), "inherit the thread sandbox");
         }
+    }
+}
+
+#[test]
+fn resume_restores_the_exact_thread_and_access_policy_for_the_next_turn() {
+    let mut d = Driver::new(true, Path::new("."));
+    let (mut io, _events) = Wire::test();
+    io.session_id.set("saved".into()).unwrap();
+    d.start(&mut io);
+    let init = io.test_frames().pop().unwrap();
+    d.frame(json!({"id":init["id"],"result":{}}), &mut io);
+    let resume = io.test_frames().pop().unwrap();
+    assert_eq!(resume["method"], "thread/resume");
+    assert_eq!(resume["params"], json!({"threadId":"saved","cwd":".","approvalsReviewer":"user",
+        "approvalPolicy":"never","sandbox":"danger-full-access","excludeTurns":true}));
+    d.frame(json!({"id":resume["id"],"result":{
+        "thread":{"id":"saved","sessionId":"tree-root"},
+        "approvalPolicy":"never","sandbox":{"type":"dangerFullAccess"}
+    }}), &mut io);
+    assert!(io.ready);
+    io.test_frames();
+    d.action(Action::Send("continue".into()), &mut io);
+    let turn = io.test_frames().pop().unwrap();
+    assert_eq!(turn["method"], "turn/start");
+    assert_eq!(turn["params"]["threadId"], "saved");
+}
+
+#[test]
+fn rejected_or_misdirected_resume_never_starts_a_fresh_thread() {
+    for mut reply in [json!({"error":{"message":"missing"}}), json!({"result":{"thread":{"id":"other"}}})] {
+        let mut d = Driver::new(false, Path::new("."));
+        let (mut io, events) = Wire::test();
+        io.session_id.set("saved".into()).unwrap();
+        d.start(&mut io);
+        let init = io.test_frames().pop().unwrap();
+        d.frame(json!({"id":init["id"],"result":{}}), &mut io);
+        let resume = io.test_frames().pop().unwrap();
+        assert_eq!(resume["method"], "thread/resume");
+        reply["id"] = resume["id"].clone();
+        d.frame(reply, &mut io);
+        assert!(matches!(events.try_recv(), Ok(Event::Closed(_))));
+        assert!(!io.ready && io.test_frames().is_empty());
+        assert_eq!(io.session_id(), Some("saved"));
     }
 }
 
@@ -281,7 +325,7 @@ fn a_rejected_turn_or_broken_pipe_never_commits_the_draft() {
         assert!(!events.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
     }
     let (tx, rx) = async_channel::unbounded();
-    let mut broken = Wire::new(std::io::Cursor::new([0_u8; 1]), tx);
+    let mut broken = Wire::new(std::io::Cursor::new([0_u8; 1]), tx, Default::default());
     d.action(Action::Send("not written".into()), &mut broken);
     let events: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(events.iter().any(|e| matches!(e, Event::SendRejected)));

@@ -1,5 +1,6 @@
 mod conpty;
 mod environment;
+mod resume;
 
 pub(crate) use environment::initialize_environment;
 
@@ -71,6 +72,7 @@ pub struct Session {
     input: mpsc::Sender<Input>,
     images: RefCell<Vec<TempPath>>,
     master: conpty::Console,
+    resume_id: Option<String>,
 }
 impl Session {
     pub fn running(&self) -> bool {
@@ -79,6 +81,19 @@ impl Session {
     pub fn open(program: &OsStr, directory: &Path, size: Size, full_agent: Option<Agent>, history: usize) -> Result<Self> {
         let args = full_agent.map_or(&[][..], Agent::full_terminal_args).iter().map(OsStr::new);
         Self::start(program, args, directory, size, history)
+    }
+    /// None starts a new conversation; an empty ID continues the latest in this directory.
+    pub(crate) fn open_agent(
+        program: &OsStr, directory: &Path, size: Size, agent: Agent, full_access: bool,
+        history: usize, resume: Option<&str>,
+    ) -> Result<Self> {
+        let launch = resume::Launch::new(agent, full_access, resume)?;
+        let mut session = Self::start(program, launch.args().map(OsStr::new), directory, size, history)?;
+        session.resume_id = launch.id;
+        Ok(session)
+    }
+    pub(crate) fn resume_id(&self) -> Option<String> {
+        self.resume_id.clone()
     }
     /// Run `program` with `args`, as a project's run configuration does.
     pub(crate) fn run(program: &OsStr, args: &[&OsStr], directory: &Path, size: Size, history: usize) -> Result<Self> {
@@ -155,6 +170,7 @@ impl Session {
             input,
             images: RefCell::default(),
             master,
+            resume_id: None,
         })
     }
     pub(crate) fn report_focus(&self, focused: bool) {

@@ -90,6 +90,52 @@ impl Peer {
 }
 
 #[test]
+fn resume_uses_advertised_methods_and_keeps_the_id_when_the_reply_omits_it() {
+    for (agent, capabilities, method) in [
+        (Agent::Omp, json!({"loadSession":true,"sessionCapabilities":{"resume":{}}}), "session/resume"),
+        (Agent::OpenCode, json!({"loadSession":true}), "session/load"),
+    ] {
+        let mut peer = Peer::new();
+        peer.driver.agent = agent;
+        peer.wire.session_id.set("s".into()).unwrap();
+        peer.driver.start(&mut peer.wire);
+        let init = peer.call();
+        peer.answer(&init, json!({"protocolVersion":1,"agentCapabilities":capabilities}));
+        let open = peer.call();
+        assert_eq!(open["method"], method);
+        assert_eq!(open["params"]["sessionId"], "s");
+        assert!(Path::new(open["params"]["cwd"].as_str().unwrap()).is_absolute());
+        assert_eq!(open["params"]["mcpServers"], json!([]));
+        if method == "session/load" {
+            peer.update("s", json!({"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"old"}}));
+            assert!(peer.drain().is_empty(), "replay is not live activity");
+        }
+        peer.answer(&open, json!({}));
+        assert!(peer.wire.ready);
+        assert_eq!(peer.prompt()["method"], "session/prompt");
+    }
+}
+
+#[test]
+fn unavailable_or_mismatched_acp_resume_closes_without_session_new() {
+    for load in [false, true] {
+        let mut peer = Peer::new();
+        peer.wire.session_id.set("s".into()).unwrap();
+        peer.driver.start(&mut peer.wire);
+        let init = peer.call();
+        peer.answer(&init, json!({"protocolVersion":1,"agentCapabilities":{"loadSession":load}}));
+        if load {
+            let request = peer.call();
+            assert_eq!(request["method"], "session/load");
+            peer.answer(&request, json!({"sessionId":"other"}));
+        }
+        assert!(peer.wire.test_frames().is_empty());
+        assert!(matches!(peer.drain().last(), Some(Event::Closed(_))));
+        assert!(!peer.wire.ready);
+    }
+}
+
+#[test]
 fn silent_send_expires_but_an_accepted_turn_has_no_send_deadline() {
     let mut peer = Peer::open(json!({"sessionId":"s"}));
     peer.drain();
@@ -174,6 +220,7 @@ fn session_commands_survive_bootstrap_and_dispatch_as_native_prompt_text() {
         p.update("s", update(Value::Null));
         p.update("other", update(json!([{"name":"foreign"}])));
         p.answer(&open, json!({"sessionId":"s"}));
+        assert_eq!(p.wire.session_id(), Some("s"));
         let events = p.drain();
         let [Event::Options(_), Event::Commands(commands), Event::ImageSupport(false), Event::Ready] =
             events.as_slice() else { panic!("unexpected bootstrap: {events:?}") };
@@ -318,7 +365,7 @@ fn cancelling_a_queued_prompt_and_a_failed_write_both_reject_the_draft() {
     assert!(events.iter().any(|e| matches!(e, Event::SendRejected)));
     assert!(!events.iter().any(|e| matches!(e, Event::SendAccepted | Event::Busy(true))));
     let (tx, rx) = async_channel::unbounded();
-    let mut broken = Wire::new(std::io::Cursor::new([0_u8; 1]), tx);
+    let mut broken = Wire::new(std::io::Cursor::new([0_u8; 1]), tx, Default::default());
     p.driver.action(Action::Send("not written".into()), &mut broken);
     let result: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(result.iter().any(|e| matches!(e, Event::SendRejected)));

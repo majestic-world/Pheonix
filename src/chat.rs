@@ -18,7 +18,7 @@ use std::{
     ffi::OsStr,
     io::{BufRead, BufReader, Read, Write},
     path::{Path, PathBuf},
-    sync::Arc,
+    sync::{Arc, OnceLock},
     thread,
     time::{Duration, Instant},
 };
@@ -196,6 +196,7 @@ impl SendWait {
 struct Wire {
     stdin: Box<dyn Write + Send>,
     events: Sender<Event>,
+    session_id: Arc<OnceLock<String>>,
     ready: bool,
     send_wait: Option<(Instant, SendWait)>,
     closed: bool,
@@ -204,10 +205,11 @@ struct Wire {
     frames: Option<Vec<Value>>,
 }
 impl Wire {
-    fn new(stdin: impl Write + Send + 'static, events: Sender<Event>) -> Self {
+    fn new(stdin: impl Write + Send + 'static, events: Sender<Event>, session_id: Arc<OnceLock<String>>) -> Self {
         Self {
             stdin: Box::new(stdin),
             events,
+            session_id,
             ready: false,
             send_wait: None,
             closed: false,
@@ -216,6 +218,23 @@ impl Wire {
             frames: None,
         }
     }
+    fn session_id(&self) -> Option<&str> {
+        self.session_id.get().map(String::as_str)
+    }
+
+    // A resume must never silently switch the tab to a different conversation.
+    fn bind_session(&mut self, id: &str) -> bool {
+        if id.trim().is_empty() {
+            self.emit(Event::Closed("O agente não retornou o ID da conversa.".into()));
+            return false;
+        }
+        if self.session_id.get_or_init(|| id.to_owned()) != id {
+            self.emit(Event::Closed("O agente retornou outra conversa em vez da sessão salva.".into()));
+            return false;
+        }
+        true
+    }
+
     fn dispatch(&mut self, protocol: &mut dyn Protocol, action: Action, now: Instant) {
         match action {
             Action::Send(_) => self.send_wait = Some((now + SendWait::Activity.limit(), SendWait::Activity)),
@@ -277,7 +296,7 @@ impl Wire {
     #[cfg(test)]
     fn test() -> (Self, Receiver<Event>) {
         let (tx, rx) = async_channel::unbounded();
-        let mut wire = Self::new(std::io::sink(), tx);
+        let mut wire = Self::new(std::io::sink(), tx, Arc::default());
         wire.frames = Some(Vec::new());
         (wire, rx)
     }
@@ -391,14 +410,32 @@ pub(crate) struct ChatSession {
     /// Requested launch policy; this is not a grant for a subsequent permission request.
     pub full_access: bool,
     pub events: Receiver<Event>,
+    // Shared with the protocol so quitting need not wait for the UI event pump.
+    session_id: Arc<OnceLock<String>>,
     actions: flume::Sender<Action>,
     pub(crate) job: Arc<process::Job>,
 }
 impl ChatSession {
+    #[cfg(test)]
     pub(crate) fn open(agent: Agent, program: &OsStr, cwd: &Path, full_access: bool) -> Result<Self> {
-        let args = agent.chat_args(full_access).context(
+        Self::open_resuming(agent, program, cwd, full_access, None)
+    }
+
+    pub(crate) fn resume_id(&self) -> Option<&str> {
+        self.session_id.get().map(String::as_str)
+    }
+
+    pub(crate) fn open_resuming(
+        agent: Agent, program: &OsStr, cwd: &Path, full_access: bool, resume: Option<String>,
+    ) -> Result<Self> {
+        if let Some(id) = &resume {
+            ensure!(!id.trim().is_empty(), "O ID da conversa salva está vazio.");
+            ensure!(agent != Agent::Claude || claude::valid_session_id(id), "O ID da conversa salva do Claude é inválido.");
+        }
+        ensure!(
+            !full_access || agent.supports_full_chat(),
             "O OpenCode2 não oferece acesso total no chat ACP. Use o Terminal ou abra o Chat no modo padrão.",
-        )?;
+        );
         let job = Arc::new(process::Job::new()?);
         let program = program.to_owned();
         let session_cwd = cwd.to_owned();
@@ -407,8 +444,12 @@ impl ChatSession {
         let (output, inbox) = flume::bounded(32);
         let (events_tx, events) = async_channel::bounded(128);
         let process_tree = job.clone();
+        let session_id = Arc::new(resume.map(OnceLock::from).unwrap_or_default());
+        let protocol_id = session_id.clone();
         thread::Builder::new().name("chat-protocol".into()).spawn(move || {
             if events_tx.is_closed() { return; }
+            let args = agent.chat_args(full_access, protocol_id.get().map(String::as_str))
+                .expect("full access support checked before launch");
             let process::PipedChild { child, stdin, stdout, stderr } = match spawn_agent(args, &program, &cwd, &process_tree) {
                 Ok(child) => child,
                 Err(error) => {
@@ -423,7 +464,15 @@ impl ChatSession {
             let errors = output.clone();
             thread::spawn(move || read_pipe(stdout, true, output));
             thread::spawn(move || read_pipe(stderr, false, errors));
-            let mut io = Wire::new(std::io::BufWriter::new(stdin), events_tx);
+            let mut io = Wire::new(std::io::BufWriter::new(stdin), events_tx, protocol_id);
+            if io.session_id().is_some() {
+                io.emit(Event::Text {
+                    kind: Kind::Info,
+                    key: String::new(),
+                    text: "Retomada da conversa salva. As mensagens anteriores ficam no agente.".into(),
+                    append: false,
+                });
+            }
             let mut protocol: Box<dyn Protocol> = match agent {
                 Agent::Codex => Box::new(codex::Driver::new(full_access, &cwd)),
                 Agent::Claude => Box::new(claude::Driver::new(full_access)),
@@ -461,6 +510,7 @@ impl ChatSession {
             cwd: session_cwd,
             full_access,
             events,
+            session_id,
             actions,
             job,
         })

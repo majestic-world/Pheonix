@@ -48,7 +48,11 @@ for await (const line of createInterface({input:process.stdin})) {
   const { method, id, params } = frame;
   const reply = result => emit({id, result});
   switch (method) {
-    case 'initialize': reply({ protocolVersion:1, agentCapabilities:{promptCapabilities:{image:true}}, authMethods:[] }); break;
+    case 'initialize': reply({ protocolVersion:1, agentCapabilities:{loadSession:true,promptCapabilities:{image:true}}, authMethods:[] }); break;
+    case 'session/load':
+      if (params.sessionId !== sessionId) throw Error('Unknown ACP session');
+      reply({configOptions:configSnapshot()});
+      break;
     case 'session/new':
       reply({sessionId, configOptions:configSnapshot()});
       update({sessionUpdate:'available_commands_update', availableCommands:[

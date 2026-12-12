@@ -1,9 +1,9 @@
 import assert from 'node:assert/strict';
 import { execFileSync, spawn } from 'node:child_process';
-import { link, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
+import { copyFile, link, lstat, mkdir, mkdtemp, readFile, rename, rm, symlink, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:http';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { setTimeout as delay } from 'node:timers/promises';
 import { openPowerShellTab, pressButton } from './window-controls.mjs';
 import { gitEnvironment } from './git-environment.mjs';
@@ -236,6 +236,127 @@ export async function verifyDocumentPreviews(computer, executable) {
       await get('Editor de documento', 'group');
     }
     return 'Imagem aberta; renomeações preservam rascunho e realce; Ctrl+S em Prévia, recarga externa e troca entre versões recuperáveis em Markdown e SVG.';
+  } finally {
+    await closeFixture(app, profile);
+  }
+}
+
+export async function verifyAgentResume(computer, executable) {
+  const profile = await mkdtemp(join(tmpdir(), 'Phoenix resume '));
+  const settings = join(profile, 'Phoenix IDE'), prefs = join(settings, 'projects.json');
+  const names = ['Alpha', 'Beta', 'Gamma', 'Delta'];
+  const folders = names.map(name => join(profile, name));
+  const tools = ['Codex', 'Claude Code', 'OpenCode', 'Oh My Pi'];
+  const launcher = join(profile, 'record.cmd'), isolated = join(profile, 'phoenix.exe');
+  const trace = join(profile, 'acp.jsonl');
+  let app, win, get;
+  const start = async () => {
+    const env = { ...gitEnvironment(profile), PHOENIX_CHAT_TRACE: trace };
+    app = spawn(isolated, [], { cwd: profile, env, stdio: 'ignore' });
+    ({ win, get } = await fixtureControls(computer, app.pid));
+  };
+  const click = title => pressButton(win, title);
+  const exit = async () => {
+    const closed = new Promise(resolve => app.once('exit', resolve));
+    await (await get('Fechar', 'button')).press();
+    await click('Sair e encerrar');
+    await closed;
+  };
+  const launches = async i => {
+    const log = await readFile(join(folders[i], 'launches.txt'), 'utf8').catch(error => {
+      if (error.code !== 'ENOENT') throw error;
+      return '';
+    });
+    return log.trim().split(/\r?\n/).filter(Boolean).map(line => line.slice(1).trim());
+  };
+  const expectLaunch = async (i, n) => {
+    await until(async () => (await launches(i)).length >= n, `Missing launch ${n} in ${names[i]}`);
+    const args = await launches(i);
+    assert.equal(args.length, n);
+    return args[n - 1];
+  };
+  const pending = async () => [...Object.keys(JSON.parse(await readFile(prefs, 'utf8')).pending_agents ?? {})].sort();
+  try {
+    await Promise.all([settings, ...folders].map(dir => mkdir(dir)));
+    await copyFile(executable, isolated);
+    await writeFile(launcher, [
+      '@echo off',
+      `if "%~1"=="acp" (node.exe "${resolve('tests/fixtures/chat-acp.mjs')}" %* & exit /b)`,
+      '>>launches.txt echo X %*',
+      '"%SystemRoot%\\System32\\WindowsPowerShell\\v1.0\\powershell.exe" -NoProfile -NonInteractive -Command "Start-Sleep -Seconds 180"',
+    ].join('\r\n'));
+    await writeFile(prefs, JSON.stringify({
+      folders, current: folders[0], programs: [null, launcher, launcher, launcher, launcher],
+      claude_limits: false, codex_limits: false,
+    }));
+    await start();
+    await click('Abrir Codex');
+    assert.equal(await expectLaunch(0, 1), '');
+    await exit();
+    assert.deepEqual(await pending(), []);
+
+    await start();
+    await click('Preferências');
+    await (await get('Retomar sessões de agentes')).click();
+    await until(async () => JSON.parse(await readFile(prefs, 'utf8')).resume_agents, 'Resume setting not saved');
+    const ids = [];
+    for (const [i, name] of names.entries()) {
+      await click(`Abrir: ${name}`);
+      await click(`Abrir ${tools[i]}`);
+      const args = await expectLaunch(i, i === 0 ? 2 : 1);
+      ids.push(args.split(' ').at(-1));
+    }
+    await openPowerShellTab(win);
+    await get('Sessão 5: PowerShell', 'button');
+    await exit();
+    assert.deepEqual(await pending(), folders.toSorted());
+
+    await start();
+    assert.equal(await expectLaunch(3, 2), `--resume ${ids[3]}`);
+    await get('Sessão 1: Oh My Pi', 'button');
+    assert.deepEqual(await pending(), folders.slice(0, 3).sort());
+    for (const i of [0, 1, 2]) assert.equal((await launches(i)).length, i === 0 ? 2 : 1);
+    await click('Abrir: Beta');
+    assert.equal(await expectLaunch(1, 2), `--resume ${ids[1]}`);
+    await click('Abrir: Delta');
+    await click('Abrir: Beta');
+    await exit();
+    assert.equal((await launches(3)).length, 2);
+    assert.equal((await launches(1)).length, 2);
+
+    // Alpha and Gamma were never selected in the second run. They must still be pending.
+    await start();
+    assert.equal(await expectLaunch(1, 3), `--resume ${ids[1]}`);
+    await click('Abrir: Gamma');
+    assert.equal(await expectLaunch(2, 2), `--session ${ids[2]}`);
+    await click('Abrir: Alpha');
+    assert.equal(await expectLaunch(0, 3), 'resume --last');
+    assert.deepEqual(await pending(), [folders[3]]);
+
+    // An existing terminal and a native chat must keep their own modes on restart.
+    await click('Preferências');
+    await (await get('Chat')).click();
+    await click('Abrir: Alpha');
+    await click('Nova aba');
+    await (await get('Oh My Pi', 'menuitem')).click();
+    await get('Chat 4: Oh My Pi', 'button');
+    await get('Modelo local: Venice · DeepSeek');
+    await exit();
+    await start();
+    await get('Sessão 1: Codex', 'button');
+    await get('Chat 2: Oh My Pi', 'button');
+    await get('Modelo local: Venice · DeepSeek');
+    const requests = (await readFile(trace, 'utf8')).trim().split('\n').map(line => JSON.parse(line))
+      .filter(frame => frame.method?.startsWith('session/'));
+    assert.deepEqual([...requests.map(frame => frame.method)], ['session/new', 'session/load']);
+    assert.equal(requests[1].params.sessionId, 'smoke');
+    assert.equal(requests[1].params.cwd, folders[0]);
+    await click('Preferências');
+    await (await get('Retomar sessões de agentes')).click();
+    await until(async () => !(await pending()).length, 'Disabling resume must clear pending agents');
+    await exit();
+    assert.deepEqual(await pending(), []);
+    return 'Four agents resume by folder, once per visit, including across a second restart';
   } finally {
     await closeFixture(app, profile);
   }

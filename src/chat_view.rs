@@ -193,6 +193,9 @@ impl ChatView {
     pub fn running(&self) -> bool {
         self.live
     }
+    pub(crate) fn resume_id(&self) -> Option<String> {
+        self.session.resume_id().map(str::to_owned)
+    }
     pub(crate) fn job(&self) -> &Arc<Job> {
         &self.session.job
     }

@@ -57,7 +57,7 @@ pub(super) struct Driver {
     pending: HashMap<u64, Request>,
     session: Option<String>,
     image_support: bool,
-    // Some agents send bootstrap notifications before replying to session/new.
+    // Some agents send bootstrap notifications before confirming the session.
     opening_updates: Vec<Value>,
     commands: Value,
     controls: Vec<Control>,
@@ -394,7 +394,8 @@ impl Driver {
                     );
                     return;
                 }
-                self.image_support = result["agentCapabilities"]["promptCapabilities"]["image"].as_bool() == Some(true);
+                let capabilities = &result["agentCapabilities"];
+                self.image_support = capabilities["promptCapabilities"]["image"] == true;
                 let Some(cwd) = self.cwd.to_str() else {
                     self.closed(
                         "O caminho da pasta não pode ser representado no protocolo ACP.".into(),
@@ -402,15 +403,35 @@ impl Driver {
                     );
                     return;
                 };
-                let params = json!({"cwd":cwd, "mcpServers":[]});
-                self.request("session/new", params, Request::Open, io);
+                let mut params = json!({"cwd":cwd, "mcpServers":[]});
+                let method = if let Some(id) = io.session_id() {
+                    params["sessionId"] = json!(id);
+                    // Prefer native resume without replaying a potentially large history.
+                    if capabilities["sessionCapabilities"]["resume"].is_object() {
+                        "session/resume"
+                    } else if capabilities["loadSession"] == true {
+                        "session/load"
+                    } else {
+                        self.closed("Este agente ACP não oferece retomada de conversas salvas.".into(), io);
+                        return;
+                    }
+                } else {
+                    "session/new"
+                };
+                self.request(method, params, Request::Open, io);
             }
             Request::Open => {
                 if let Some(error) = failure {
                     self.closed(error, io);
                     return;
                 }
-                let Some(id) = result["sessionId"].as_str().filter(|s| !s.is_empty()) else {
+                // Unlike session/new, load and resume normally return no sessionId.
+                if let Some(id) = result.get("sessionId")
+                    && !io.bind_session(id.as_str().unwrap_or_default())
+                {
+                    return;
+                }
+                let Some(id) = io.session_id() else {
                     self.closed("O agente ACP não retornou o ID da sessão.".into(), io);
                     return;
                 };

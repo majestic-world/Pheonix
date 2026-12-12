@@ -653,11 +653,14 @@ impl Phoenix {
                         match result {
                             Ok(()) => {
                                 v.documents_removed(&plan, w, cx);
+                                let pending = v.prefs.pending_agents.len();
+                                v.prefs.pending_agents.retain(|dir, _| !dir.starts_with(&path));
+                                if pending != v.prefs.pending_agents.len() { v.persist(); }
                                 // Keep a group reachable if editing or saving raced Git.
                                 if v.directory.starts_with(&path)
                                     && !v.tabs.iter().any(|t| t.unsaved_path(cx).is_some())
                                 {
-                                    v.choose(root.clone(), w, cx);
+                                    v.choose_fallback(root.clone(), w, cx);
                                 }
                                 v.parked.retain(|dir, group| {
                                     !dir.starts_with(&path) || group.items.iter().any(|t| t.unsaved_path(cx).is_some())

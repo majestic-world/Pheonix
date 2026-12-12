@@ -179,7 +179,10 @@ impl Phoenix {
         cx.spawn(async move |this, cx| {
             let (result, path) = task.await;
             let _ = this.update(cx, |app, cx| match result {
-                Ok(()) => cx.quit(),
+                Ok(()) => {
+                    app.remember_agents(cx);
+                    cx.quit();
+                }
                 Err(error) => {
                     if let Some(pending) = &mut app.update_notice.pending {
                         pending.phase = Phase::Failed { reason: error.to_string().into(), installer: Some(path) };

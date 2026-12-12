@@ -177,8 +177,12 @@ impl Phoenix {
     }
 
     fn launch_mode(&mut self, index: usize, chat: bool, w: &mut Window, cx: &mut Context<Self>) {
+        self.start_agent_or_shell(index, chat, None, w, cx);
+    }
+
+    fn start_agent_or_shell(&mut self, index: usize, chat: bool, resume: Option<&str>, w: &mut Window, cx: &mut Context<Self>) -> Option<u64> {
         if self.removing_here(cx) {
-            return;
+            return None;
         }
         let (name, default) = TOOLS[index];
         let (program, fallback) = self.program(index);
@@ -186,7 +190,10 @@ impl Phoenix {
         let full_access = self.prefs.has_full_access(default);
         if chat && let Some(agent) = agent {
             // The preference is terminal-only when the agent has no native chat mode for it.
-            match chat::ChatSession::open(agent, &program, &self.directory, full_access && agent.supports_full_chat()) {
+            let opened = chat::ChatSession::open_resuming(
+                agent, &program, &self.directory, full_access && agent.supports_full_chat(), resume.map(str::to_owned),
+            );
+            match opened {
                 Ok(session) => {
                     let view = cx.new(|cx| chat_view::ChatView::new(name, session, w, cx));
                     let closed = cx.subscribe_in(&view, w, move |v, source, event: &chat_view::ChatLifecycle, w, cx| {
@@ -216,14 +223,20 @@ impl Phoenix {
                         content: tabs::Content::Chat { tool: name, view, _closed: closed, _access: access, _limits: limits },
                     });
                     self.activate_tab(self.next, w, cx);
+                    return Some(self.next);
                 }
                 Err(error) => self.notice = format!("{name}: {error:#}"),
             }
             cx.notify();
-            return;
+            return None;
         }
         let size = self.size;
-        let opened = Session::open(&program, &self.directory, size, agent.filter(|_| full_access), self.prefs.terminal_history);
+        let history = self.prefs.terminal_history;
+        let opened = if self.prefs.resume_agents && let Some(agent) = agent {
+            Session::open_agent(&program, &self.directory, size, agent, full_access, history, resume)
+        } else {
+            Session::open(&program, &self.directory, size, agent.filter(|_| full_access), history)
+        };
         match opened {
             Ok(session) => {
                 self.next += 1;
@@ -232,12 +245,14 @@ impl Phoenix {
                 self.tabs.push(tabs::Tab::terminal(id, name, session, size));
                 self.activate_tab(id, w, cx);
                 if let Some(message) = fallback { self.notice = message; }
+                return Some(id);
             }
             Err(error) => {
                 self.notice = format!("{name}: {error:#}. Check CLI paths or the project folder.")
             }
         }
         cx.notify();
+        None
     }
 
     /// Repaint pane `id` as its terminal changes. With `alert`, an unattended exit or a
@@ -529,6 +544,9 @@ fn main() {
                     phoenix.load_all_trees(cx);
                     phoenix.check_for_update(cx);
                     phoenix.start_limits(window, cx);
+                    if phoenix.prefs.resume_agents && phoenix.prefs.pending_agents.contains_key(&phoenix.directory) {
+                        cx.defer_in(window, |v, w, cx| v.resume_current(w, cx));
+                    }
                     phoenix
                 })
             })

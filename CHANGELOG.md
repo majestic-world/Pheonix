@@ -2,6 +2,9 @@
 
 ## 0.14
 
+### Agentes
+- Em **Preferências → Geral**, ative **Retomar sessões de agentes** para reabrir as conversas do último projeto ao iniciar o Phoenix. As dos demais projetos só são retomadas quando você os abre. A opção vem desligada.
+
 ### Terminal
 - Abas e painéis do PowerShell fecham sem confirmação, mesmo com comandos em execução. Só sessões de agentes em execução pedem confirmação ao fechar.
 

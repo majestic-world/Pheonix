@@ -460,7 +460,7 @@ impl super::Protocol for Driver {
         }
         if let Some(error) = v.get("error") {
             let message = format!("{method}: {}", s(error, "message"));
-            if matches!(method, "initialize" | "thread/start") {
+            if matches!(method, "initialize" | "thread/start" | "thread/resume") {
                 io.emit(Event::Closed(message));
             } else {
                 text(io, Kind::Error, format!("rpc-{id}"), message, false);
@@ -486,20 +486,23 @@ impl super::Protocol for Driver {
                     params["approvalPolicy"] = json!("never");
                     params["sandbox"] = json!("danger-full-access");
                 }
-                self.rpc("thread/start", params, io);
-            }
-            "thread/start" => {
-                self.thread = s(&r["thread"], "id").into();
-                if self.thread.is_empty() {
-                    io.emit(Event::Closed(
-                        "O Codex não retornou o identificador da conversa.".into(),
-                    ));
-                    return;
+                if let Some(id) = io.session_id() {
+                    params["threadId"] = json!(id);
+                    // Keep the full conversation in Codex, not in one unbounded RPC frame.
+                    params["excludeTurns"] = json!(true);
+                    self.rpc("thread/resume", params, io);
+                } else {
+                    self.rpc("thread/start", params, io);
                 }
+            }
+            "thread/start" | "thread/resume" => {
                 if self.full_access && (r["approvalPolicy"] != "never" || r["sandbox"]["type"] != "dangerFullAccess") {
                     io.emit(Event::Closed("O Codex não confirmou a política de acesso total solicitada.".into()));
                     return;
                 }
+                let id = s(&r["thread"], "id");
+                if !io.bind_session(id) { return; }
+                self.thread = id.into();
                 self.model = s(r, "model").into();
                 self.effort = s(r, "reasoningEffort").into();
                 self.defaults = json!({"approval":r["approvalPolicy"],"sandbox":r["sandbox"],"profile":r["activePermissionProfile"]["id"],"provider":r["modelProvider"],"tier":r["serviceTier"]});

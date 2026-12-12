@@ -44,6 +44,52 @@ fn events(rx: &async_channel::Receiver<Event>) -> Vec<Event> {
 }
 
 #[test]
+fn only_an_exact_claude_session_uuid_can_be_passed_to_resume() {
+    assert!(valid_session_id("5b3f2c1a-8d4e-4f6b-9a7c-2e1d0f9b8a6c"));
+    for id in ["", "--continue", "--dangerously-skip-permissions", "session name", "5b3f2c1a-8d4e-4f6b-9a7c-2e1d0f9b8a6z"] {
+        assert!(!valid_session_id(id));
+    }
+}
+
+#[test]
+fn only_top_level_init_or_result_binds_the_conversation() {
+    let id = "5b3f2c1a-8d4e-4f6b-9a7c-2e1d0f9b8a6c";
+    for source in [json!({"type":"system","subtype":"init","session_id":id}),
+                   json!({"type":"result","subtype":"success","session_id":id})] {
+        let (mut d, mut io, _rx) = initialized();
+        d.action(Action::Send("first".into()), &mut io);
+        io.test_frames();
+        d.frame(json!({"type":"system","subtype":"init","parent_tool_use_id":"tool","session_id":"child"}), &mut io);
+        d.frame(json!({"type":"result","agent_id":"child","session_id":"child"}), &mut io);
+        assert_eq!(io.session_id(), None);
+        d.frame(source, &mut io);
+        assert_eq!(io.session_id(), Some(id));
+        if d.busy {
+            d.frame(json!({"type":"result","subtype":"success","session_id":id}), &mut io);
+        }
+        d.action(Action::Send("continue".into()), &mut io);
+        assert_eq!(io.test_frames()[0]["session_id"], id);
+    }
+}
+
+#[test]
+fn claude_cannot_silently_substitute_a_new_session_after_the_handshake() {
+    for frame in [
+        json!({"type":"system","subtype":"init","session_id":"other"}),
+        json!({"type":"result","subtype":"error_during_execution","is_error":true,"errors":["No conversation found"]}),
+    ] {
+        let (mut d, mut io, rx) = driver();
+        io.session_id.set("saved".into()).unwrap();
+        d.start(&mut io);
+        let init = io.test_frames().pop().unwrap();
+        d.frame(success(&init["request_id"], json!({})), &mut io);
+        d.frame(frame, &mut io);
+        assert!(matches!(events(&rx).last(), Some(Event::Closed(_))));
+        assert_eq!(io.session_id(), Some("saved"));
+    }
+}
+
+#[test]
 fn prompt_waits_for_all_settings_and_model_readback_before_acceptance() {
     let (mut d, mut io, rx, bootstrap) = opening();
     d.action(set("permission", "plan"), &mut io);
@@ -190,7 +236,7 @@ fn cancelling_a_send_waiting_for_settings_never_writes_or_interrupts_a_turn() {
 fn a_failed_pipe_write_is_not_a_sent_turn() {
     let (mut d, _, _) = initialized();
     let (tx, rx) = async_channel::unbounded();
-    let mut io = Wire::new(std::io::Cursor::new([0_u8; 1]), tx);
+    let mut io = Wire::new(std::io::Cursor::new([0_u8; 1]), tx, Default::default());
     d.action(Action::Send("not written".into()), &mut io);
     let result = events(&rx);
     assert!(result.iter().any(|e| matches!(e, Event::SendRejected)));

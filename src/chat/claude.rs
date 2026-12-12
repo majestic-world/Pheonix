@@ -33,6 +33,7 @@ pub(super) struct Driver {
     output: Output,
     context: Context,
     ready: bool,
+    pending_resume: bool,
     busy: bool,
     cancelling: bool,
     results: HashSet<String>,
@@ -52,6 +53,15 @@ struct Change {
 }
 
 const UNCONFIRMED: &str = "Mensagem não enviada: o Claude não confirmou as configurações solicitadas. Confira as opções antes de enviar novamente.";
+
+// --resume also accepts a name or no argument. Only pass an exact native UUID,
+// never a search term, path or another CLI option read from saved state.
+pub(super) fn valid_session_id(id: &str) -> bool {
+    id.len() == 36 && id.bytes().enumerate().all(|(i, b)| match i {
+        8 | 13 | 18 | 23 => b == b'-',
+        _ => b.is_ascii_hexdigit(),
+    })
+}
 
 impl Driver {
     pub(super) fn new(full_access: bool) -> Self {
@@ -217,6 +227,7 @@ impl Driver {
 
 impl Protocol for Driver {
     fn start(&mut self, io: &mut Wire) {
+        self.pending_resume = io.session_id().is_some();
         self.request(
             Request::Init,
             json!({"subtype":"initialize", "forwardSubagentText":true}),
@@ -249,7 +260,8 @@ impl Protocol for Driver {
                     Self::reject_send(UNCONFIRMED, io);
                     return;
                 }
-                let mut frame = json!({"type":"user", "session_id":"default", "parent_tool_use_id":null, "message":{"role":"user"}});
+                let session = io.session_id().unwrap_or("default");
+                let mut frame = json!({"type":"user", "session_id":session, "parent_tool_use_id":null, "message":{"role":"user"}});
                 frame["message"]["content"] = prompt.into_content(Agent::Claude);
                 io.send(frame);
                 if io.failure.is_some() || io.closed {
@@ -284,6 +296,21 @@ impl Protocol for Driver {
     }
 
     fn frame(&mut self, mut frame: Value, io: &mut Wire) {
+        let root = frame["parent_tool_use_id"].is_null() && frame["agent_id"].is_null();
+        if root && (frame["type"] == "result" || (frame["type"] == "system" && frame["subtype"] == "init")) {
+            // The control handshake can finish before Claude reports a failed --resume.
+            if self.pending_resume && !self.busy && frame["type"] == "result"
+                && (frame["is_error"] == true || frame["subtype"] != "success")
+            {
+                self.output.result(&mut frame, false, io);
+                io.emit(Event::Closed("O Claude não conseguiu retomar a conversa salva.".into()));
+                return;
+            }
+            if let Some(id) = frame["session_id"].as_str() {
+                if !io.bind_session(id) { return; }
+                self.pending_resume = false;
+            }
+        }
         match string(&frame, "type") {
             "control_request" => self.prompts.request(frame, io),
             "control_cancel_request" => self.prompts.withdraw(string(&frame, "request_id"), io),
@@ -345,7 +372,7 @@ impl Protocol for Driver {
                     );
                 }
             }
-            "result" if frame["parent_tool_use_id"].is_null() && frame["agent_id"].is_null() && (self.busy || !self.ready) => {
+            "result" if root && (self.busy || !self.ready) => {
                 if let Some(uuid) = frame["uuid"].as_str()
                     && !self.results.insert(uuid.to_owned())
                 {

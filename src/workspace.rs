@@ -21,6 +21,7 @@ use std::{
 
 mod batch;
 mod groups;
+mod resume;
 
 /// Cache expensive workspace regions independently of sibling views such as the limits popover.
 pub(crate) struct WorkspacePart {
@@ -61,6 +62,9 @@ pub struct Preferences {
     pub current: Option<PathBuf>,
     /// New agent tabs use the structured chat instead of their terminal UI.
     pub agent_chat: bool,
+    pub resume_agents: bool,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) pending_agents: BTreeMap<PathBuf, Vec<resume::SavedAgent>>,
     pub(super) inspector_mode: crate::InspectorMode,
     pub theme: AppearanceTheme,
     pub(crate) file_icon_style: crate::file_icons::Style,
@@ -112,6 +116,8 @@ impl Default for Preferences {
             folders: Vec::new(),
             current: None,
             agent_chat: false,
+            resume_agents: false,
+            pending_agents: BTreeMap::new(),
             inspector_mode: Default::default(),
             theme: Default::default(),
             file_icon_style: Default::default(),
@@ -259,6 +265,8 @@ impl Preferences {
             folders,
             current,
             agent_chat,
+            resume_agents,
+            pending_agents,
             inspector_mode,
             theme,
             file_icon_style,
@@ -283,6 +291,12 @@ impl Preferences {
         list(folders, &base.folders, &mut latest.folders);
         field(current, &base.current, &mut latest.current);
         field(agent_chat, &base.agent_chat, &mut latest.agent_chat);
+        field(resume_agents, &base.resume_agents, &mut latest.resume_agents);
+        if latest.resume_agents {
+            entries(pending_agents, &base.pending_agents, &mut latest.pending_agents);
+        } else {
+            latest.pending_agents.clear();
+        }
         field(inspector_mode, &base.inspector_mode, &mut latest.inspector_mode);
         field(theme, &base.theme, &mut latest.theme);
         field(file_icon_style, &base.file_icon_style, &mut latest.file_icon_style);
@@ -389,6 +403,10 @@ impl Profile {
     }
 
     pub(crate) fn save(&mut self) -> Result<()> {
+        self.save_with(|_| ())
+    }
+
+    fn save_with<T>(&mut self, update: impl FnOnce(&mut Preferences) -> T) -> Result<T> {
         let path = Preferences::path()?;
         let dir = path.parent().context("Perfil sem diretório")?;
         fs::create_dir_all(dir)?;
@@ -401,12 +419,13 @@ impl Profile {
         lock.lock()?;
         let mut latest = Preferences::read(&path)?;
         self.prefs.rebase(&self.saved, &mut latest);
+        let result = update(&mut latest);
         let mut temp = tempfile::NamedTempFile::new_in(dir)?;
         serde_json::to_writer_pretty(temp.as_file_mut(), &latest)?;
         temp.persist(&path)?;
         self.adopt_full_access(latest.full_access_agents);
         self.saved = self.prefs.clone();
-        Ok(())
+        Ok(result)
     }
 }
 /// How a context-menu entry reads.
@@ -821,16 +840,21 @@ impl Phoenix {
 
     fn forget_folder(&mut self, folder: &Path, w: &mut Window, cx: &mut Context<Self>) {
         self.git_results.remove(folder);
+        self.prefs.pending_agents.remove(folder);
         if self.directory != folder {
             self.parked.remove(folder);
+            self.persist();
             return cx.notify();
         }
         self.tabs.clear();
         self.active = 0;
         match self.prefs.folders.first().cloned() {
-            Some(project) => self.choose(project, w, cx),
+            Some(project) => self.choose_fallback(project, w, cx),
             // Nothing else to show: the folder stays current, off the rail, on the launcher.
-            None => self.activate_tab(0, w, cx),
+            None => {
+                self.activate_tab(0, w, cx);
+                self.persist();
+            }
         }
     }
 
@@ -849,6 +873,7 @@ impl Phoenix {
             self.project_pickers.remove(root);
         }
         self.parked.retain(|dir, _| !inside(dir));
+        self.prefs.pending_agents.retain(|dir, _| !inside(dir));
         self.git_results.retain(|dir, _| !inside(dir));
         if inside(&self.directory) {
             // The tabs go with the project; choosing another folder must not park them.
@@ -861,7 +886,7 @@ impl Phoenix {
                 .cloned()
                 .or_else(|| env::var_os("USERPROFILE").map(PathBuf::from))
                 .unwrap_or_default();
-            self.choose(next, w, cx);
+            self.choose_fallback(next, w, cx);
         } else {
             self.persist();
             cx.notify();
@@ -920,6 +945,20 @@ impl Phoenix {
         }
     }
     pub fn choose(&mut self, folder: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.select_folder(folder, w, cx);
+        if self.prefs.resume_agents && self.prefs.pending_agents.contains_key(&self.directory) {
+            self.resume_current(w, cx);
+        } else {
+            self.persist();
+        }
+    }
+
+    pub(crate) fn choose_fallback(&mut self, folder: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
+        self.select_folder(folder, w, cx);
+        self.persist();
+    }
+
+    fn select_folder(&mut self, folder: PathBuf, w: &mut Window, cx: &mut Context<Self>) {
         if folder != self.directory {
             crate::modal::cancel(w, cx);
             let previous = std::mem::replace(&mut self.directory, folder);
@@ -939,12 +978,17 @@ impl Phoenix {
             self.limits_workspace_changed(w, cx);
         }
         self.activate_tab(self.active, w, cx);
-        self.persist();
     }
     pub fn may_exit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
-        let Some((detail, sessions)) = self.exit_warning(cx) else { return true };
+        let Some((detail, sessions)) = self.exit_warning(cx) else {
+            self.remember_agents(cx);
+            return true;
+        };
         confirm("Sair do Phoenix?", &detail, if sessions { "Sair e encerrar" } else { "Sair sem salvar" },
-            true, window, cx, |_, w, _| w.remove_window());
+            true, window, cx, |v, w, cx| {
+                v.remember_agents(cx);
+                w.remove_window();
+            });
         false
     }
 
@@ -1153,7 +1197,9 @@ impl Phoenix {
             !self.prefs.folders.contains(path) && !listed.contains(&path.as_path())
         };
         let current_only = Some(&self.directory).filter(extra).filter(|_| !self.tabs.is_empty());
-        let other_open = self.parked.keys().filter(extra);
+        let pending = self.prefs.pending_agents.keys()
+            .filter(|dir| **dir != self.directory && !self.parked.contains_key(*dir));
+        let other_open = self.parked.keys().chain(pending).filter(extra);
         for (j, path) in current_only.into_iter().chain(other_open).enumerate() {
             let target = path.clone();
             projects = projects.child(

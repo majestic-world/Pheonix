@@ -3,6 +3,8 @@
 - **Preferências** (ou `Ctrl+,`) abre uma página no painel central, dividida nas abas **Geral**, **Agentes**, **Terminal** e **Aparência**. A página volta à última aba usada enquanto o Phoenix estiver aberto, e cada aba guarda a própria rolagem.
 - **Geral**
   - **Interface dos agentes**: **Terminal** é o padrão. **Chat** abre novas sessões do Codex, Claude Code, Oh My Pi e OpenCode com uma conversa nativa na pasta do projeto. A escolha é global, não converte abas abertas nem afeta o PowerShell.
+  - **Retomar sessões de agentes** vem desligado. Ao sair normalmente, o Phoenix lembra os agentes em execução e o modo de cada aba. Na próxima abertura, retoma apenas os do último projeto selecionado. Os outros aguardam até você abrir a pasta ou worktree, mesmo que reinicie a IDE mais uma vez. Desligar a opção limpa as retomadas pendentes sem encerrar as abas abertas.
+    O histórico fica com cada agente. A retomada recupera a conversa, não o processo interrompido, os rascunhos não enviados ou os painéis do PowerShell. No terminal, o Codex usa a última conversa da pasta (`resume --last`), então várias abas dele na mesma pasta podem voltar à mesma conversa. Agentes abertos antes de ativar a opção também podem usar a última conversa disponível.
   - **Atualizações**: a versão instalada e **Verificar agora**. Veja [Atualizações](atualizacoes.md).
   - **Worktrees**: a pasta das novas worktrees (`%USERPROFILE%\phoenix` por padrão).
 - **Agentes**
